@@ -2432,14 +2432,16 @@ VOID VioStorCompleteRequest(IN PVOID DeviceExtension, IN ULONG MessageID, IN BOO
                              Srb,
                              QueueNumber,
                              MessageID);
-                if (srbExt && srbExt->fua == TRUE)
+                // The FUA flush reuses vbr.status, so issue it only after a
+                // successful data request, otherwise its error would be lost.
+                if (srbExt && srbExt->fua == TRUE && srbStatus == SRB_STATUS_SUCCESS)
                 {
+                    srbExt->fua = FALSE;
                     SRB_SET_SRB_STATUS(Srb, SRB_STATUS_PENDING);
                     if (!RhelDoFlush(DeviceExtension, Srb, TRUE, bIsr))
                     {
                         CompleteRequestWithStatus(DeviceExtension, (PSRB_TYPE)Srb, SRB_STATUS_ERROR);
                     }
-                    srbExt->fua = FALSE;
                 }
                 else
                 {
