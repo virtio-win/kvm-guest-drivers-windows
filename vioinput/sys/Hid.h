@@ -108,5 +108,15 @@
 #define KEY_TYPE_KEYBOARD 0x00000000
 #define KEY_TYPE_CONSUMER (HID_USAGE_PAGE_CONSUMER << 16)
 
+static inline BOOLEAN IsKeyboardUsage(ULONG uCode)
+{
+    return (uCode != 0 && (uCode & KEY_TYPE_MASK) == KEY_TYPE_KEYBOARD);
+}
+
+static inline BOOLEAN IsConsumerUsage(ULONG uCode)
+{
+    return (uCode != 0 && (uCode & KEY_TYPE_MASK) == KEY_TYPE_CONSUMER);
+}
+
 ULONG
 HIDKeyboardEventCodeToUsageCode(USHORT uEventCode);
