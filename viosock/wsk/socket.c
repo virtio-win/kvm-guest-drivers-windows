@@ -249,6 +249,7 @@ VioWskControlSocket(_In_ PWSK_SOCKET Socket,
         if (Status == STATUS_PENDING)
         {
             KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
+            Status = Irp->IoStatus.Status;
         }
 
         if (OutputSizeReturned)
