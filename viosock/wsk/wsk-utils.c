@@ -463,6 +463,7 @@ _Must_inspect_result_ NTSTATUS VioWskSocketReadWrite(_In_ PVIOWSK_SOCKET Socket,
     CompContext = WskCompContextAlloc(state, Socket, Irp, NULL);
     if (!CompContext)
     {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
         goto FreeOpIrp;
     }
 

@@ -144,7 +144,7 @@ static NTSTATUS WskGeneralIrpCompletion(_In_ PDEVICE_OBJECT DeviceObject, _In_ P
                     {
                         Irp->IoStatus.Status = NextIrpStatus;
                         Ctx->MasterIrp = NULL;
-                        IoFreeIrp(NextIrp);
+                        VioWskIrpFree(NextIrp, NULL, FALSE);
                     }
                 }
                 else

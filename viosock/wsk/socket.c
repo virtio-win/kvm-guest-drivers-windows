@@ -960,6 +960,7 @@ VioWskConnectEx(_In_ PWSK_SOCKET Socket,
         Status = WskBufferValidate(Buffer, &CompContext->Specific.Transfer.CurrentMdlSize);
         if (!NT_SUCCESS(Status))
         {
+            WskCompContextDereference(CompContext);
             goto FreeConnIrp;
         }
 
@@ -980,7 +981,7 @@ VioWskConnectEx(_In_ PWSK_SOCKET Socket,
 FreeConnIrp:
     if (ConnIrp)
     {
-        IoFreeIrp(ConnIrp);
+        VioWskIrpFree(ConnIrp, NULL, FALSE);
     }
 CompleteIrp:
     if (Irp)
