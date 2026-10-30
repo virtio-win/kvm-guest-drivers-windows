@@ -812,7 +812,7 @@ WSKAPI
 VioWskDisconnect(_In_ PWSK_SOCKET Socket, _In_opt_ PWSK_BUF Buffer, _In_ ULONG Flags, _Inout_ PIRP Irp)
 {
     PIRP SendIrp = NULL;
-    ULONG How = 2; // SD_BOTH
+    ULONG How = 1; // SD_SEND: a graceful disconnect leaves receive open
     ULONG firstMdlLength = 0;
     ULONG lastMdlLength = 0;
     NTSTATUS Status = STATUS_UNSUCCESSFUL;
