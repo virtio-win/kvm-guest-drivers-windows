@@ -814,7 +814,6 @@ VioWskDisconnect(_In_ PWSK_SOCKET Socket, _In_opt_ PWSK_BUF Buffer, _In_ ULONG F
     PIRP SendIrp = NULL;
     ULONG How = 1; // SD_SEND: a graceful disconnect leaves receive open
     ULONG firstMdlLength = 0;
-    ULONG lastMdlLength = 0;
     NTSTATUS Status = STATUS_UNSUCCESSFUL;
     PVIOSOCKET_COMPLETION_CONTEXT CompContext = NULL;
     PVIOWSK_SOCKET pSocket = CONTAINING_RECORD(Socket, VIOWSK_SOCKET, WskSocket);
@@ -841,7 +840,7 @@ VioWskDisconnect(_In_ PWSK_SOCKET Socket, _In_opt_ PWSK_BUF Buffer, _In_ ULONG F
         goto CompleteIrp;
     }
 
-    Status = WskBufferValidate(Buffer, &firstMdlLength, &lastMdlLength);
+    Status = WskBufferValidate(Buffer, &firstMdlLength);
     if (!NT_SUCCESS(Status))
     {
         goto CompleteIrp;
@@ -866,7 +865,7 @@ VioWskDisconnect(_In_ PWSK_SOCKET Socket, _In_opt_ PWSK_BUF Buffer, _In_ ULONG F
     }
 
     CompContext->Specific.Transfer.CurrentMdlSize = firstMdlLength;
-    CompContext->Specific.Transfer.LastMdlSize = lastMdlLength;
+    CompContext->Specific.Transfer.RemainingSize = Buffer->Length - firstMdlLength;
     CompContext->Specific.Transfer.NextMdl = Buffer->Mdl->Next;
     Status = WskCompContextSendIrp(CompContext, SendIrp);
     WskCompContextDereference(CompContext);
@@ -958,14 +957,13 @@ VioWskConnectEx(_In_ PWSK_SOCKET Socket,
 
     if (Buffer && Buffer->Length > 0)
     {
-        Status = WskBufferValidate(Buffer,
-                                   &CompContext->Specific.Transfer.CurrentMdlSize,
-                                   &CompContext->Specific.Transfer.LastMdlSize);
+        Status = WskBufferValidate(Buffer, &CompContext->Specific.Transfer.CurrentMdlSize);
         if (!NT_SUCCESS(Status))
         {
             goto FreeConnIrp;
         }
 
+        CompContext->Specific.Transfer.RemainingSize = Buffer->Length - CompContext->Specific.Transfer.CurrentMdlSize;
         CompContext->Specific.Transfer.NextMdl = Buffer->Mdl;
         CompContext->Specific.Transfer.CurrentMdlOffset = Buffer->Offset;
     }

@@ -80,6 +80,6 @@ _Must_inspect_result_ NTSTATUS VioWskSocketBuildReadWriteSingleMdl(_In_ PVIOWSK_
                                                                    _Out_ PIRP *Irp);
 
 NTSTATUS
-WskBufferValidate(_In_ const WSK_BUF *Buffer, _Out_ PULONG FirstMdlLength, _Out_ PULONG LastMdlLength);
+WskBufferValidate(_In_ const WSK_BUF *Buffer, _Out_ PULONG FirstMdlLength);
 
 #endif

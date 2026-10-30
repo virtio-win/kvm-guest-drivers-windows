@@ -230,13 +230,14 @@ static NTSTATUS WskGeneralIrpCompletion(_In_ PDEVICE_OBJECT DeviceObject, _In_ P
                 break;
             case wsksSend:
             case wsksDisconnect:
-                if (Ctx->Specific.Transfer.NextMdl &&
+                if (Ctx->Specific.Transfer.NextMdl && Ctx->Specific.Transfer.RemainingSize > 0 &&
                     (Irp->IoStatus.Information == Ctx->Specific.Transfer.CurrentMdlSize))
                 {
                     PMDL NextMdl = Ctx->Specific.Transfer.NextMdl;
 
-                    Ctx->Specific.Transfer.CurrentMdlSize = NextMdl->Next ? MmGetMdlByteCount(NextMdl)
-                                                                          : Ctx->Specific.Transfer.LastMdlSize;
+                    Ctx->Specific.Transfer.CurrentMdlSize = (ULONG)min(MmGetMdlByteCount(NextMdl),
+                                                                       Ctx->Specific.Transfer.RemainingSize);
+                    Ctx->Specific.Transfer.RemainingSize -= Ctx->Specific.Transfer.CurrentMdlSize;
                     Irp->IoStatus.Status = VioWskSocketBuildReadWriteSingleMdl(Ctx->Socket,
                                                                                NextMdl,
                                                                                0,
