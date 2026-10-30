@@ -207,6 +207,7 @@ VioWskControlSocket(_In_ PWSK_SOCKET Socket,
 {
     KEVENT Event;
     PIRP IOCTLIrp = NULL;
+    EWSKState State = wsksUndefined;
     PVIOSOCKET_COMPLETION_CONTEXT CompContext = NULL;
     NTSTATUS Status = STATUS_UNSUCCESSFUL;
     PVIOWSK_SOCKET pSocket = CONTAINING_RECORD(Socket, VIOWSK_SOCKET, WskSocket);
@@ -322,7 +323,20 @@ VioWskControlSocket(_In_ PWSK_SOCKET Socket,
         goto CompleteIrp;
     }
 
-    CompContext = WskCompContextAlloc((RequestType == WskIoctl ? wsksSingleIOCTL : wsksFinished), pSocket, Irp, NULL);
+    switch (RequestType)
+    {
+        case WskIoctl:
+            State = wsksSingleIOCTL;
+            break;
+        case WskGetOption:
+            State = wsksGetOption;
+            break;
+        default:
+            State = wsksFinished;
+            break;
+    }
+
+    CompContext = WskCompContextAlloc(State, pSocket, Irp, NULL);
     if (!CompContext)
     {
         Status = STATUS_INSUFFICIENT_RESOURCES;

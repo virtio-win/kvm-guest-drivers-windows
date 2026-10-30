@@ -81,6 +81,12 @@ static NTSTATUS WskGeneralIrpCompletion(_In_ PDEVICE_OBJECT DeviceObject, _In_ P
                 memcpy(Irp->UserBuffer, Irp->AssociatedIrp.SystemBuffer, Irp->IoStatus.Information);
                 opState = wsksFinished;
                 break;
+            case wsksGetOption:
+                // The driver returns the whole VIRTIO_VSOCK_OPT; the caller wants the option length.
+                Ctx->IOSBInformation = ((PVIRTIO_VSOCK_OPT)Irp->AssociatedIrp.SystemBuffer)->optlen;
+                Ctx->UseIOSBInformation = 1;
+                opState = wsksFinished;
+                break;
             case wsksBind:
                 if (Ctx->Socket->Type == WSK_FLAG_LISTEN_SOCKET)
                 {
