@@ -259,7 +259,7 @@ static NTSTATUS WskGeneralIrpCompletion(_In_ PDEVICE_OBJECT DeviceObject, _In_ P
                 }
                 else if (opState == wsksDisconnect)
                 {
-                    ULONG How = 2; // SD_BOTH
+                    ULONG How = 1; // SD_SEND: a graceful disconnect leaves receive open
 
                     Irp->IoStatus.Status = VioWskSocketBuildIOCTL(Ctx->Socket,
                                                                   IOCTL_SOCKET_SHUTDOWN,
