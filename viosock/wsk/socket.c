@@ -501,9 +501,10 @@ VioWskAccept(_In_ PWSK_SOCKET ListenSocket,
         goto Exit;
     }
 
+    // Flags is reserved (zero) for WskAccept; an accepted socket is always a connection socket.
     Status = VioWskSocketInternal(pListenSocket->Client,
                                   pListenSocket,
-                                  Flags,
+                                  WSK_FLAG_CONNECTION_SOCKET,
                                   AcceptSocketContext,
                                   AcceptSocketDispatch,
                                   NULL,
