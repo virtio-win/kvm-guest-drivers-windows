@@ -37,6 +37,7 @@ typedef enum _EWSKState
 {
     wsksUndefined,
     wsksSingleIOCTL,
+    wsksGetOption,
     wsksSend,
     wsksReceive,
     wsksDisconnect,
