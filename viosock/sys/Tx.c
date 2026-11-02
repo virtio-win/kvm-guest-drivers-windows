@@ -1162,9 +1162,9 @@ _Requires_lock_not_held_(pSocket->TxLock) static NTSTATUS VIOSockWriteForward(IN
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_WRITE, "--> %s\n", __FUNCTION__);
 
-    if (VIOSockIsFlag(pSocket, SOCK_CONTROL))
+    if (!pSocket)
     {
-        TraceEvents(TRACE_LEVEL_WARNING, DBG_WRITE, "Invalid socket %d for write\n", pSocket->SocketId);
+        TraceEvents(TRACE_LEVEL_WARNING, DBG_WRITE, "Write on a control file\n");
         return STATUS_NOT_SOCKET;
     }
 

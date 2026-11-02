@@ -1081,15 +1081,17 @@ _Requires_lock_not_held_(pSocket->RxLock) static NTSTATUS VIOSockReadForward(IN 
     WDF_OBJECT_ATTRIBUTES attributes;
     NTSTATUS status;
     SIZE_T Length;
-    VIOSOCK_STATE state = VIOSockStateGet(pSocket);
+    VIOSOCK_STATE state;
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_READ, "--> %s\n", __FUNCTION__);
 
-    if (VIOSockIsFlag(pSocket, SOCK_CONTROL))
+    if (!pSocket)
     {
-        TraceEvents(TRACE_LEVEL_WARNING, DBG_READ, "Invalid socket %d for recv\n", pSocket->SocketId);
+        TraceEvents(TRACE_LEVEL_WARNING, DBG_READ, "Recv on a control file\n");
         return STATUS_NOT_SOCKET;
     }
+
+    state = VIOSockStateGet(pSocket);
 
     if (Flags & ~(MSG_PEEK | MSG_WAITALL))
     {

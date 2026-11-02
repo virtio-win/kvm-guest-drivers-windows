@@ -224,7 +224,6 @@ typedef enum _VIOSOCK_STATE
     VIOSOCK_STATE_LISTEN = 4,
 } VIOSOCK_STATE;
 
-#define SOCK_CONTROL   0x01
 #define SOCK_BOUND     0x02
 #define SOCK_LINGER    0x04
 #define SOCK_NON_BLOCK 0x08
@@ -416,7 +415,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SOCKET_CONTEXT, GetSocketContext);
 
 typedef struct _FILE_CONTEXT
 {
-    PSOCKET_CONTEXT Socket;
+    PSOCKET_CONTEXT Socket; // NULL for a control file
 } FILE_CONTEXT, *PFILE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FILE_CONTEXT, GetFileContext);
@@ -435,7 +434,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FILE_CONTEXT, GetFileContext);
 
 #define GetDeviceContextFromSocket(s)  GetDeviceContext((s)->Device)
 
-#define IsControlRequest(r)            VIOSockIsFlag(GetSocketContextFromRequest(r), SOCK_CONTROL)
+#define IsControlRequest(r)            (GetSocketContextFromRequest(r) == NULL)
 
 #define IsLoopbackSocket(s)            (VIOSockIsFlag(s, SOCK_LOOPBACK))
 
