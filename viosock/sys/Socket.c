@@ -1191,14 +1191,6 @@ NTSTATUS VIOSockCreate(IN WDFDEVICE WdfDevice, IN WDFREQUEST Request)
         return STATUS_UNSUCCESSFUL;
     }
 
-    status = VIOSockSocketCreate(WdfDevice, File, &pSocket);
-    if (!NT_SUCCESS(status))
-    {
-        return status;
-    }
-
-    GetFileContext(File)->Socket = pSocket;
-
     WDF_REQUEST_PARAMETERS_INIT(&parameters);
 
     // check EA presents
@@ -1209,6 +1201,14 @@ NTSTATUS VIOSockCreate(IN WDFDEVICE WdfDevice, IN WDFREQUEST Request)
         PFILE_FULL_EA_INFORMATION EaBuffer = (PFILE_FULL_EA_INFORMATION)WdfRequestWdmGetIrp(Request)->AssociatedIrp.SystemBuffer;
 
         ASSERT(EaBuffer);
+
+        status = VIOSockSocketCreate(WdfDevice, File, &pSocket);
+        if (!NT_SUCCESS(status))
+        {
+            return status;
+        }
+
+        GetFileContext(File)->Socket = pSocket;
 
         if (EaBuffer->EaValueLength >= sizeof(VIRTIO_VSOCK_PARAMS))
         {
@@ -1264,14 +1264,8 @@ NTSTATUS VIOSockCreate(IN WDFDEVICE WdfDevice, IN WDFREQUEST Request)
     }
     else
     {
-        TraceEvents(TRACE_LEVEL_INFORMATION,
-                    DBG_SOCKET,
-                    "Control socket %d (%p) initializing\n",
-                    pSocket->SocketId,
-                    pSocket->ThisSocket);
-
-        // Socket for select and config retrieve
-        VIOSockSetFlag(pSocket, SOCK_CONTROL);
+        // Control file for select and config retrieve, no socket behind it
+        TraceEvents(TRACE_LEVEL_INFORMATION, DBG_SOCKET, "Control file %p opened\n", File);
         status = STATUS_SUCCESS;
     }
 
@@ -1303,9 +1297,9 @@ VOID VIOSockCleanup(IN WDFFILEOBJECT File)
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_CREATE_CLOSE, "--> %s\n", __FUNCTION__);
 
-    if (VIOSockIsFlag(pSocket, SOCK_CONTROL))
+    if (!pSocket)
     {
-        TraceEvents(TRACE_LEVEL_INFORMATION, DBG_CREATE_CLOSE, "Control socket %d closed\n", pSocket->SocketId);
+        TraceEvents(TRACE_LEVEL_INFORMATION, DBG_CREATE_CLOSE, "Control file %p closed\n", File);
         return;
     }
 
@@ -3112,7 +3106,7 @@ VIOSockGetFileFromHandle(IN PDEVICE_CONTEXT pContext,
             File = WdfDeviceGetFileObject(pContext->ThisDevice, pFileObj);
         }
 
-        if (File != WDF_NO_HANDLE && !VIOSockIsFlag(GetSocketContextFromFile(File), SOCK_CONTROL))
+        if (File != WDF_NO_HANDLE && GetSocketContextFromFile(File))
         {
             return File;
         }
