@@ -95,7 +95,6 @@ EVT_WDF_TIMER VIOSockReadTimerFunc;
 #pragma alloc_text(PAGE, VIOSockRxCbAdd)
 #pragma alloc_text(PAGE, VIOSockRxCbCleanup)
 #pragma alloc_text(PAGE, VIOSockReadQueueInit)
-#pragma alloc_text(PAGE, VIOSockReadSocketQueueInit)
 #endif
 
 //////////////////////////////////////////////////////////////////////////
@@ -902,7 +901,7 @@ VOID VIOSockRxPktHandle(IN PDEVICE_CONTEXT pContext, IN PVIRTIO_VSOCK_HDR pPktHd
     if (pSocket && pSocket->type != pPktHdr->type)
     {
         TraceEvents(TRACE_LEVEL_WARNING, DBG_SOCKET, "Invalid socket %d type\n", pSocket->SocketId);
-        VIOSockDereferenceSocketObject(pSocket);
+        VIOSockDereferenceFileObject(pSocket);
         pSocket = NULL;
     }
     if (!pSocket)
@@ -969,7 +968,7 @@ VOID VIOSockRxPktHandle(IN PDEVICE_CONTEXT pContext, IN PVIRTIO_VSOCK_HDR pPktHd
                 }
         }
 
-        VIOSockDereferenceSocketObject(pSocket);
+        VIOSockDereferenceFileObject(pSocket);
     }
 
     if (bLoopback)
@@ -1938,13 +1937,11 @@ VOID VIOSockReadIoCanceledOnQueue(IN WDFQUEUE Queue, IN WDFREQUEST Request)
 NTSTATUS
 VIOSockReadSocketQueueInit(IN PSOCKET_CONTEXT pSocket)
 {
-    WDFDEVICE hDevice = WdfFileObjectGetDevice(pSocket->ThisSocket);
+    WDFDEVICE hDevice = pSocket->Device;
     PDEVICE_CONTEXT pContext = GetDeviceContext(hDevice);
     WDF_OBJECT_ATTRIBUTES queueAttributes;
     WDF_IO_QUEUE_CONFIG queueConfig;
     NTSTATUS status;
-
-    PAGED_CODE();
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_READ, "--> %s\n", __FUNCTION__);
 

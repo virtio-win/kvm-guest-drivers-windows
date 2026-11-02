@@ -319,10 +319,14 @@ typedef struct _VIOSOCK_ACCEPT_ENTRY
     ULONG Generation;
 } VIOSOCK_ACCEPT_ENTRY, *PVIOSOCK_ACCEPT_ENTRY;
 
+DECLARE_HANDLE(WDFSOCKET);
+
 typedef struct _SOCKET_CONTEXT
 {
 
-    WDFFILEOBJECT ThisSocket;
+    WDFSOCKET ThisSocket;
+    WDFDEVICE Device;
+    WDFFILEOBJECT File; // owning file; the socket is pinned by a reference on it
 
     _Interlocked_ volatile LONG Flags;
     LONG SocketId; // for debug
@@ -410,30 +414,39 @@ typedef struct _SOCKET_CONTEXT
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SOCKET_CONTEXT, GetSocketContext);
 
+typedef struct _FILE_CONTEXT
+{
+    PSOCKET_CONTEXT Socket;
+} FILE_CONTEXT, *PFILE_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FILE_CONTEXT, GetFileContext);
+
 #define VIOSockIsFlag(s, f)            ((s)->Flags & (f))
 #define VIOSockSetFlag(s, f)           (InterlockedOr(&(s)->Flags, (f)) & (f))
 #define VIOSockResetFlag(s, f)         (InterlockedAnd(&(s)->Flags, ~(f)) & (f))
 
 #define VIOSockIsNonBlocking(s)        VIOSockIsFlag((s), SOCK_NON_BLOCK)
 
-#define GetSocketContextFromRequest(r) GetSocketContext(WdfRequestGetFileObject((r)))
+#define GetSocketContextFromFile(f)    (GetFileContext((f))->Socket)
+
+#define GetSocketContextFromRequest(r) GetSocketContextFromFile(WdfRequestGetFileObject((r)))
 
 #define GetDeviceContextFromRequest(r) GetDeviceContext(WdfFileObjectGetDevice(WdfRequestGetFileObject((r))))
 
-#define GetDeviceContextFromSocket(s)  GetDeviceContext(WdfFileObjectGetDevice((s)->ThisSocket))
+#define GetDeviceContextFromSocket(s)  GetDeviceContext((s)->Device)
 
 #define IsControlRequest(r)            VIOSockIsFlag(GetSocketContextFromRequest(r), SOCK_CONTROL)
 
 #define IsLoopbackSocket(s)            (VIOSockIsFlag(s, SOCK_LOOPBACK))
 
-__inline VOID VIOSockReferenceSocketObject(IN PSOCKET_CONTEXT pSocket)
+__inline VOID VIOSockReferenceFileObject(IN PSOCKET_CONTEXT pSocket)
 {
-    ObReferenceObject(WdfFileObjectWdmGetFileObject(pSocket->ThisSocket));
+    ObReferenceObject(WdfFileObjectWdmGetFileObject(pSocket->File));
 }
 
-__inline VOID VIOSockDereferenceSocketObject(IN PSOCKET_CONTEXT pSocket)
+__inline VOID VIOSockDereferenceFileObject(IN PSOCKET_CONTEXT pSocket)
 {
-    ObDereferenceObject(WdfFileObjectWdmGetFileObject(pSocket->ThisSocket));
+    ObDereferenceObject(WdfFileObjectWdmGetFileObject(pSocket->File));
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -447,7 +460,11 @@ VIOSockInterruptInit(IN WDFDEVICE hDevice);
 //////////////////////////////////////////////////////////////////////////
 // Socket functions
 EVT_WDF_FILE_CLEANUP VIOSockCleanup;
-EVT_WDF_OBJECT_CONTEXT_CLEANUP VIOSockObjectCleanup;
+EVT_WDF_OBJECT_CONTEXT_CLEANUP VIOSockSocketObjectCleanup;
+
+_IRQL_requires_max_(DISPATCH_LEVEL) NTSTATUS VIOSockSocketCreate(IN WDFDEVICE hDevice,
+                                                                 IN WDFFILEOBJECT File,
+                                                                 OUT PSOCKET_CONTEXT *ppSocket);
 
 NTSTATUS
 VIOSockCreate(IN WDFDEVICE WdfDevice, IN WDFREQUEST Request);
@@ -456,10 +473,10 @@ NTSTATUS
 VIOSockDeviceControl(IN WDFREQUEST Request, IN ULONG IoControlCode, IN OUT size_t *pLength);
 
 WDFFILEOBJECT
-VIOSockGetSocketFromHandle(IN PDEVICE_CONTEXT pContext,
-                           IN ULONGLONG uSocket,
-                           IN BOOLEAN bIs32BitProcess,
-                           IN KPROCESSOR_MODE AccessMode);
+VIOSockGetFileFromHandle(IN PDEVICE_CONTEXT pContext,
+                         IN ULONGLONG uSocket,
+                         IN BOOLEAN bIs32BitProcess,
+                         IN KPROCESSOR_MODE AccessMode);
 
 VOID VIOSockHandleTransportReset(IN PDEVICE_CONTEXT pContext);
 
@@ -627,7 +644,7 @@ typedef struct _VIOSOCK_TX_ENTRY
     LIST_ENTRY ListEntry;
     WDFMEMORY Memory;
     WDFREQUEST Request;
-    WDFFILEOBJECT Socket;
+    WDFSOCKET Socket;
     PVOID Buffer;           // skb copy buffer VA, NULL otherwise
     WDFMEMORY BufferMemory; // lookaside handle of Buffer, WDF_NO_HANDLE otherwise
 
@@ -748,7 +765,7 @@ __inline BOOLEAN VIOSockTxMoreReplies(IN PDEVICE_CONTEXT pContext)
 }
 
 _Requires_lock_not_held_(pContext->TxLock) VOID VIOSockTxCleanup(PDEVICE_CONTEXT pContext,
-                                                                 WDFFILEOBJECT Socket,
+                                                                 WDFSOCKET Socket,
                                                                  NTSTATUS Status);
 
 VOID VIOSockWriteIoSuspend(IN PDEVICE_CONTEXT pContext);

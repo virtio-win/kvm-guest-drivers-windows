@@ -46,7 +46,6 @@ EVT_WDF_OBJECT_CONTEXT_CLEANUP _IRQL_requires_(PASSIVE_LEVEL) VIOSockEvtDriverCo
 #pragma alloc_text(INIT, DriverEntry)
 #pragma alloc_text(PAGE, VIOSockEvtDriverContextCleanup)
 #pragma alloc_text(INIT, VIOSockTimerInit)
-#pragma alloc_text(PAGE, VIOSockTimerCreate)
 #endif
 
 ULONG ulTimeIncrement;
@@ -109,8 +108,6 @@ NTSTATUS VIOSockTimerCreate(IN PVIOSOCK_TIMER pTimer, IN WDFOBJECT ParentObject,
 {
     WDF_OBJECT_ATTRIBUTES Attributes;
     WDF_TIMER_CONFIG timerConfig;
-
-    PAGED_CODE();
 
     pTimer->Deadline = MAXLONGLONG;
     pTimer->StartRefs = 0;
