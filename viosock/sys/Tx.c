@@ -40,7 +40,6 @@ EVT_WDF_TIMER VIOSockWriteTimerFunc;
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, VIOSockWriteQueueInit)
-#pragma alloc_text(PAGE, VIOSockWriteSocketQueueInit)
 #endif
 
 typedef struct _VIOSOCK_TX_PKT
@@ -476,7 +475,7 @@ _Requires_lock_not_held_(pContext->TxLock) static VOID VIOSockTxDequeue(PDEVICE_
 }
 
 _Requires_lock_not_held_(pContext->TxLock) VOID VIOSockTxCleanup(PDEVICE_CONTEXT pContext,
-                                                                 WDFFILEOBJECT Socket,
+                                                                 WDFSOCKET Socket,
                                                                  NTSTATUS Status)
 {
     LONG lCnt = 0;
@@ -1369,12 +1368,10 @@ VOID VIOSockWriteIoCanceledOnQueue(IN WDFQUEUE Queue, IN WDFREQUEST Request)
 NTSTATUS
 VIOSockWriteSocketQueueInit(IN PSOCKET_CONTEXT pSocket)
 {
-    WDFDEVICE hDevice = WdfFileObjectGetDevice(pSocket->ThisSocket);
+    WDFDEVICE hDevice = pSocket->Device;
     WDF_OBJECT_ATTRIBUTES queueAttributes;
     WDF_IO_QUEUE_CONFIG queueConfig;
     NTSTATUS status;
-
-    PAGED_CODE();
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_WRITE, "--> %s\n", __FUNCTION__);
 
