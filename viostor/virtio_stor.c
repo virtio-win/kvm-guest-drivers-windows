@@ -63,7 +63,7 @@ BOOLEAN
 VirtIoHwInitialize(IN PVOID DeviceExtension);
 
 BOOLEAN
-VirtIoHwReinitialize(IN PVOID DeviceExtension);
+VirtIoHwReinitialize(IN PVOID DeviceExtension, IN BOOLEAN InterruptLockHeld);
 
 BOOLEAN
 VirtIoBuildIo(IN PVOID DeviceExtension, IN PSCSI_REQUEST_BLOCK Srb);
@@ -984,7 +984,8 @@ BOOLEAN VioStorResetBus(IN PVOID DeviceExtension)
     RhelShutDown(DeviceExtension);
     CompletePendingRequestsOnReset(DeviceExtension);
 
-    if (!VirtIoHwReinitialize(DeviceExtension))
+    // HwStorResetBus/HwStorStartIo: StorPort does not hold InterruptLock here
+    if (!VirtIoHwReinitialize(DeviceExtension, FALSE))
     {
         RhelDbgPrint(TRACE_LEVEL_FATAL, " VioStorResetBus cannot reinitialize HW\n");
         /*
@@ -1306,6 +1307,13 @@ static VOID VirtIoConfigUpdated(PADAPTER_EXTENSION adaptExt)
     RhelDbgPrint(TRACE_LEVEL_INFORMATION, " Device Config Interrupt\n");
 
     RhelGetDiskGeometry(adaptExt);
+    /*
+     * No lock here: this runs inside HwStorInterrupt/HwMSIInterruptRoutine,
+     * where StorPort already holds InterruptLock for us and we are not
+     * allowed to acquire any further spin lock (StorPortAcquireSpinLock
+     * DDI docs) - we're already exclusive against the completion code that
+     * reads these same fields under InterruptLock.
+     */
     adaptExt->sense_info.senseKey = SCSI_SENSE_UNIT_ATTENTION;
     adaptExt->sense_info.additionalSenseCode = SCSI_ADSENSE_PARAMETERS_CHANGED;
     adaptExt->sense_info.additionalSenseCodeQualifier = SCSI_SENSEQ_CAPACITY_DATA_CHANGED;
@@ -1454,7 +1462,8 @@ VirtIoAdapterControl(IN PVOID DeviceExtension, IN SCSI_ADAPTER_CONTROL_TYPE Cont
             {
                 RhelDbgPrint(TRACE_LEVEL_VERBOSE, " ScsiRestartAdapter\n");
                 RhelShutDown(DeviceExtension);
-                if (!VirtIoHwReinitialize(DeviceExtension))
+                // StorPort calls ScsiRestartAdapter at DIRQL holding InterruptLock
+                if (!VirtIoHwReinitialize(DeviceExtension, TRUE))
                 {
                     RhelDbgPrint(TRACE_LEVEL_FATAL, " ScsiRestartAdapter Cannot reinitialize HW\n");
                     /* There are no virtqueues now, so make VirtIoBuildIo() fail new requests */
@@ -1473,7 +1482,7 @@ VirtIoAdapterControl(IN PVOID DeviceExtension, IN SCSI_ADAPTER_CONTROL_TYPE Cont
 }
 
 BOOLEAN
-VirtIoHwReinitialize(IN PVOID DeviceExtension)
+VirtIoHwReinitialize(IN PVOID DeviceExtension, IN BOOLEAN InterruptLockHeld)
 {
     PADAPTER_EXTENSION adaptExt = NULL;
     ULONGLONG old_features = 0;
@@ -1481,6 +1490,7 @@ VirtIoHwReinitialize(IN PVOID DeviceExtension)
      * running any passive-level code. Note that VirtIoFindAdapter is *not*
      * called on restart.
      */
+    NT_ASSERT(InterruptLockHeld ? (KeGetCurrentIrql() > DISPATCH_LEVEL) : (KeGetCurrentIrql() <= DISPATCH_LEVEL));
     adaptExt = (PADAPTER_EXTENSION)DeviceExtension;
     old_features = adaptExt->features;
     if (InitVirtIODevice(DeviceExtension) != SP_RETURN_FOUND)
@@ -1500,10 +1510,41 @@ VirtIoHwReinitialize(IN PVOID DeviceExtension)
 
     if (CHECKBIT((old_features ^ adaptExt->features), VIRTIO_BLK_F_RO))
     {
+        STOR_LOCK_HANDLE lockHandle = {0};
+
+        /*
+         * check_condition/sense_info are also written from
+         * VirtIoConfigUpdated() on another queue's interrupt and consumed
+         * from completion code on other CPUs, all under InterruptLock.
+         *
+         * From VioStorResetBus() (HwStorResetBus/HwStorStartIo) StorPort
+         * does not hold InterruptLock for us, so take it explicitly. From
+         * HwStorAdapterControl(ScsiRestartAdapter) StorPort already holds
+         * it at DIRQL (HW_ADAPTER_CONTROL DDI docs) and reacquiring it
+         * would deadlock, so rely on the caller's lock instead.
+         *
+         * Taking InterruptLock here still covers the dedicated
+         * config-vector message even though the adapter uses
+         * InterruptSynchronizationMode =
+         * InterruptSynchronizePerMessage (a separate lock per MSI-X
+         * message): per StorPortAcquireMSISpinLock's Remarks, a plain
+         * StorPortAcquireSpinLock(..., InterruptLock, ...) call acquires
+         * every message's lock in turn, not just one - confirmed
+         * deliberately, not an oversight.
+         */
+        if (!InterruptLockHeld)
+        {
+            StorPortAcquireSpinLock(DeviceExtension, InterruptLock, NULL, &lockHandle);
+        }
         adaptExt->sense_info.senseKey = SCSI_SENSE_DATA_PROTECT;
         adaptExt->sense_info.additionalSenseCode = SCSI_ADSENSE_WRITE_PROTECT;
         adaptExt->sense_info.additionalSenseCodeQualifier = SCSI_SENSEQ_SPACE_ALLOC_FAILED_WRITE_PROTECT; // SCSI_ADSENSE_NO_SENSE;
         adaptExt->check_condition = TRUE;
+        if (!InterruptLockHeld)
+        {
+            StorPortReleaseSpinLock(DeviceExtension, &lockHandle);
+        }
+
         DeviceChangeNotification(DeviceExtension, TRUE);
     }
     return TRUE;
