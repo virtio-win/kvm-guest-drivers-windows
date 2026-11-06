@@ -328,7 +328,7 @@ _Requires_lock_not_held_(pContext->BoundLock) PSOCKET_CONTEXT VIOSockBoundFindBy
     pSocket = VIOSockBoundEnum(pContext, VIOSockBoundFindByPortCallback, (PVOID)ulSrcPort);
     if (pSocket)
     {
-        VIOSockReferenceFileObject(pSocket);
+        VIOSockSocketObjectReference(pSocket);
     }
     WdfSpinLockRelease(pContext->BoundLock);
 
@@ -457,7 +457,7 @@ _Requires_lock_not_held_(pContext->ConnectedLock) PSOCKET_CONTEXT VIOSockConnect
     pSocket = VIOSockConnectedEnum(pContext, VIOSockConnectedFindByRxPktCallback, pPkt);
     if (pSocket)
     {
-        VIOSockReferenceFileObject(pSocket);
+        VIOSockSocketObjectReference(pSocket);
     }
     WdfSpinLockRelease(pContext->ConnectedLock);
 
@@ -790,8 +790,8 @@ _Requires_lock_not_held_(pListenSocket->StateLock) NTSTATUS VIOSockAcceptInitSoc
 
     WdfSpinLockAcquire(pListenSocket->StateLock);
     pAcceptSocket->EventsMask = ~FD_ACCEPT & pListenSocket->EventsMask;
-    // Inherited ref is dropped in VIOSockSocketObjectCleanup (object cleanup, not a close
-    // callback) so it fires even if a transport reset later fails this accept's create.
+    // Inherited ref is dropped in VIOSockFileObjectCleanup, which runs even if a transport
+    // reset later fails this accept's create.
     if (pAcceptSocket->EventsMask && pListenSocket->EventObject)
     {
         ObReferenceObject(pListenSocket->EventObject);
@@ -1028,9 +1028,8 @@ _Requires_lock_not_held_(pListenSocket->RxLock) static VOID VIOSockAcceptCleanup
     }
 }
 
-_IRQL_requires_max_(DISPATCH_LEVEL) NTSTATUS VIOSockSocketCreate(IN WDFDEVICE hDevice,
-                                                                 IN WDFFILEOBJECT File,
-                                                                 OUT PSOCKET_CONTEXT *ppSocket)
+_IRQL_requires_max_(DISPATCH_LEVEL) NTSTATUS VIOSockSocketObjectCreate(IN WDFDEVICE hDevice,
+                                                                       OUT PSOCKET_CONTEXT *ppSocket)
 {
     NTSTATUS status;
     WDF_OBJECT_ATTRIBUTES Attributes;
@@ -1038,9 +1037,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL) NTSTATUS VIOSockSocketCreate(IN WDFDEVICE hD
     PSOCKET_CONTEXT pSocket;
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, SOCKET_CONTEXT);
-    // Parented to the file until the socket gets a lifetime of its own (the device becomes the parent)
-    Attributes.ParentObject = File;
-    Attributes.EvtCleanupCallback = VIOSockSocketObjectCleanup;
+    Attributes.ParentObject = (WDFOBJECT)hDevice;
 
     status = WdfObjectCreate(&Attributes, &Socket);
     if (!NT_SUCCESS(status))
@@ -1052,11 +1049,46 @@ _IRQL_requires_max_(DISPATCH_LEVEL) NTSTATUS VIOSockSocketCreate(IN WDFDEVICE hD
     pSocket = GetSocketContext(Socket);
     pSocket->ThisSocket = Socket;
     pSocket->Device = hDevice;
-    pSocket->File = File;
+    pSocket->RefCount = 1;
     pSocket->SocketId = InterlockedIncrement(&GetDeviceContext(hDevice)->SocketId);
 
     *ppSocket = pSocket;
     return STATUS_SUCCESS;
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID VIOSockSocketObjectDereference(IN PSOCKET_CONTEXT pSocket)
+{
+    if (InterlockedDecrement(&pSocket->RefCount) != 0)
+    {
+        return;
+    }
+
+    if (!VIOSockIsFlag(pSocket, SOCK_DELETED))
+    {
+        // An unbalanced dereference dropped the owner's reference: leak the socket rather than free it under the owner
+        TraceEvents(TRACE_LEVEL_CRITICAL, DBG_SOCKET, "Socket %d released before its delete\n", pSocket->SocketId);
+        return;
+    }
+
+    // At DISPATCH_LEVEL WDF defers the dispose of the queues and timers to its PASSIVE_LEVEL worker
+    WdfObjectDelete(pSocket->ThisSocket);
+}
+
+// Drops the owner's reference; the object goes away with the last temporary one
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID VIOSockSocketObjectDelete(IN PSOCKET_CONTEXT pSocket)
+{
+    if (VIOSockSetFlag(pSocket, SOCK_DELETED))
+    {
+        // A second delete would drop a reference the owner no longer holds
+        TraceEvents(TRACE_LEVEL_CRITICAL,
+                    DBG_SOCKET,
+                    "Socket %d deleted twice, refs %d\n",
+                    pSocket->SocketId,
+                    pSocket->RefCount);
+        return;
+    }
+
+    VIOSockSocketObjectDereference(pSocket);
 }
 
 _IRQL_requires_max_(DISPATCH_LEVEL) static NTSTATUS VIOSockStreamSocketInit(IN PSOCKET_CONTEXT pSocket)
@@ -1176,7 +1208,6 @@ NTSTATUS VIOSockCreate(IN WDFDEVICE WdfDevice, IN WDFREQUEST Request)
 {
     WDFFILEOBJECT File = WdfRequestGetFileObject(Request);
     PDEVICE_CONTEXT pContext = GetDeviceContext(WdfDevice);
-    PSOCKET_CONTEXT pSocket;
     NTSTATUS status = STATUS_SUCCESS;
     WDF_REQUEST_PARAMETERS parameters;
 
@@ -1202,20 +1233,22 @@ NTSTATUS VIOSockCreate(IN WDFDEVICE WdfDevice, IN WDFREQUEST Request)
 
         ASSERT(EaBuffer);
 
-        status = VIOSockSocketCreate(WdfDevice, File, &pSocket);
-        if (!NT_SUCCESS(status))
-        {
-            return status;
-        }
-
-        GetFileContext(File)->Socket = pSocket;
-
         if (EaBuffer->EaValueLength >= sizeof(VIRTIO_VSOCK_PARAMS))
         {
+            PSOCKET_CONTEXT pSocket;
             PVIRTIO_VSOCK_PARAMS pParams = (PVIRTIO_VSOCK_PARAMS)((PCHAR)EaBuffer +
                                                                   ((ULONG_PTR)UFIELD_OFFSET(FILE_FULL_EA_INFORMATION,
                                                                                             EaName) +
                                                                    1 + EaBuffer->EaNameLength));
+
+            status = VIOSockSocketObjectCreate(WdfDevice, &pSocket);
+            if (!NT_SUCCESS(status))
+            {
+                return status;
+            }
+
+            GetFileContext(File)->Socket = pSocket;
+            pSocket->File = File;
 
             // accept() passes only the listening socket handle in the EA (Type stays
             // 0): the accepted socket inherits its type from the listener at match
@@ -1265,7 +1298,7 @@ NTSTATUS VIOSockCreate(IN WDFDEVICE WdfDevice, IN WDFREQUEST Request)
     else
     {
         // Control file for select and config retrieve, no socket behind it
-        TraceEvents(TRACE_LEVEL_INFORMATION, DBG_SOCKET, "Control file %p opened\n", File);
+        TraceEvents(TRACE_LEVEL_INFORMATION, DBG_CREATE_CLOSE, "Control file %p opened\n", File);
         status = STATUS_SUCCESS;
     }
 
@@ -1399,19 +1432,36 @@ VOID VIOSockCleanup(IN WDFFILEOBJECT File)
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_CREATE_CLOSE, "<-- %s\n", __FUNCTION__);
 }
 
-VOID VIOSockSocketObjectCleanup(IN WDFOBJECT Object)
+// Runs on the last close and on a failed create alike, so the file's reference is dropped once
+VOID VIOSockFileObjectCleanup(IN WDFOBJECT Object)
 {
-    PSOCKET_CONTEXT pSocket = GetSocketContext(Object);
+    PFILE_CONTEXT pFileContext = GetFileContext(Object);
+    PSOCKET_CONTEXT pSocket = pFileContext->Socket;
+    PKEVENT pEvent = NULL;
 
-    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_SOCKET, "--> %s\n", __FUNCTION__);
-
-    if (pSocket->EventObject)
+    if (!pSocket)
     {
-        ObDereferenceObject(pSocket->EventObject);
-        pSocket->EventObject = NULL;
+        return;
     }
 
-    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_SOCKET, "<-- %s\n", __FUNCTION__);
+    // The event belongs to the handle, while the socket may outlive the file and the Rx path still signals it.
+    // A create that failed before the lock was made has no event either.
+    if (pSocket->StateLock)
+    {
+        WdfSpinLockAcquire(pSocket->StateLock);
+        pEvent = pSocket->EventObject;
+        pSocket->EventObject = NULL;
+        pSocket->EventsMask = 0;
+        WdfSpinLockRelease(pSocket->StateLock);
+    }
+
+    if (pEvent)
+    {
+        ObDereferenceObject(pEvent);
+    }
+
+    pFileContext->Socket = NULL;
+    VIOSockSocketObjectDelete(pSocket);
 }
 
 __inline BOOLEAN VIOSockIsGuestAddrValid(IN PSOCKADDR_VM pAddr)
@@ -3183,7 +3233,7 @@ VOID VIOSockHandleTransportReset(IN PDEVICE_CONTEXT pContext)
 
         // Remove now (a late Rx mustn't match a torn-down socket); don't advance
         // i, the removed entry's successor slides into slot i.
-        VIOSockReferenceFileObject(pCurrentSocket);
+        VIOSockSocketObjectReference(pCurrentSocket);
         WdfCollectionRemove(pContext->ConnectedList, Socket);
         pCurrentSocket->InConnectedList = FALSE;
         InsertTailList(&resetList, &pCurrentSocket->ResetLink);
@@ -3219,7 +3269,7 @@ VOID VIOSockHandleTransportReset(IN PDEVICE_CONTEXT pContext)
             VIOSockWriteProcessQueue(pCurrentSocket);
         }
 
-        VIOSockDereferenceFileObject(pCurrentSocket);
+        VIOSockSocketObjectDereference(pCurrentSocket);
     }
 
     // CONNECTING and LISTEN sockets live in BoundList; reference but do not remove
@@ -3238,11 +3288,11 @@ VOID VIOSockHandleTransportReset(IN PDEVICE_CONTEXT pContext)
         switch (VIOSockStateGet(pCurrentSocket))
         {
             case VIOSOCK_STATE_CONNECTING:
-                VIOSockReferenceFileObject(pCurrentSocket);
+                VIOSockSocketObjectReference(pCurrentSocket);
                 InsertTailList(&resetList, &pCurrentSocket->ResetLink);
                 break;
             case VIOSOCK_STATE_LISTEN:
-                VIOSockReferenceFileObject(pCurrentSocket);
+                VIOSockSocketObjectReference(pCurrentSocket);
                 InsertTailList(&listenList, &pCurrentSocket->ResetLink);
                 break;
             default:
@@ -3273,7 +3323,7 @@ VOID VIOSockHandleTransportReset(IN PDEVICE_CONTEXT pContext)
             WdfRequestComplete(PendedRequest, STATUS_CONNECTION_RESET);
         }
 
-        VIOSockDereferenceFileObject(pCurrentSocket);
+        VIOSockSocketObjectDereference(pCurrentSocket);
     }
 
     // Drop each listener's stale wire pending connections.
@@ -3282,7 +3332,7 @@ VOID VIOSockHandleTransportReset(IN PDEVICE_CONTEXT pContext)
         PSOCKET_CONTEXT pCurrentSocket = CONTAINING_RECORD(RemoveHeadList(&listenList), SOCKET_CONTEXT, ResetLink);
 
         VIOSockAcceptDrainWire(pCurrentSocket);
-        VIOSockDereferenceFileObject(pCurrentSocket);
+        VIOSockSocketObjectDereference(pCurrentSocket);
     }
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_HW_ACCESS, "<-- %s\n", __FUNCTION__);

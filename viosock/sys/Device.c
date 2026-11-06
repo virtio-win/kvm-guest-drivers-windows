@@ -624,6 +624,7 @@ VIOSockEvtDeviceAdd(IN WDFDRIVER Driver, IN PWDFDEVICE_INIT DeviceInit)
     fileConfig.FileObjectClass = WdfFileObjectWdfCanUseFsContext;
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, FILE_CONTEXT);
+    Attributes.EvtCleanupCallback = VIOSockFileObjectCleanup;
 
     WdfDeviceInitSetFileObjectConfig(DeviceInit, &fileConfig, &Attributes);
 
