@@ -889,7 +889,7 @@ VOID VIOSockRxPktHandle(IN PDEVICE_CONTEXT pContext, IN PVIRTIO_VSOCK_HDR pPktHd
     PSOCKET_CONTEXT pSocket = NULL;
 
     // Referenced lookup: the collection lock is dropped before we touch the
-    // socket's per-file-object locks below, so pin the file object across the gap
+    // socket's own locks below, so pin the socket across the gap
     pSocket = VIOSockConnectedFindByRxPktLockedReferenced(pContext, pPktHdr);
     if (!pSocket)
     {
@@ -901,7 +901,7 @@ VOID VIOSockRxPktHandle(IN PDEVICE_CONTEXT pContext, IN PVIRTIO_VSOCK_HDR pPktHd
     if (pSocket && pSocket->type != pPktHdr->type)
     {
         TraceEvents(TRACE_LEVEL_WARNING, DBG_SOCKET, "Invalid socket %d type\n", pSocket->SocketId);
-        VIOSockDereferenceFileObject(pSocket);
+        VIOSockSocketObjectDereference(pSocket);
         pSocket = NULL;
     }
     if (!pSocket)
@@ -968,7 +968,7 @@ VOID VIOSockRxPktHandle(IN PDEVICE_CONTEXT pContext, IN PVIRTIO_VSOCK_HDR pPktHd
                 }
         }
 
-        VIOSockDereferenceFileObject(pSocket);
+        VIOSockSocketObjectDereference(pSocket);
     }
 
     if (bLoopback)

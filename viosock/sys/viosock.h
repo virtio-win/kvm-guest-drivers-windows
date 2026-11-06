@@ -224,6 +224,7 @@ typedef enum _VIOSOCK_STATE
     VIOSOCK_STATE_LISTEN = 4,
 } VIOSOCK_STATE;
 
+#define SOCK_DELETED   0x01 // the owner deleted the socket; only temporary references may still hold it
 #define SOCK_BOUND     0x02
 #define SOCK_LINGER    0x04
 #define SOCK_NON_BLOCK 0x08
@@ -325,7 +326,8 @@ typedef struct _SOCKET_CONTEXT
 
     WDFSOCKET ThisSocket;
     WDFDEVICE Device;
-    WDFFILEOBJECT File; // owning file; the socket is pinned by a reference on it
+    WDFFILEOBJECT File;     // owning file
+    volatile LONG RefCount; // the owner's reference plus temporary ones; the last one deletes the socket
 
     _Interlocked_ volatile LONG Flags;
     LONG SocketId; // for debug
@@ -438,15 +440,17 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FILE_CONTEXT, GetFileContext);
 
 #define IsLoopbackSocket(s)            (VIOSockIsFlag(s, SOCK_LOOPBACK))
 
-__inline VOID VIOSockReferenceFileObject(IN PSOCKET_CONTEXT pSocket)
-{
-    ObReferenceObject(WdfFileObjectWdmGetFileObject(pSocket->File));
-}
-
 __inline VOID VIOSockDereferenceFileObject(IN PSOCKET_CONTEXT pSocket)
 {
     ObDereferenceObject(WdfFileObjectWdmGetFileObject(pSocket->File));
 }
+
+_IRQL_requires_max_(DISPATCH_LEVEL) __inline VOID VIOSockSocketObjectReference(IN PSOCKET_CONTEXT pSocket)
+{
+    InterlockedIncrement(&pSocket->RefCount);
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID VIOSockSocketObjectDereference(IN PSOCKET_CONTEXT pSocket);
 
 //////////////////////////////////////////////////////////////////////////
 // Device functions
@@ -459,11 +463,11 @@ VIOSockInterruptInit(IN WDFDEVICE hDevice);
 //////////////////////////////////////////////////////////////////////////
 // Socket functions
 EVT_WDF_FILE_CLEANUP VIOSockCleanup;
-EVT_WDF_OBJECT_CONTEXT_CLEANUP VIOSockSocketObjectCleanup;
+EVT_WDF_OBJECT_CONTEXT_CLEANUP VIOSockFileObjectCleanup;
 
-_IRQL_requires_max_(DISPATCH_LEVEL) NTSTATUS VIOSockSocketCreate(IN WDFDEVICE hDevice,
-                                                                 IN WDFFILEOBJECT File,
-                                                                 OUT PSOCKET_CONTEXT *ppSocket);
+_IRQL_requires_max_(DISPATCH_LEVEL) NTSTATUS VIOSockSocketObjectCreate(IN WDFDEVICE hDevice,
+                                                                       OUT PSOCKET_CONTEXT *ppSocket);
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID VIOSockSocketObjectDelete(IN PSOCKET_CONTEXT pSocket);
 
 NTSTATUS
 VIOSockCreate(IN WDFDEVICE WdfDevice, IN WDFREQUEST Request);
