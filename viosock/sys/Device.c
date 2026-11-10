@@ -43,7 +43,7 @@ EVT_WDF_DEVICE_SELF_MANAGED_IO_SUSPEND VIOSockEvtDeviceSelfManagedIoSuspend;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_RESTART VIOSockEvtDeviceSelfManagedIoRestart;
 
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL VIOSockEvtIoDeviceControl;
-EVT_WDF_IO_QUEUE_IO_DEFAULT VIOSockEvtIoCreate;
+EVT_WDF_DEVICE_FILE_CREATE VIOSockEvtFileCreate;
 EVT_WDF_IO_IN_CALLER_CONTEXT VIOSockEvtIoInCallerContext;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP VIOSockSgCtxCleanup;
 EVT_WDF_REQUEST_CANCEL VIOSockSelectCancel;
@@ -170,7 +170,7 @@ VIOSockPoll(IN WDFREQUEST Request,
 #pragma alloc_text(PAGE, VIOSockDeviceGetConfig)
 #pragma alloc_text(PAGE, VIOSockDeviceGetAf)
 #pragma alloc_text(PAGE, VIOSockEvtIoDeviceControl)
-#pragma alloc_text(PAGE, VIOSockEvtIoCreate)
+#pragma alloc_text(PAGE, VIOSockEvtFileCreate)
 #pragma alloc_text(PAGE, VIOSockSelectInit)
 #pragma alloc_text(PAGE, VIOSockSelectCleanupFds)
 #pragma alloc_text(PAGE, VIOSockPollCleanupPkt)
@@ -611,16 +611,8 @@ VIOSockEvtDeviceAdd(IN WDFDRIVER Driver, IN PWDFDEVICE_INIT DeviceInit)
         return status;
     }
 
-    // Configure file object callbacks.
-    // Create is not handled here: it is routed to a dedicated I/O queue below (see
-    // WdfDeviceConfigureRequestDispatching for WdfRequestTypeCreate). This is required
-    // so that accept() - which is dispatched as IRP_MJ_CREATE - can be parked on the
-    // listen socket's AcceptQueue via WdfRequestForwardToIoQueue (which is only
-    // legal for requests obtained from an I/O queue).
-    WDF_FILEOBJECT_CONFIG_INIT(&fileConfig,
-                               WDF_NO_EVENT_CALLBACK, // Create (routed to the create queue)
-                               WDF_NO_EVENT_CALLBACK, // Close
-                               VIOSockCleanup);
+    // Create runs in the caller's context: an accept's create references the listener by handle
+    WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, VIOSockEvtFileCreate, WDF_NO_EVENT_CALLBACK, VIOSockEvtFileCleanup);
     fileConfig.FileObjectClass = WdfFileObjectWdfCanUseFsContext;
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, FILE_CONTEXT);
@@ -671,22 +663,6 @@ VIOSockEvtDeviceAdd(IN WDFDRIVER Driver, IN PWDFDEVICE_INIT DeviceInit)
 
     pContext->ThisDevice = hDevice;
 
-    WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
-    Attributes.ParentObject = hDevice;
-
-    status = WdfLookasideListCreate(&Attributes,
-                                    sizeof(VIOSOCK_ACCEPT_ENTRY),
-                                    NonPagedPoolNx,
-                                    &Attributes,
-                                    VIOSOCK_DRIVER_MEMORY_TAG,
-                                    &pContext->AcceptMemoryList);
-
-    if (!NT_SUCCESS(status))
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "WdfLookasideListCreate failed: 0x%x\n", status);
-        return status;
-    }
-
     // Create parallel queue for IoCtl requests.
     // Power-managed: IOCTL_SELECT / WSAPoll are held driver-owned (cancelable) for an
     // indeterminate time on this queue. Rather than hang the D0->Dx transition, they are
@@ -712,34 +688,6 @@ VIOSockEvtDeviceAdd(IN WDFDRIVER Driver, IN PWDFDEVICE_INIT DeviceInit)
         TraceEvents(TRACE_LEVEL_ERROR,
                     DBG_INIT,
                     "WdfDeviceConfigureRequestDispatching failed (IoCtrl Queue): 0x%x\n",
-                    status);
-        return status;
-    }
-
-    // Create parallel queue for Create (IRP_MJ_CREATE) requests.
-    // Not power-managed: a create is a short setup operation that should complete
-    // regardless of power state. The long-lived accept() park happens on the listen
-    // socket's power-managed AcceptQueue, to which VIOSockAcceptForward forwards the
-    // create request (legal because the request is now obtained from this queue).
-    WDF_IO_QUEUE_CONFIG_INIT(&queueConfig, WdfIoQueueDispatchParallel);
-    queueConfig.EvtIoDefault = VIOSockEvtIoCreate;
-    queueConfig.PowerManaged = WdfFalse;
-
-    status = WdfIoQueueCreate(hDevice, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, &pContext->CreateQueue);
-
-    if (!NT_SUCCESS(status))
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "WdfIoQueueCreate failed (Create Queue): 0x%x\n", status);
-        return status;
-    }
-
-    status = WdfDeviceConfigureRequestDispatching(hDevice, pContext->CreateQueue, WdfRequestTypeCreate);
-
-    if (!NT_SUCCESS(status))
-    {
-        TraceEvents(TRACE_LEVEL_ERROR,
-                    DBG_INIT,
-                    "WdfDeviceConfigureRequestDispatching failed (Create Queue): 0x%x\n",
                     status);
         return status;
     }
@@ -1078,19 +1026,13 @@ static VOID VIOSockEvtIoDeviceControl(IN WDFQUEUE Queue,
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_IOCTLS, "<-- %s, status: 0x%08x\n", __FUNCTION__, status);
 }
 
-static VOID VIOSockEvtIoCreate(IN WDFQUEUE Queue, IN WDFREQUEST Request)
+static VOID VIOSockEvtFileCreate(IN WDFDEVICE WdfDevice, IN WDFREQUEST Request, IN WDFFILEOBJECT File)
 {
-    WDFDEVICE WdfDevice = WdfIoQueueGetDevice(Queue);
-    NTSTATUS status;
+    UNREFERENCED_PARAMETER(File);
 
     PAGED_CODE();
 
-    status = VIOSockCreate(WdfDevice, Request);
-
-    if (status != STATUS_PENDING)
-    {
-        WdfRequestComplete(Request, status);
-    }
+    WdfRequestComplete(Request, VIOSockCreate(WdfDevice, Request));
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -1235,7 +1177,7 @@ __inline BOOLEAN VIOSockSelectPeerClosed(IN PSOCKET_CONTEXT pSocket)
 
 __inline BOOLEAN VIOSockSelectReadable(IN PSOCKET_CONTEXT pSocket)
 {
-    return VIOSockRxReadReady(pSocket) || !!pSocket->AcceptPended || VIOSockSelectPeerClosed(pSocket);
+    return VIOSockRxReadReady(pSocket) || VIOSockAcceptReady(pSocket) || VIOSockSelectPeerClosed(pSocket);
 }
 
 __inline BOOLEAN VIOSockSelectWritable(IN PSOCKET_CONTEXT pSocket)
@@ -1257,7 +1199,7 @@ static USHORT VIOSockMapEventsToPollRevents(IN PSOCKET_CONTEXT pSocket, IN USHOR
     PAGED_CODE();
 
     // Read side: readable (>= SO_RCVLOWAT bytes buffered) or a pending accept
-    if (VIOSockRxReadReady(pSocket) || pSocket->AcceptPended)
+    if (VIOSockRxReadReady(pSocket) || VIOSockAcceptReady(pSocket))
     {
         revents |= POLLRDNORM;
     }
