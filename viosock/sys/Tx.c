@@ -585,14 +585,13 @@ PVIOSOCK_TX_ENTRY VIOSockTxAllocateEntry(IN PDEVICE_CONTEXT pContext,
         pTxEntry->PacketHeader.dst_port = pSocket->dst_port;
         pTxEntry->PacketHeader.type = (USHORT)pSocket->type;
 
-        // Snapshot the credit fields (as Linux does at skb creation): the
-        // entry never touches the socket afterwards; the Socket handle above
-        // stays a plain cookie (loopback routing at insert, debugging).
+        // Snapshot the credit fields, as Linux does at skb creation
         VIOSockRxIncTxPkt(pSocket, &CreditHdr);
         pTxEntry->PacketHeader.buf_alloc = CreditHdr.buf_alloc;
         pTxEntry->PacketHeader.fwd_cnt = CreditHdr.fwd_cnt;
 
-        WdfObjectReference(pTxEntry->Socket);
+        // The entry accounts its payload back to the socket once the host consumes it
+        VIOSockSocketObjectReference(pSocket);
         bSkipSgList = IsLoopbackSocket(pSocket);
     }
     else
@@ -658,7 +657,7 @@ VOID VIOSockTxFreeEntry(PVIOSOCK_TX_ENTRY pTxEntry)
 
     if (pTxEntry->Socket != WDF_NO_HANDLE)
     {
-        WdfObjectDereference(pTxEntry->Socket);
+        VIOSockSocketObjectDereference(GetSocketContext(pTxEntry->Socket));
     }
     WdfObjectDelete(pTxEntry->Memory);
 }

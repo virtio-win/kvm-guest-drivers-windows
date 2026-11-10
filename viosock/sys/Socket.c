@@ -545,7 +545,7 @@ _Requires_lock_held_(pSocket->RxLock) static VOID VIOSockPendedRequestCleanup(PS
         VIOSockTimerDeref(&pSocket->PendedTimer, TRUE);
     }
     pSocket->PendedRequest = WDF_NO_HANDLE;
-    WdfObjectDereference(pSocket->ThisSocket);
+    VIOSockSocketObjectDereference(pSocket);
 }
 
 static VOID VIOSockPendedRequestCancel(IN WDFREQUEST Request)
@@ -630,7 +630,8 @@ _Requires_lock_held_(pSocket->RxLock) NTSTATUS VIOSockPendedRequestSet(IN PSOCKE
         return STATUS_IO_TIMEOUT;
     }
 
-    WdfObjectReference(pSocket->ThisSocket);
+    // The cancel routine takes the socket's RxLock, which lives as long as the socket object
+    VIOSockSocketObjectReference(pSocket);
     pRequest->ParentSocket = pSocket->ThisSocket;
     pSocket->PendedRequest = Request;
 
