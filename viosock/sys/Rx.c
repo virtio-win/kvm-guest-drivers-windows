@@ -841,14 +841,12 @@ VOID VIOSockRxPktHandleDisconnecting(IN PSOCKET_CONTEXT pSocket, IN PVIRTIO_VSOC
 static VOID VIOSockRxPktHandleListen(IN PSOCKET_CONTEXT pSocket, IN PVIRTIO_VSOCK_HDR pPkt)
 {
     PDEVICE_CONTEXT pContext = GetDeviceContextFromSocket(pSocket);
-    NTSTATUS status;
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_SOCKET, "--> %s\n", __FUNCTION__);
 
     if (pPkt->op == VIRTIO_VSOCK_OP_RST)
     {
-        // remove pended accept
-        VIOSockAcceptRemovePkt(pSocket, pPkt);
+        VIOSockAcceptReset(pSocket, pPkt);
         return;
     }
     else if (pPkt->op != VIRTIO_VSOCK_OP_REQUEST)
@@ -864,12 +862,7 @@ static VOID VIOSockRxPktHandleListen(IN PSOCKET_CONTEXT pSocket, IN PVIRTIO_VSOC
         return;
     }
 
-    status = VIOSockAcceptEnqueuePkt(pSocket, pPkt);
-    if (!NT_SUCCESS(status))
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, DBG_SOCKET, "VIOSockAcceptEnqueuePkt failed: 0x%x\n", status);
-        VIOSockSendResetNoSock(pContext, pPkt);
-    }
+    VIOSockAcceptRequest(pSocket, pPkt);
 }
 
 // Whether a packet without a live socket gets an RST reply. Never for RST

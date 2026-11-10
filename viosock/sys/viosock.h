@@ -110,6 +110,10 @@ typedef struct VirtIOBufferDescriptor VIOSOCK_SG_DESC, *PVIOSOCK_SG_DESC;
 
 #define LAST_RESERVED_PORT               1023
 #define MAX_PORT_RETRIES                 24
+
+// Each queued connection is a full socket
+#define VIOSOCK_BACKLOG_MAX              200
+#define VIOSOCK_BACKLOG_HINT_MAX         65535
 //////////////////////////////////////////////////////////////////////////
 #define VIOSOCK_TIMER_TOLERANCE          MSEC_TO_NANO(50)
 #define VIOSOCK_TIMER_TOLERANCE_TICKS    llTimerToleranceTicks
@@ -171,8 +175,6 @@ typedef struct _DEVICE_CONTEXT
     WDFLOOKASIDE TxSmallBufferMemoryList; // 2-page skb copy buffers (short sends, tail/credit-squeezed chunks)
     _Interlocked_ volatile LONG TxPktAllocated;
 
-    WDFLOOKASIDE AcceptMemoryList;
-
     // Events
     PVIOSOCK_VQ EvtVq;
     PVIRTIO_VSOCK_EVENT EvtVA;
@@ -199,7 +201,6 @@ typedef struct _DEVICE_CONTEXT
     _Guarded_by_(SelectLock) BOOLEAN PowerSuspended;
 
     WDFQUEUE IoCtlQueue;
-    WDFQUEUE CreateQueue;
     // Manual queue holding pended SIO_ADDRESS_LIST_CHANGE requests until the guest
     // CID changes on a transport reset (completed from VIOSockEvtVqProcess).
     WDFQUEUE AddrChangeQueue;
@@ -222,24 +223,29 @@ typedef enum _VIOSOCK_STATE
     VIOSOCK_STATE_CONNECTED = 2,
     VIOSOCK_STATE_CLOSING = 3,
     VIOSOCK_STATE_LISTEN = 4,
+    VIOSOCK_STATE_ACCEPTING = 5, // queued child of a conditional-accept listener, no RESPONSE sent yet
 } VIOSOCK_STATE;
 
-#define SOCK_DELETED   0x01 // the owner deleted the socket; only temporary references may still hold it
-#define SOCK_BOUND     0x02
-#define SOCK_LINGER    0x04
-#define SOCK_NON_BLOCK 0x08
-#define SOCK_LOOPBACK  0x10
-#define SOCK_CLEANUP   0x20
-#define SOCK_CONNECT   0x40  // outbound: connect() was issued on this socket (distinguishes it from an accepted socket)
-#define SOCK_TX_WAIT   0x80  // a non-blocking send returned STATUS_CANT_WAIT; re-arm FD_WRITE when TX space reopens
-#define SOCK_RESET     0x100 // abortive reset (peer OP_RST or transport reset) — recv/send report WSAECONNRESET
+// clang-format off
+#define SOCK_DELETED            0x001 // the owner deleted the socket; only temporary references may still hold it
+#define SOCK_BOUND              0x002
+#define SOCK_LINGER             0x004
+#define SOCK_NON_BLOCK          0x008
+#define SOCK_LOOPBACK           0x010
+#define SOCK_CLEANUP            0x020
+#define SOCK_CONNECT            0x040 // outbound: connect() was issued on this socket (distinguishes it from an accepted socket)
+#define SOCK_TX_WAIT            0x080 // a non-blocking send returned STATUS_CANT_WAIT; re-arm FD_WRITE when TX space reopens
+#define SOCK_RESET              0x100 // abortive reset (peer OP_RST or transport reset) — recv/send report WSAECONNRESET
+#define SOCK_CONDITIONAL_ACCEPT 0x200 // SO_CONDITIONAL_ACCEPT: a child answers OP_RESPONSE only once accepted
+#define SOCK_ACCEPT_OFFERED     0x400 // queued child handed out by WAIT_FOR_LISTEN, invisible to other waiters
+// clang-format on
 
 //
 // WSAPoll entry point on the LSP path: ws2_32!WSAPoll packs the caller's
 // WSAPOLLFD array into a single WSAPOLLDATA and dispatches via WSPIoctl.
 // Kernel cannot include winsock2.h / mswsock.h, so mirror the layouts here.
 //
-#define SIO_EXT_POLL   _WSAIORW(IOC_WS2, 31)
+#define SIO_EXT_POLL _WSAIORW(IOC_WS2, 31)
 
 #ifndef POLLRDNORM
 #define POLLRDNORM 0x0100
@@ -303,21 +309,6 @@ typedef struct _VIOSOCK_POLL_DATA32
 C_ASSERT(FIELD_OFFSET(VIOSOCK_POLL_DATA, Result) == FIELD_OFFSET(VIOSOCK_POLL_DATA32, Result));
 C_ASSERT(FIELD_OFFSET(VIOSOCK_POLL_DATA, Fds) == FIELD_OFFSET(VIOSOCK_POLL_DATA32, Fds));
 C_ASSERT(FIELD_OFFSET(VIOSOCK_POLL_DATA, Timeout) == FIELD_OFFSET(VIOSOCK_POLL_DATA32, Timeout));
-
-typedef struct _VIOSOCK_ACCEPT_ENTRY
-{
-    LIST_ENTRY ListEntry;
-    WDFMEMORY Memory;
-    ULONG32 dst_cid;
-    ULONG32 dst_port;
-    ULONG32 peer_buf_alloc;
-    ULONG32 peer_fwd_cnt;
-    // Device ResetGeneration captured when this incoming connection (OP_REQUEST)
-    // was queued. A transport reset arriving before the accept completes bumps the
-    // generation, so VIOSockConnectedAdd rejects the accept instead of promoting a
-    // dead connection to CONNECTED.
-    ULONG Generation;
-} VIOSOCK_ACCEPT_ENTRY, *PVIOSOCK_ACCEPT_ENTRY;
 
 DECLARE_HANDLE(WDFSOCKET);
 
@@ -389,11 +380,13 @@ typedef struct _SOCKET_CONTEXT
     _Guarded_by_(RxLock) WDFREQUEST PendedRequest;
     _Guarded_by_(RxLock) VIOSOCK_TIMER PendedTimer;
 
-    _Guarded_by_(RxLock) LIST_ENTRY AcceptList;
+    _Guarded_by_(RxLock) LIST_ENTRY AcceptList; // child sockets not accepted yet
     LONG Backlog;
-    _Interlocked_ volatile LONG AcceptPended;
+    _Interlocked_ volatile LONG AcceptCount; // queued children plus ones being created
+    _Interlocked_ volatile LONG AcceptReady; // queued children not offered to a waiter
+    LIST_ENTRY AcceptLink;                   // a child's entry in its listener's AcceptList
 
-    // Pending accept() requests (multiple), power-managed WDF queue on the listen
+    // Pending WAIT_FOR_LISTEN requests, power-managed WDF queue on the listen
     // socket. Framework-owned while parked, so it does not block the D0->Dx
     // transition. Matched against AcceptList by VIOSockAcceptProcessQueue.
     WDFQUEUE AcceptQueue;
@@ -462,7 +455,7 @@ VIOSockInterruptInit(IN WDFDEVICE hDevice);
 
 //////////////////////////////////////////////////////////////////////////
 // Socket functions
-EVT_WDF_FILE_CLEANUP VIOSockCleanup;
+EVT_WDF_FILE_CLEANUP VIOSockEvtFileCleanup;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP VIOSockFileObjectCleanup;
 
 _IRQL_requires_max_(DISPATCH_LEVEL) NTSTATUS VIOSockSocketObjectCreate(IN WDFDEVICE hDevice,
@@ -542,14 +535,16 @@ _Requires_lock_not_held_(pSocket->RxLock) __declspec(noinline) NTSTATUS VIOSockP
                                                                                                     IN PSOCKET_CONTEXT pSocket,
                                                                                                     OUT WDFREQUEST *Request);
 
-_Requires_lock_not_held_(pListenSocket->StateLock) NTSTATUS VIOSockAcceptInitSocket(PSOCKET_CONTEXT pAcceptSocket,
-                                                                                    PSOCKET_CONTEXT pListenSocket);
+_Requires_lock_not_held_(pListenSocket->RxLock) VOID VIOSockAcceptRequest(IN PSOCKET_CONTEXT pListenSocket,
+                                                                          IN PVIRTIO_VSOCK_HDR pPkt);
 
-_Requires_lock_not_held_(pListenSocket->RxLock) NTSTATUS VIOSockAcceptEnqueuePkt(IN PSOCKET_CONTEXT pListenSocket,
-                                                                                 IN PVIRTIO_VSOCK_HDR pPkt);
+_Requires_lock_not_held_(pListenSocket->RxLock) VOID VIOSockAcceptReset(IN PSOCKET_CONTEXT pListenSocket,
+                                                                        IN PVIRTIO_VSOCK_HDR pPkt);
 
-_Requires_lock_not_held_(pListenSocket->RxLock) VOID VIOSockAcceptRemovePkt(IN PSOCKET_CONTEXT pListenSocket,
-                                                                            IN PVIRTIO_VSOCK_HDR pPkt);
+__inline BOOLEAN VIOSockAcceptReady(IN PSOCKET_CONTEXT pListenSocket)
+{
+    return pListenSocket->AcceptReady > 0;
+}
 
 // Pair backlogged connections (AcceptList) with pending accept requests
 // (AcceptQueue). Safe to call from any context that just enqueued to
