@@ -124,6 +124,107 @@ _Must_inspect_result_ int WSPAPI WSPStartup(_In_ WORD wVersionRequested,
     return ERROR_SUCCESS;
 }
 
+// Returns a handed-out connection to the driver: rejected (RST) or put back in the queue
+static BOOL VIOSockAcceptGiveBack(_In_ SOCKET s,
+                                  _In_ ULONG32 Sequence,
+                                  _In_ VIRTIO_VSOCK_DEFER_ACTION Action,
+                                  _Out_ LPINT lpErrno)
+{
+    VIRTIO_VSOCK_DEFER_ACCEPT Defer = {Sequence, Action};
+
+    if (VIOSockDeviceControl(s, IOCTL_SOCKET_DEFER_ACCEPT, &Defer, sizeof(Defer), NULL, 0, NULL, lpErrno))
+    {
+        return TRUE;
+    }
+
+    TraceEvents(TRACE_LEVEL_INFORMATION, DBG_SOCKET, "IOCTL_SOCKET_DEFER_ACCEPT failed: %d\n", *lpErrno);
+    // The connection is already gone (peer or transport reset)
+    return *lpErrno == WSAECONNABORTED;
+}
+
+// Asks the application about the connection; ERROR_SUCCESS means accept it
+static int VIOSockAcceptCondition(_In_ SOCKET s,
+                                  _In_ PVIRTIO_VSOCK_LISTEN_RESPONSE pConnection,
+                                  _In_ LPCONDITIONPROC lpfnCondition,
+                                  _In_opt_ DWORD_PTR dwCallbackData,
+                                  _Out_ LPINT lpErrno)
+{
+    SOCKADDR_VM CallerAddr = {AF_VSOCK, 0, pConnection->RemotePort, pConnection->RemoteCid};
+    SOCKADDR_VM CalleeAddr = {AF_VSOCK, 0, pConnection->LocalPort, pConnection->LocalCid};
+    WSABUF CallerId = {sizeof(CallerAddr), (char *)&CallerAddr};
+    WSABUF CalleeId = {sizeof(CalleeAddr), (char *)&CalleeAddr};
+    GROUP g = 0;
+    int iVerdict;
+
+    iVerdict = lpfnCondition(&CallerId, NULL, NULL, NULL, &CalleeId, NULL, &g, dwCallbackData);
+    if (iVerdict == CF_ACCEPT)
+    {
+        *lpErrno = ERROR_SUCCESS;
+        return ERROR_SUCCESS;
+    }
+
+    // Anything but CF_DEFER refuses the connection
+    if (!VIOSockAcceptGiveBack(s,
+                               pConnection->Sequence,
+                               (iVerdict == CF_DEFER) ? VIRTIO_VSOCK_DEFER_POSTPONE : VIRTIO_VSOCK_DEFER_REJECT,
+                               lpErrno))
+    {
+        return SOCKET_ERROR;
+    }
+
+    *lpErrno = (iVerdict == CF_REJECT) ? WSAECONNREFUSED : (iVerdict == CF_DEFER) ? WSATRY_AGAIN : WSAEINVAL;
+    return SOCKET_ERROR;
+}
+
+// Takes a connection queued on the listen socket and creates the accepted socket's file for it
+static HANDLE VIOSockAcceptConnection(_In_ SOCKET s,
+                                      _In_opt_ LPCONDITIONPROC lpfnCondition,
+                                      _In_opt_ DWORD_PTR dwCallbackData,
+                                      _Out_ PVIRTIO_VSOCK_LISTEN_RESPONSE pConnection,
+                                      _Out_ LPINT lpErrno)
+{
+    VIRTIO_VSOCK_PARAMS SocketParams = {0};
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+
+    SocketParams.Socket = s;
+
+    // The create fails with WSAECONNABORTED when the connection went away after the wait
+    do
+    {
+        if (!VIOSockDeviceControl(s,
+                                  IOCTL_SOCKET_WAIT_FOR_LISTEN,
+                                  NULL,
+                                  0,
+                                  pConnection,
+                                  sizeof(*pConnection),
+                                  NULL,
+                                  lpErrno))
+        {
+            TraceEvents(TRACE_LEVEL_INFORMATION, DBG_SOCKET, "IOCTL_SOCKET_WAIT_FOR_LISTEN failed: %d\n", *lpErrno);
+            return INVALID_HANDLE_VALUE;
+        }
+
+        if (lpfnCondition &&
+            VIOSockAcceptCondition(s, pConnection, lpfnCondition, dwCallbackData, lpErrno) != ERROR_SUCCESS)
+        {
+            return INVALID_HANDLE_VALUE;
+        }
+
+        SocketParams.Sequence = pConnection->Sequence;
+        hFile = VIOSockCreateFile(&SocketParams, VIOSockIsSyncSocket(s), lpErrno);
+    } while (hFile == INVALID_HANDLE_VALUE && *lpErrno == WSAECONNABORTED);
+
+    // The connection is still offered to us: let another accept take it
+    if (hFile == INVALID_HANDLE_VALUE)
+    {
+        int iGiveBackErrno;
+
+        VIOSockAcceptGiveBack(s, pConnection->Sequence, VIRTIO_VSOCK_DEFER_RETURN, &iGiveBackErrno);
+    }
+
+    return hFile;
+}
+
 _Must_inspect_result_ SOCKET WSPAPI VIOSockAccept(_In_ SOCKET s,
                                                   _Out_writes_bytes_to_opt_(*addrlen,
                                                                             *addrlen) struct sockaddr FAR *addr,
@@ -133,10 +234,7 @@ _Must_inspect_result_ SOCKET WSPAPI VIOSockAccept(_In_ SOCKET s,
                                                   _Out_ LPINT lpErrno)
 {
     HANDLE hFile;
-    VIRTIO_VSOCK_PARAMS SocketParams = {0};
-
-    UNREFERENCED_PARAMETER(lpfnCondition);
-    UNREFERENCED_PARAMETER(dwCallbackData);
+    VIRTIO_VSOCK_LISTEN_RESPONSE Connection = {0};
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_SOCKET, "--> %s\n", __FUNCTION__);
 
@@ -154,12 +252,9 @@ _Must_inspect_result_ SOCKET WSPAPI VIOSockAccept(_In_ SOCKET s,
         return INVALID_SOCKET;
     }
 
-    SocketParams.Socket = s;
-
-    hFile = VIOSockCreateFile(&SocketParams, VIOSockIsSyncSocket(s), lpErrno);
+    hFile = VIOSockAcceptConnection(s, lpfnCondition, dwCallbackData, &Connection, lpErrno);
     if (INVALID_HANDLE_VALUE == hFile)
     {
-        TraceEvents(TRACE_LEVEL_ERROR, DBG_SOCKET, "VIOSockOpenFile failed: %u\n", *lpErrno);
         return INVALID_SOCKET;
     }
 
@@ -171,12 +266,13 @@ _Must_inspect_result_ SOCKET WSPAPI VIOSockAccept(_In_ SOCKET s,
     }
     else if (addr && addrlen)
     {
-        if (VIOSockGetPeerName(s, addr, addrlen, lpErrno) != ERROR_SUCCESS)
-        {
-            TraceEvents(TRACE_LEVEL_ERROR, DBG_SOCKET, "VIOSockGetPeerName failed: %u\n", *lpErrno);
-            s = INVALID_SOCKET;
-            CloseHandle(hFile);
-        }
+        PSOCKADDR_VM pAddr = (PSOCKADDR_VM)addr;
+
+        ZeroMemory(pAddr, sizeof(*pAddr));
+        pAddr->svm_family = AF_VSOCK;
+        pAddr->svm_cid = Connection.RemoteCid;
+        pAddr->svm_port = Connection.RemotePort;
+        *addrlen = sizeof(*pAddr);
     }
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_SOCKET, "<-- %s\n", __FUNCTION__);
