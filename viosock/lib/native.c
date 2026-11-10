@@ -108,6 +108,7 @@ NTSTATUS NTAPI NtQueryInformationFile(_In_ HANDLE FileHandle,
 #define STATUS_CONNECTION_INVALID         ((NTSTATUS)0xC000023AL)
 #define STATUS_DEVICE_BUSY                ((NTSTATUS)0x80000011L)
 #define STATUS_PIPE_DISCONNECTED          ((NTSTATUS)0xC00000B0L)
+#define STATUS_CONNECTION_ABORTED         ((NTSTATUS)0xC0000241L)
 
 #ifndef STATUS_NOT_IMPLEMENTED
 // repurposed: an unknown/unsupported socket option (getsockopt/setsockopt),
@@ -137,6 +138,9 @@ INT NtStatusToWsaError(_In_ NTSTATUS Status)
             break;
         case STATUS_CONNECTION_RESET:
             wsaError = WSAECONNRESET;
+            break;
+        case STATUS_CONNECTION_ABORTED:
+            wsaError = WSAECONNABORTED;
             break;
         case STATUS_INVALID_CONNECTION:
         case STATUS_CONNECTION_INVALID:
