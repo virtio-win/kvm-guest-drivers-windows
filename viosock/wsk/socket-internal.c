@@ -43,6 +43,7 @@
 
 _Must_inspect_result_ static NTSTATUS _VioSocketCreate(_In_ PWSK_CLIENT Client,
                                                        _In_opt_ PVIOWSK_SOCKET ListenSocket,
+                                                       _In_ ULONG32 Sequence,
                                                        _In_ ULONG SocketType,
                                                        _Out_ PHANDLE SocketFileHandle,
                                                        _Out_ PFILE_OBJECT *SocketFileObject)
@@ -70,6 +71,7 @@ _Must_inspect_result_ static NTSTATUS _VioSocketCreate(_In_ PWSK_CLIENT Client,
     if (ListenSocket != NULL)
     {
         SockParams.Socket = (ULONGLONG)ListenSocket->FileHandle;
+        SockParams.Sequence = Sequence;
     }
 
     SockParams.Type = SocketType;
@@ -124,6 +126,103 @@ static NTSTATUS _ConfigIrpComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID 
 
     DEBUG_EXIT_FUNCTION("0x%x", status);
     return status;
+}
+
+static NTSTATUS _VioSocketIOCTLSync(_In_ PVIOWSK_SOCKET Socket,
+                                    _In_ ULONG ControlCode,
+                                    _In_opt_ PVOID InputBuffer,
+                                    _In_ ULONG InputBufferLength,
+                                    _Out_opt_ PVOID OutputBuffer,
+                                    _In_ ULONG OutputBufferLength,
+                                    _Out_ PULONG_PTR Information)
+{
+    NTSTATUS Status = STATUS_UNSUCCESSFUL;
+    PIRP Irp = NULL;
+    KEVENT Event;
+
+    PAGED_CODE();
+    *Information = 0;
+    Irp = IoAllocateIrp(1, FALSE);
+    if (!Irp)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    KeInitializeEvent(&Event, NotificationEvent, FALSE);
+    IoSetCompletionRoutine(Irp, _ConfigIrpComplete, &Event, TRUE, TRUE, TRUE);
+    Status = VioWskIrpAcquire(Socket, Irp);
+    if (NT_SUCCESS(Status))
+    {
+        Status = VioWskSocketIOCTL(Socket,
+                                   ControlCode,
+                                   InputBuffer,
+                                   InputBufferLength,
+                                   OutputBuffer,
+                                   OutputBufferLength,
+                                   Irp,
+                                   NULL);
+        if (Status == STATUS_PENDING)
+        {
+            KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
+            Status = Irp->IoStatus.Status;
+        }
+
+        *Information = Irp->IoStatus.Information;
+    }
+
+    IoFreeIrp(Irp);
+    return Status;
+}
+
+// Takes a connection queued on the listen socket and creates the accepted socket's file for it
+_Must_inspect_result_ static NTSTATUS _VioSocketAccept(_In_ PWSK_CLIENT Client,
+                                                       _In_ PVIOWSK_SOCKET ListenSocket,
+                                                       _Out_ PHANDLE SocketFileHandle,
+                                                       _Out_ PFILE_OBJECT *SocketFileObject)
+{
+    NTSTATUS Status = STATUS_UNSUCCESSFUL;
+    VIRTIO_VSOCK_LISTEN_RESPONSE Connection = {0};
+    VIRTIO_VSOCK_DEFER_ACCEPT Defer;
+    ULONG_PTR Information = 0;
+
+    PAGED_CODE();
+    // The create fails with STATUS_CONNECTION_ABORTED when the connection went away after the wait
+    do
+    {
+        Status = _VioSocketIOCTLSync(ListenSocket,
+                                     IOCTL_SOCKET_WAIT_FOR_LISTEN,
+                                     NULL,
+                                     0,
+                                     &Connection,
+                                     sizeof(Connection),
+                                     &Information);
+        if (NT_SUCCESS(Status) && Information < sizeof(Connection))
+        {
+            Status = STATUS_INVALID_DEVICE_STATE;
+        }
+
+        if (!NT_SUCCESS(Status))
+        {
+            return Status;
+        }
+
+        Status = _VioSocketCreate(Client,
+                                  ListenSocket,
+                                  Connection.Sequence,
+                                  SOCK_STREAM,
+                                  SocketFileHandle,
+                                  SocketFileObject);
+    } while (Status == STATUS_CONNECTION_ABORTED);
+
+    // The connection is still offered to us: let another accept take it
+    if (!NT_SUCCESS(Status))
+    {
+        Defer.Sequence = Connection.Sequence;
+        Defer.Action = VIRTIO_VSOCK_DEFER_RETURN;
+        _VioSocketIOCTLSync(ListenSocket, IOCTL_SOCKET_DEFER_ACCEPT, &Defer, sizeof(Defer), NULL, 0, &Information);
+    }
+
+    return Status;
 }
 
 _Must_inspect_result_ NTSTATUS VioWskSocketInternal(_In_ PWSK_CLIENT Client,
@@ -233,7 +332,14 @@ _Must_inspect_result_ NTSTATUS VioWskSocketInternal(_In_ PWSK_CLIENT Client,
     }
 
     pSocket->WskSocket.Dispatch = &pSocket->ProviderDispatch;
-    Status = _VioSocketCreate(Client, ListenSocket, SOCK_STREAM, &pSocket->FileHandle, &pSocket->FileObject);
+    if (ListenSocket)
+    {
+        Status = _VioSocketAccept(Client, ListenSocket, &pSocket->FileHandle, &pSocket->FileObject);
+    }
+    else
+    {
+        Status = _VioSocketCreate(Client, NULL, 0, SOCK_STREAM, &pSocket->FileHandle, &pSocket->FileObject);
+    }
     if (!NT_SUCCESS(Status))
     {
         goto FreeSocket;
