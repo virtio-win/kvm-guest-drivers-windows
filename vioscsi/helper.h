@@ -147,6 +147,45 @@ VOID CompleteRequest(IN PVOID DeviceExtension, IN PSRB_TYPE Srb);
 
 VOID FirmwareRequest(IN PVOID DeviceExtension, IN PSRB_TYPE Srb);
 
+/* Device Memory Buffer bouncing. */
+
+/* Bounce the request through one DMB run (header, data-out, response,
+ * data-in), copy in the header and any data-out, and build srbExt->psgl[]
+ * with DMB offsets. VIRTIO_DMB_FULL: retry later; VIRTIO_DMB_TOO_BIG: fail. */
+virtio_dmb_map_result VioScsiDmbMapRequest(IN PVOID DeviceExtension, IN PSRB_TYPE Srb, IN PSRB_EXTENSION srbExt);
+
+/* Free the DMB run of a request the device will not complete. A no-op if the
+ * request holds no run. */
+VOID VioScsiDmbRelease(IN PVOID DeviceExtension, IN PSRB_EXTENSION srbExt);
+
+/* Copy the response and any data-in out of the DMB and free the run. A
+ * request without a run gets a failed response. */
+VOID VioScsiDmbCompleteRequest(IN PVOID DeviceExtension, IN PSRB_EXTENSION srbExt);
+
+/* Hand the DMB run of a request completed before the device returned its
+ * descriptors to the orphan slots of request queue @queue (0-based), under
+ * that queue's lock. The SRB no longer holds a run afterwards. A no-op if the
+ * request holds no run. */
+VOID VioScsiDmbOrphan(IN PVOID DeviceExtension, IN ULONG queue, IN PSRB_EXTENSION srbExt);
+
+/* Free the orphaned run of used entry @id of request queue @queue, under that
+ * queue's lock. FALSE if no orphan has that id. */
+BOOLEAN
+VioScsiDmbFreeOrphan(IN PVOID DeviceExtension, IN ULONG queue, IN ULONG_PTR id);
+
+/* Free every orphaned run, once the device no longer accesses the DMB. */
+VOID VioScsiDmbFreeAllOrphans(IN PVOID DeviceExtension);
+
+/* Allocate the DMB control page for the event nodes and the TMF. */
+BOOLEAN
+VioScsiDmbAllocControl(IN PVOID DeviceExtension);
+
+/* Snapshot a completed event node's event out of the DMB and clear its slot. */
+VOID VioScsiDmbFetchEvent(IN PVOID DeviceExtension, IN PVirtIOSCSIEventNode EventNode);
+
+/* Snapshot the TMF response out of the DMB into cmd->resp.tmf. */
+VOID VioScsiDmbFetchTmfResponse(IN PVOID DeviceExtension, IN PVirtIOSCSICmd cmd);
+
 extern VirtIOSystemOps VioScsiSystemOps;
 
 #endif ___HELPER_H___
