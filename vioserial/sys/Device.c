@@ -209,6 +209,12 @@ VIOSerialEvtDevicePrepareHardware(IN WDFDEVICE Device,
         return status;
     }
 
+    /* Opt into the Device Memory Buffer so vioserial works with a device that
+     * requires it. The in-buffers and control slices are allocated in D0
+     * entry, after the DMB is negotiated, and writes go through the shared
+     * layer's DMB bounce. */
+    VirtIOWdfDeviceDmbOptIn(&pContext->VDevice);
+
     pContext->consoleConfig.max_nr_ports = 1;
     pContext->DmaGroupTag = 0xD0000000;
 
@@ -440,17 +446,40 @@ VOID VIOSerialShutDownAllQueues(IN WDFOBJECT WdfDevice)
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_INIT, "<-- %s\n", __FUNCTION__);
 }
 
+/* In the DMB every in-buffer takes a page of a region the rings, the control
+ * page and the writes share. Give the in-buffers of all receive queues half
+ * of it, at most VIOSERIAL_DMB_IN_BUFFERS and at least one per queue. */
+static ULONG VIOSerialDmbInBuffers(IN PPORTS_DEVICE pContext)
+{
+    ULONG nr_rx = pContext->consoleConfig.max_nr_ports + (pContext->isHostMultiport ? 1 : 0);
+    ULONGLONG pages = virtio_dmb_size(&pContext->VDevice.VIODevice) / PAGE_SIZE / 2 / max(nr_rx, 1);
+
+    return (ULONG)max(1, min(pages, VIOSERIAL_DMB_IN_BUFFERS));
+}
+
 NTSTATUS
 VIOSerialFillQueue(IN struct virtqueue *vq, IN WDFSPINLOCK Lock, IN ULONG id)
 {
     NTSTATUS status = STATUS_SUCCESS;
     PPORT_BUFFER buf = NULL;
+    PPORTS_DEVICE pContext = CONTAINING_RECORD(vq->vdev->DeviceContext, PORTS_DEVICE, VDevice);
+    BOOLEAN dmb = VirtIOWdfDeviceDmbActive(&pContext->VDevice);
+    ULONG added = 0;
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_INIT, "--> %s\n", __FUNCTION__);
 
     for (;;)
     {
+        if (dmb && added == pContext->DmbInBuffers)
+        {
+            break;
+        }
         buf = VIOSerialAllocateSinglePageBuffer(vq->vdev, id);
+        if (buf == NULL && dmb && added)
+        {
+            /* The DMB ran out; the buffers we already posted will do. */
+            break;
+        }
         if (buf == NULL)
         {
             TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "VIOSerialAllocateBuffer failed\n");
@@ -472,6 +501,7 @@ VIOSerialFillQueue(IN struct virtqueue *vq, IN WDFSPINLOCK Lock, IN ULONG id)
             break;
         }
         WdfSpinLockRelease(Lock);
+        added++;
     }
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_INIT, "<-- %s\n", __FUNCTION__);
     return STATUS_SUCCESS;
@@ -507,20 +537,34 @@ VIOSerialEvtDeviceD0Entry(IN WDFDEVICE Device, IN WDF_POWER_DEVICE_STATE Previou
     else
     {
         status = VIOSerialInitAllQueues(Device);
-        if (NT_SUCCESS(status) && pContext->isHostMultiport)
-        {
-            status = VIOSerialFillQueue(pContext->c_ivq, pContext->CInVqLock, pContext->DmaGroupTag);
-        }
+        pContext->DmbInBuffers = VIOSerialDmbInBuffers(pContext);
 
+        /* Allocate the control page before the receive queues take their
+         * share of the DMB. A multiport device learns that we are ready only
+         * through the control channel, so fail without it. */
         if (NT_SUCCESS(status))
         {
             pContext->ControlDmaBlock = VirtIOWdfDeviceAllocDmaMemorySliced(&pContext->VDevice.VIODevice,
                                                                             PAGE_SIZE,
                                                                             sizeof(VIRTIO_CONSOLE_CONTROL));
+            if (pContext->ControlDmaBlock == NULL && pContext->isHostMultiport)
+            {
+                status = STATUS_INSUFFICIENT_RESOURCES;
+            }
+        }
+
+        if (NT_SUCCESS(status) && pContext->isHostMultiport)
+        {
+            status = VIOSerialFillQueue(pContext->c_ivq, pContext->CInVqLock, pContext->DmaGroupTag);
         }
 
         if (!NT_SUCCESS(status))
         {
+            if (pContext->ControlDmaBlock)
+            {
+                pContext->ControlDmaBlock->destroy(pContext->ControlDmaBlock);
+                pContext->ControlDmaBlock = NULL;
+            }
             pContext->DeviceOK = FALSE;
         }
     }
