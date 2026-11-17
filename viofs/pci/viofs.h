@@ -94,6 +94,18 @@ typedef struct _VIRTIO_FS_REQUEST
     BOOLEAN Cancellable;
     struct VirtIOBufferDescriptor SGTable[VIRT_FS_MAX_QUEUE_SIZE];
     PMDL Mdl;
+    // Links the request into DmbWaitList while it waits for DMB space.
+    LIST_ENTRY DmbWaitEntry;
+    BOOLEAN DmbRetried;
+    // The request is counted in DmbHolders.
+    BOOLEAN DmbHolder;
+    // VirtFsResubmitDmbWaiters took the request off DmbWaitList; if it has to
+    // wait again it goes back to the head.
+    BOOLEAN DmbWoken;
+    // The request is being submitted, and a cancel that arrived meanwhile is
+    // left to the submitting path. See VirtFsEndSubmit().
+    BOOLEAN Submitting;
+    BOOLEAN CancelDeferred;
 #endif
 } VIRTIO_FS_REQUEST, *PVIRTIO_FS_REQUEST;
 
@@ -126,6 +138,17 @@ typedef struct _DEVICE_CONTEXT
     WDFLOOKASIDE RequestsLookaside;
     SINGLE_LIST_ENTRY RequestsList;
     WDFSPINLOCK RequestsLock;
+
+    // Requests that found the Device Memory Buffer full, in arrival order, and
+    // the number of requests that may hold DMB space (see VirtFsStartTx).
+    // DmbParks counts additions to DmbWaitList. DmbDraining is set while
+    // VirtFsResubmitDmbWaiters runs, and DmbWakePending asks it for another
+    // round. All are protected by RequestsLock.
+    LIST_ENTRY DmbWaitList;
+    LONG DmbHolders;
+    ULONG DmbParks;
+    BOOLEAN DmbDraining;
+    BOOLEAN DmbWakePending;
 
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
@@ -163,7 +186,22 @@ EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL VirtFsEvtIoDeviceControl;
 EVT_WDF_IO_QUEUE_IO_STOP VirtFsEvtIoStop;
 EVT_WDF_IO_IN_CALLER_CONTEXT VirtFsEvtIoInCallerContext;
 
+typedef enum _VIRT_FS_DEQUEUE_WDF_RESULT
+{
+    // No request on RequestsList refers to the WDF request.
+    VirtFsWdfRequestNotFound,
+    // The request no longer refers to it; the caller completes it.
+    VirtFsWdfRequestCleared,
+    // The request is being submitted; the submitting path completes it.
+    VirtFsWdfRequestDeferred,
+} VIRT_FS_DEQUEUE_WDF_RESULT;
+
 BOOLEAN VirtFsDequeueRequest(PDEVICE_CONTEXT Context, PVIRTIO_FS_REQUEST Req);
-BOOLEAN VirtFsDequeueWdfRequest(PDEVICE_CONTEXT Context, WDFREQUEST WdfRequest);
+VIRT_FS_DEQUEUE_WDF_RESULT VirtFsDequeueWdfRequest(PDEVICE_CONTEXT Context, WDFREQUEST WdfRequest);
+#if VIRT_FS_DMAR
+VOID VirtFsResubmitDmbWaiters(PDEVICE_CONTEXT Context);
+VOID VirtFsDropRequests(PDEVICE_CONTEXT Context);
+BOOLEAN VirtFsReleaseTransfers(PDEVICE_CONTEXT Context, PVIRTIO_FS_REQUEST Request);
+#endif
 NTSTATUS AllocateVirtFSRequest(IN PDEVICE_CONTEXT Context, OUT PVIRTIO_FS_REQUEST *Request, PVOID InBuf);
 void FreeVirtFsRequest(IN PVIRTIO_FS_REQUEST Request);

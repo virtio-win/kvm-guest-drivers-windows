@@ -167,16 +167,49 @@ static NTSTATUS VirtFsEnqueueRequest(IN PDEVICE_CONTEXT Context, IN PVIRTIO_FS_R
 }
 #else
 
-void FailFsRequest(IN PDEVICE_CONTEXT Context, IN PVIRTIO_FS_REQUEST Request)
+// DMB holders. A request counts in DmbHolders from just before its Tx mapping
+// starts until both its transfers are released, so the count covers every
+// request that may hold DMB space, whether the device has it yet or not. A
+// request that finds the DMB full waits on DmbWaitList while the count is
+// nonzero, because a holder's release frees space, and fails only when it is
+// zero, because then nothing will. Every release that may let a waiter fit
+// resubmits the waiters.
+static VOID VirtFsAddHolder(IN PDEVICE_CONTEXT Context, IN PVIRTIO_FS_REQUEST Request)
 {
-    // failing FS request that already was queued but not sent
-    WDFREQUEST wdfReq;
-    TraceEvents(TRACE_LEVEL_ERROR,
-                DBG_IOCTL,
-                "%s: in %d, out %d",
-                __FUNCTION__,
-                Request->H2D_Params.size,
-                Request->D2H_Params.size);
+    WdfSpinLockAcquire(Context->RequestsLock);
+    if (!Request->DmbHolder)
+    {
+        Request->DmbHolder = TRUE;
+        Context->DmbHolders++;
+    }
+    WdfSpinLockRelease(Context->RequestsLock);
+}
+
+// Returns TRUE when the caller must resubmit the waiters. A Transient release
+// gives back space the request took in its current attempt, which it then
+// retries or waits for itself; that space was taken after the waiters last
+// failed to fit, so it wakes them only when it leaves no holder, and a waiter
+// may fail. Waking them for each such release would hand the space back and
+// forth between a woken waiter and itself.
+static BOOLEAN VirtFsDropHolder(IN PDEVICE_CONTEXT Context, IN PVIRTIO_FS_REQUEST Request, IN BOOLEAN Transient)
+{
+    BOOLEAN wake = FALSE;
+
+    WdfSpinLockAcquire(Context->RequestsLock);
+    if (Request->DmbHolder)
+    {
+        Request->DmbHolder = FALSE;
+        Context->DmbHolders--;
+        wake = !Transient || Context->DmbHolders == 0;
+    }
+    WdfSpinLockRelease(Context->RequestsLock);
+    return wake;
+}
+
+// Releases the transfers Request still holds. Returns TRUE when the caller
+// must resubmit the waiters.
+BOOLEAN VirtFsReleaseTransfers(IN PDEVICE_CONTEXT Context, IN PVIRTIO_FS_REQUEST Request)
+{
     if (Request->H2D_Params.transaction)
     {
         VirtIOWdfDeviceDmaTxComplete(&Context->VDevice.VIODevice, Request->H2D_Params.transaction);
@@ -187,11 +220,69 @@ void FailFsRequest(IN PDEVICE_CONTEXT Context, IN PVIRTIO_FS_REQUEST Request)
         VirtIOWdfDeviceDmaRxComplete(&Context->VDevice.VIODevice, Request->D2H_Params.transaction, 0);
         Request->D2H_Params.transaction = NULL;
     }
+    return VirtFsDropHolder(Context, Request, FALSE);
+}
+
+// Cancellation during submission. A request is submitting from the moment it
+// goes on RequestsList or VirtFsResubmitDmbWaiters takes it off DmbWaitList,
+// until it is posted to the ring, waits on DmbWaitList again or fails; only
+// in that window does the submission read the buffers of its WDF request.
+// While Submitting is set, EvtRequestCancel and a queue purge only set
+// CancelDeferred and leave Request alone, and the submitting path ends the
+// window by failing the request instead of posting or parking it, which
+// completes the WDF request with STATUS_CANCELLED. Outside the window they
+// clear Request and complete the WDF request themselves, and the path that
+// frees the request (the resubmit for a waiter, the DPC for a posted request)
+// never touches the WDF request again. Submitting and CancelDeferred are
+// protected by RequestsLock; nothing but the submitting path frees a request
+// while Submitting is set.
+//
+// Ends the window of Request and returns TRUE, or returns FALSE when a cancel
+// arrived in it; then the caller fails the request. Call with RequestsLock
+// held.
+static BOOLEAN VirtFsEndSubmit(IN PVIRTIO_FS_REQUEST Request)
+{
+    if (Request->CancelDeferred)
+    {
+        return FALSE;
+    }
+    Request->Submitting = FALSE;
+    return TRUE;
+}
+
+void FailFsRequest(IN PDEVICE_CONTEXT Context, IN PVIRTIO_FS_REQUEST Request)
+{
+    // failing FS request that already was queued but not sent
+    WDFREQUEST wdfReq;
+    WDFREQUEST cancelled = NULL;
+    BOOLEAN wake;
+    TraceEvents(TRACE_LEVEL_ERROR,
+                DBG_IOCTL,
+                "%s: in %d, out %d",
+                __FUNCTION__,
+                Request->H2D_Params.size,
+                Request->D2H_Params.size);
+    wake = VirtFsReleaseTransfers(Context, Request);
+
+    WdfSpinLockAcquire(Context->RequestsLock);
+    if (!VirtFsEndSubmit(Request))
+    {
+        cancelled = Request->Request;
+        Request->Request = NULL;
+        Request->CancelDeferred = FALSE;
+        Request->Submitting = FALSE;
+    }
+    WdfSpinLockRelease(Context->RequestsLock);
 
     VirtFsDequeueRequest(Context, Request);
     wdfReq = Request->Request;
 
-    if (wdfReq)
+    if (cancelled)
+    {
+        TraceEvents(TRACE_LEVEL_INFORMATION, DBG_IOCTL, "%s: completing cancelled %p", __FUNCTION__, cancelled);
+        WdfRequestComplete(cancelled, STATUS_CANCELLED);
+    }
+    else if (wdfReq)
     {
         NTSTATUS status = STATUS_UNSUCCESSFUL;
         if (Request->Cancellable)
@@ -219,6 +310,167 @@ void FailFsRequest(IN PDEVICE_CONTEXT Context, IN PVIRTIO_FS_REQUEST Request)
         }
     }
     FreeVirtFsRequest(Request);
+
+    if (wake)
+    {
+        VirtFsResubmitDmbWaiters(Context);
+    }
+}
+
+static BOOLEAN VirtioFsTxTransactionCallback(PVIRTIO_DMA_TRANSACTION_PARAMS Params);
+
+// Starts the Tx mapping of Request, counted as a DMB holder. When this fails
+// the callback did not run, nothing is mapped and the request holds no space.
+// On success the request may already be complete and freed.
+static NTSTATUS VirtFsStartTx(IN PDEVICE_CONTEXT Context, IN PVIRTIO_FS_REQUEST Request)
+{
+    NTSTATUS status;
+
+    VirtFsAddHolder(Context, Request);
+    status = VirtIOWdfDeviceDmaTxAsyncEx(&Context->VDevice.VIODevice,
+                                         &Request->H2D_Params,
+                                         VirtioFsTxTransactionCallback);
+    if (!NT_SUCCESS(status) && VirtFsDropHolder(Context, Request, TRUE))
+    {
+        VirtFsResubmitDmbWaiters(Context);
+    }
+    return status;
+}
+
+// Called when a request that holds no space found the DMB full: wait while
+// there is a holder, otherwise try once more and fail the request if it still
+// does not fit.
+static VOID VirtFsDmbFull(IN PDEVICE_CONTEXT Context, IN PVIRTIO_FS_REQUEST Request)
+{
+    for (;;)
+    {
+        BOOLEAN parked = FALSE;
+        BOOLEAN cancelled;
+        NTSTATUS status;
+
+        WdfSpinLockAcquire(Context->RequestsLock);
+        cancelled = Request->CancelDeferred;
+        if (Context->DmbHolders > 0 && VirtFsEndSubmit(Request))
+        {
+            Request->DmbRetried = FALSE;
+            if (Request->DmbWoken)
+            {
+                InsertHeadList(&Context->DmbWaitList, &Request->DmbWaitEntry);
+            }
+            else
+            {
+                InsertTailList(&Context->DmbWaitList, &Request->DmbWaitEntry);
+            }
+            Request->DmbWoken = FALSE;
+            Context->DmbParks++;
+            parked = TRUE;
+        }
+        WdfSpinLockRelease(Context->RequestsLock);
+
+        if (parked)
+        {
+            return;
+        }
+        if (cancelled || Request->DmbRetried)
+        {
+            FailFsRequest(Context, Request);
+            return;
+        }
+        Request->DmbRetried = TRUE;
+        status = VirtFsStartTx(Context, Request);
+        if (status != STATUS_DEVICE_BUSY)
+        {
+            if (!NT_SUCCESS(status))
+            {
+                FailFsRequest(Context, Request);
+            }
+            return;
+        }
+    }
+}
+
+// Called after DMB space was freed: submit the waiters again, oldest first,
+// until one has to wait again. A call while the waiters are being submitted
+// only asks for another round, so the submissions never nest.
+VOID VirtFsResubmitDmbWaiters(IN PDEVICE_CONTEXT Context)
+{
+    WdfSpinLockAcquire(Context->RequestsLock);
+    if (Context->DmbDraining)
+    {
+        Context->DmbWakePending = TRUE;
+        WdfSpinLockRelease(Context->RequestsLock);
+        return;
+    }
+    Context->DmbDraining = TRUE;
+    while (!IsListEmpty(&Context->DmbWaitList))
+    {
+        PVIRTIO_FS_REQUEST fs_req = CONTAINING_RECORD(RemoveHeadList(&Context->DmbWaitList),
+                                                      VIRTIO_FS_REQUEST,
+                                                      DmbWaitEntry);
+        BOOLEAN cancelled = (fs_req->Request == NULL);
+        ULONG parks = Context->DmbParks;
+        NTSTATUS status;
+
+        Context->DmbWakePending = FALSE;
+        fs_req->DmbWoken = TRUE;
+        fs_req->Submitting = !cancelled;
+        WdfSpinLockRelease(Context->RequestsLock);
+
+        if (cancelled)
+        {
+            FailFsRequest(Context, fs_req);
+        }
+        else
+        {
+            status = VirtFsStartTx(Context, fs_req);
+            if (status == STATUS_DEVICE_BUSY)
+            {
+                VirtFsDmbFull(Context, fs_req);
+            }
+            else if (!NT_SUCCESS(status))
+            {
+                FailFsRequest(Context, fs_req);
+            }
+        }
+
+        WdfSpinLockAcquire(Context->RequestsLock);
+        // A request went back on the list, so the DMB is full again. Space
+        // freed since then has asked for another round.
+        if (Context->DmbParks != parks && !Context->DmbWakePending)
+        {
+            break;
+        }
+    }
+    Context->DmbDraining = FALSE;
+    WdfSpinLockRelease(Context->RequestsLock);
+}
+
+// Called from D0Exit once the device is reset, so it reaches none of the
+// transfers any more. EvtIoStop has requeued every WDF request the driver
+// still owned, and a cancelled or purged one is complete, so the requests on
+// RequestsList, posted or waiting, belong to nothing but the driver: release
+// their transfers and free them without touching their WDF requests. A
+// requeued WDF request comes back as a new request after D0Entry.
+VOID VirtFsDropRequests(IN PDEVICE_CONTEXT Context)
+{
+    SINGLE_LIST_ENTRY list;
+    PSINGLE_LIST_ENTRY entry;
+
+    WdfSpinLockAcquire(Context->RequestsLock);
+    list = Context->RequestsList;
+    Context->RequestsList.Next = NULL;
+    InitializeListHead(&Context->DmbWaitList);
+    WdfSpinLockRelease(Context->RequestsLock);
+
+    while ((entry = PopEntryList(&list)) != NULL)
+    {
+        PVIRTIO_FS_REQUEST fs_req = CONTAINING_RECORD(entry, VIRTIO_FS_REQUEST, ListEntry);
+
+        // Nothing is left to resubmit.
+        (VOID) VirtFsReleaseTransfers(Context, fs_req);
+        FreeVirtFsRequest(fs_req);
+    }
+    NT_ASSERT(Context->DmbHolders == 0);
 }
 
 static FORCEINLINE ULONG FragmentSize(PHYSICAL_ADDRESS Addr, ULONG Length, BOOLEAN DoSplit)
@@ -309,17 +561,30 @@ static BOOLEAN VirtioFsRxTransactionCallback(PVIRTIO_DMA_TRANSACTION_PARAMS Para
     // populate fs_req->SGTable with SG elements
     sgNumIn = PopulateSG(fs_req->SGTable, fs_req->H2D_Params.sgList, context->SplitToPages);
     sgNumOut = PopulateSG(fs_req->SGTable + sgNumIn, fs_req->D2H_Params.sgList, context->SplitToPages);
-    // push buffers to virtqueue
-    WdfSpinLockAcquire(fs_req->VQ_Lock);
-    int ret = virtqueue_add_buf(fs_req->VQ, fs_req->SGTable, sgNumIn, sgNumOut, fs_req, indirect_va, indirect_pa);
-    WdfSpinLockRelease(fs_req->VQ_Lock);
+    // The submission reads no buffer of the WDF request from here on, so a
+    // cancel may find the request posted.
+    WdfSpinLockAcquire(context->RequestsLock);
+    BOOLEAN posting = VirtFsEndSubmit(fs_req);
+    WdfSpinLockRelease(context->RequestsLock);
+    if (!posting)
+    {
+        FailFsRequest(context, fs_req);
+        return TRUE;
+    }
+    // push buffers to virtqueue. Once it is added, the DPC may complete and
+    // free fs_req.
+    struct virtqueue *vq = fs_req->VQ;
+    WDFSPINLOCK vq_lock = fs_req->VQ_Lock;
+    WdfSpinLockAcquire(vq_lock);
+    int ret = virtqueue_add_buf(vq, fs_req->SGTable, sgNumIn, sgNumOut, fs_req, indirect_va, indirect_pa);
+    WdfSpinLockRelease(vq_lock);
     if (ret < 0)
     {
         FailFsRequest(context, fs_req);
     }
     else
     {
-        virtqueue_kick(fs_req->VQ);
+        virtqueue_kick(vq);
     }
     return TRUE;
 }
@@ -333,9 +598,26 @@ static BOOLEAN VirtioFsTxTransactionCallback(PVIRTIO_DMA_TRANSACTION_PARAMS Para
     fs_req->H2D_Params.sgList = Params->sgList;
     fs_req->H2D_Params.transaction = Params->transaction;
 
-    if (!VirtIOWdfDeviceDmaRxAsync(&context->VDevice.VIODevice, &fs_req->D2H_Params, VirtioFsRxTransactionCallback))
+    NTSTATUS status = VirtIOWdfDeviceDmaRxAsyncEx(&context->VDevice.VIODevice,
+                                                  &fs_req->D2H_Params,
+                                                  VirtioFsRxTransactionCallback);
+    if (!NT_SUCCESS(status))
     {
-        FailFsRequest(context, fs_req);
+        if (status == STATUS_DEVICE_BUSY)
+        {
+            // Give back the Tx bounce while the request waits for space.
+            VirtIOWdfDeviceDmaTxComplete(&context->VDevice.VIODevice, fs_req->H2D_Params.transaction);
+            fs_req->H2D_Params.transaction = NULL;
+            if (VirtFsDropHolder(context, fs_req, TRUE))
+            {
+                VirtFsResubmitDmbWaiters(context);
+            }
+            VirtFsDmbFull(context, fs_req);
+        }
+        else
+        {
+            FailFsRequest(context, fs_req);
+        }
     }
     return TRUE;
 }
@@ -344,6 +626,7 @@ static NTSTATUS VirtFsEnqueueRequest(IN PDEVICE_CONTEXT Context, IN PVIRTIO_FS_R
 {
     int vq_index;
     NTSTATUS status = STATUS_UNSUCCESSFUL;
+    NTSTATUS txStatus;
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_IOCTL, "--> %!FUNC!");
 
@@ -355,13 +638,42 @@ static NTSTATUS VirtFsEnqueueRequest(IN PDEVICE_CONTEXT Context, IN PVIRTIO_FS_R
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_IOCTL, "Push %p Request: %p", Request, Request->Request);
 
     // save the request structure in request queue
+    Request->DmbHolder = FALSE;
+    Request->DmbRetried = FALSE;
+    Request->DmbWoken = FALSE;
+    Request->CancelDeferred = FALSE;
     WdfSpinLockAcquire(Context->RequestsLock);
+    Request->Submitting = TRUE;
     PushEntryList(&Context->RequestsList, &Request->ListEntry);
     WdfSpinLockRelease(Context->RequestsLock);
 
-    // initiate TX part of the DMA mapping
-    if (VirtIOWdfDeviceDmaTxAsync(&Context->VDevice.VIODevice, &Request->H2D_Params, VirtioFsTxTransactionCallback))
+    if (VirtIOWdfDeviceDmbActive(&Context->VDevice))
     {
+        // Each direction is bounced in one piece. The FUSE_INIT reply limits
+        // requests to this size, so a larger one never fits.
+        size_t limit = VirtIOWdfDeviceDmbMaxMapping(&Context->VDevice);
+
+        if (Request->H2D_Params.size > limit || Request->D2H_Params.size > limit)
+        {
+            TraceEvents(TRACE_LEVEL_ERROR,
+                        DBG_IOCTL,
+                        "Request of %u/%u bytes exceeds the DMB mapping limit",
+                        Request->H2D_Params.size,
+                        Request->D2H_Params.size);
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
+
+    // initiate TX part of the DMA mapping
+    txStatus = VirtFsStartTx(Context, Request);
+    if (NT_SUCCESS(txStatus))
+    {
+        status = STATUS_PENDING;
+    }
+    else if (txStatus == STATUS_DEVICE_BUSY)
+    {
+        // VirtFsDmbFull() defers, resubmits or fails the request itself.
+        VirtFsDmbFull(Context, Request);
         status = STATUS_PENDING;
     }
     return status;
@@ -819,9 +1131,10 @@ VOID VirtFsEvtIoStop(IN WDFQUEUE Queue, IN WDFREQUEST Request, IN ULONG ActionFl
     }
     else if (ActionFlags & WdfRequestStopActionPurge)
     {
-        VirtFsDequeueWdfRequest(context, Request);
-
-        WdfRequestComplete(Request, STATUS_CANCELLED);
+        if (VirtFsDequeueWdfRequest(context, Request) != VirtFsWdfRequestDeferred)
+        {
+            WdfRequestComplete(Request, STATUS_CANCELLED);
+        }
     }
     else
     {
@@ -838,21 +1151,27 @@ VOID VirtFsEvtRequestCancel(IN WDFREQUEST Request)
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_IOCTL, "--> %!FUNC! Cancelled Request: %p", Request);
 
-    if (!VirtFsDequeueWdfRequest(context, Request))
+    VIRT_FS_DEQUEUE_WDF_RESULT result = VirtFsDequeueWdfRequest(context, Request);
+
+    if (result == VirtFsWdfRequestNotFound)
     {
         TraceEvents(TRACE_LEVEL_WARNING, DBG_IOCTL, "--> %!FUNC! the request %p is not found", Request);
     }
-    WdfRequestComplete(Request, STATUS_CANCELLED);
+    // A request that is being submitted is completed by the submitting path.
+    if (result != VirtFsWdfRequestDeferred)
+    {
+        WdfRequestComplete(Request, STATUS_CANCELLED);
+    }
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_IOCTL, "<-- %!FUNC!");
 }
 
 // find respective queue entry and clear WDF request in it
 // the PVIRTIO_FS_REQUEST structure stays in the list
-BOOLEAN VirtFsDequeueWdfRequest(PDEVICE_CONTEXT Context, WDFREQUEST WdfRequest)
+VIRT_FS_DEQUEUE_WDF_RESULT VirtFsDequeueWdfRequest(PDEVICE_CONTEXT Context, WDFREQUEST WdfRequest)
 {
     PSINGLE_LIST_ENTRY iter;
-    BOOLEAN found = FALSE;
+    VIRT_FS_DEQUEUE_WDF_RESULT result = VirtFsWdfRequestNotFound;
     WdfSpinLockAcquire(Context->RequestsLock);
     iter = &Context->RequestsList;
     while (iter->Next != NULL)
@@ -861,14 +1180,23 @@ BOOLEAN VirtFsDequeueWdfRequest(PDEVICE_CONTEXT Context, WDFREQUEST WdfRequest)
 
         if (WdfRequest == entry->Request)
         {
+#if VIRT_FS_DMAR
+            if (entry->Submitting)
+            {
+                TraceEvents(TRACE_LEVEL_VERBOSE, DBG_IOCTL, "Defer cancel of virtio fs request %p", entry);
+                entry->CancelDeferred = TRUE;
+                result = VirtFsWdfRequestDeferred;
+                break;
+            }
+#endif
             TraceEvents(TRACE_LEVEL_VERBOSE, DBG_IOCTL, "Clear virtio fs request %p", entry);
             entry->Request = NULL;
-            found = TRUE;
+            result = VirtFsWdfRequestCleared;
             break;
         }
 
         iter = iter->Next;
     };
     WdfSpinLockRelease(Context->RequestsLock);
-    return found;
+    return result;
 }

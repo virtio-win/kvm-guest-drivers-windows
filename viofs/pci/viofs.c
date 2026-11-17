@@ -142,6 +142,7 @@ NTSTATUS VirtFsEvtDeviceAdd(IN WDFDRIVER Driver, IN PWDFDEVICE_INIT DeviceInit)
         TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "WdfSpinLockCreate failed: %!STATUS!", status);
         return status;
     }
+    InitializeListHead(&context->DmbWaitList);
 
     status = WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_VIRT_FS, NULL);
 
