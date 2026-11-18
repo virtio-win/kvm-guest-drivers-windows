@@ -2453,12 +2453,14 @@ VOID VioStorCompleteRequest(IN PVOID DeviceExtension, IN ULONG MessageID, IN BOO
                              MessageID);
                 if (srbExt && srbExt->fua == TRUE)
                 {
+                    /* RhelDoFlush() may complete the SRB, after which its
+                     * extension belongs to StorPort again. */
+                    srbExt->fua = FALSE;
                     SRB_SET_SRB_STATUS(Srb, SRB_STATUS_PENDING);
                     if (!RhelDoFlush(DeviceExtension, Srb, TRUE, bIsr))
                     {
                         CompleteRequestWithStatus(DeviceExtension, (PSRB_TYPE)Srb, SRB_STATUS_ERROR);
                     }
-                    srbExt->fua = FALSE;
                 }
                 else
                 {
