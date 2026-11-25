@@ -66,6 +66,10 @@ int vsock_bind_connect(unsigned int cid, unsigned int port, unsigned int bind_po
 int vsock_seqpacket_connect(unsigned int cid, unsigned int port);
 int vsock_stream_accept(unsigned int cid, unsigned int port, struct sockaddr_vm *clientaddrp);
 int vsock_stream_listen(unsigned int cid, unsigned int port);
+/* The wsa variant accepts on a SO_CONDITIONAL_ACCEPT listener: with no condition function, or after a CF_DEFER
+ * round; other variants as vsock_stream_accept */
+int vsock_stream_accept_conditional(unsigned int cid, unsigned int port, struct sockaddr_vm *clientaddrp);
+int vsock_stream_accept_deferred(unsigned int cid, unsigned int port, struct sockaddr_vm *clientaddrp);
 int vsock_seqpacket_accept(unsigned int cid, unsigned int port, struct sockaddr_vm *clientaddrp);
 void vsock_wait_remote_close(int fd);
 void vsock_wait_remote_close_select(int fd);
