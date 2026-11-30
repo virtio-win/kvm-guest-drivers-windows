@@ -603,6 +603,13 @@ _Requires_lock_held_(pSocket->RxLock) NTSTATUS VIOSockPendedRequestSet(IN PSOCKE
     ASSERT(pSocket && pRequestSocket);
     ASSERT(pSocket->PendedRequest == WDF_NO_HANDLE);
 
+    // Under RxLock: the cleanup cancels the pended request after setting the flag, so fail a late one alike
+    if (VIOSockIsFlag(pSocket, SOCK_CLEANUP))
+    {
+        TraceEvents(TRACE_LEVEL_WARNING, DBG_SOCKET, "Pend on closing socket %d\n", pSocket->SocketId);
+        return STATUS_CANCELLED;
+    }
+
     if (!pRequest)
     {
         WDF_OBJECT_ATTRIBUTES attributes;
@@ -1111,7 +1118,14 @@ static NTSTATUS VIOSockWaitForListen(IN WDFREQUEST Request)
         return status;
     }
 
-    if (VIOSockStateGet(pListenSocket) != VIOSOCK_STATE_LISTEN || VIOSockIsFlag(pListenSocket, SOCK_CLEANUP))
+    // Raced with the close: fail it as the cleanup's purge fails the parked ones
+    if (VIOSockIsFlag(pListenSocket, SOCK_CLEANUP))
+    {
+        TraceEvents(TRACE_LEVEL_WARNING, DBG_SOCKET, "Accept on closing socket %d\n", pListenSocket->SocketId);
+        return STATUS_CANCELLED;
+    }
+
+    if (VIOSockStateGet(pListenSocket) != VIOSOCK_STATE_LISTEN)
     {
         TraceEvents(TRACE_LEVEL_INFORMATION, DBG_SOCKET, "Invalid listen socket state\n");
         return STATUS_INVALID_PARAMETER;

@@ -1084,6 +1084,13 @@ _Requires_lock_not_held_(pSocket->RxLock) static NTSTATUS VIOSockReadForward(IN 
         return STATUS_NOT_SOCKET;
     }
 
+    // Raced with the close: fail it as the cleanup fails the parked reads
+    if (VIOSockIsFlag(pSocket, SOCK_CLEANUP))
+    {
+        TraceEvents(TRACE_LEVEL_WARNING, DBG_READ, "Recv on closing socket %d\n", pSocket->SocketId);
+        return STATUS_CANCELLED;
+    }
+
     state = VIOSockStateGet(pSocket);
 
     if (Flags & ~(MSG_PEEK | MSG_WAITALL))
