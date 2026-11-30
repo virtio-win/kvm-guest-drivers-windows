@@ -90,7 +90,7 @@ static VOID InitRSSCapabilities(PARANDIS_ADAPTER *pContext)
         RSSCapabilities->CapabilitiesFlags |= NDIS_RSS_CAPS_HASH_TYPE_TCP_IPV4 | NDIS_RSS_CAPS_HASH_TYPE_TCP_IPV6 |
                                               NDIS_RSS_CAPS_HASH_TYPE_TCP_IPV6_EX;
     }
-    RSSCapabilities->NumberOfInterruptMessages = 1;
+    RSSCapabilities->NumberOfInterruptMessages = pContext->pMSIXInfoTable ? pContext->pMSIXInfoTable->MessageCount : 1;
     RSSCapabilities->NumberOfReceiveQueues = pContext->RSSMaxQueuesNumber;
 #if (NDIS_SUPPORT_NDIS630)
     RSSCapabilities->Header.Revision = NDIS_RECEIVE_SCALE_CAPABILITIES_REVISION_2;
