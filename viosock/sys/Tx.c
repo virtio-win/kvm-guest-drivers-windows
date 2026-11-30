@@ -1167,6 +1167,13 @@ _Requires_lock_not_held_(pSocket->TxLock) static NTSTATUS VIOSockWriteForward(IN
         return STATUS_NOT_SOCKET;
     }
 
+    // Raced with the close: fail it as the cleanup's purge fails the parked writes
+    if (VIOSockIsFlag(pSocket, SOCK_CLEANUP))
+    {
+        TraceEvents(TRACE_LEVEL_WARNING, DBG_WRITE, "Write on closing socket %d\n", pSocket->SocketId);
+        return STATUS_CANCELLED;
+    }
+
     if (Flags & MSG_ZEROCOPY)
     {
         // Refuse zero-copy on a non-blocking socket rather than silently
