@@ -2386,12 +2386,8 @@ _Requires_lock_not_held_(pSocket->StateLock) VOID VIOSockEventSetBitLocked(IN PS
 _Requires_lock_not_held_(pSocket->StateLock) VOID VIOSockEventClearBitLocked(IN PSOCKET_CONTEXT pSocket,
                                                                              IN ULONG uClearBit)
 {
-    ULONG uEvent = (1 << uClearBit);
-
-    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_SOCKET, "--> %s, uClearBit: 0x%x\n", __FUNCTION__, uClearBit);
-
     WdfSpinLockAcquire(pSocket->StateLock);
-    pSocket->Events &= ~uEvent;
+    VIOSockEventClearBit(pSocket, uClearBit);
     WdfSpinLockRelease(pSocket->StateLock);
 }
 

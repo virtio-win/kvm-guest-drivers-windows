@@ -872,6 +872,39 @@ static __inline NTSTATUS VIOSockWriteCopy(IN PVIOSOCK_TX_CONTEXT pRequest,
                                 : VIOSockWriteCopyFlat(pRequest, pTxEntry, *puLen);
 }
 
+// bArmTxWait: a non-blocking send; on zero credit drop FD_WRITE and arm its
+// re-record in the same StateLock section as the check (see VIOSockRxProcessTxHasSpace)
+_Requires_lock_not_held_(pSocket->StateLock) static __inline ULONG32 VIOSockTxReserveCredit(IN PSOCKET_CONTEXT pSocket,
+                                                                                            IN ULONG32 uCredit,
+                                                                                            IN BOOLEAN bArmTxWait)
+{
+    ULONG32 uRet;
+
+    WdfSpinLockAcquire(pSocket->StateLock);
+    uRet = VIOSockTxHasSpace(pSocket);
+    if (uRet > uCredit)
+    {
+        uRet = uCredit;
+    }
+    else if (!uRet && bArmTxWait)
+    {
+        VIOSockEventClearBit(pSocket, FD_WRITE_BIT);
+        VIOSockSetFlag(pSocket, SOCK_TX_WAIT);
+    }
+    pSocket->tx_cnt += uRet;
+    WdfSpinLockRelease(pSocket->StateLock);
+
+    return uRet;
+}
+
+_Requires_lock_not_held_(pSocket->StateLock) static __inline VOID VIOSockTxReleaseCredit(IN PSOCKET_CONTEXT pSocket,
+                                                                                         IN ULONG32 uCredit)
+{
+    WdfSpinLockAcquire(pSocket->StateLock);
+    pSocket->tx_cnt -= uCredit;
+    WdfSpinLockRelease(pSocket->StateLock);
+}
+
 // One bite of the slicer: re-validate the socket (it may have died while the
 // request was parked), take up to one packet worth of credit, push the chunk.
 // The return status drives the pump loop:
@@ -881,7 +914,7 @@ static __inline NTSTATUS VIOSockWriteCopy(IN PVIOSOCK_TX_CONTEXT pRequest,
 //                         the NB path passes it to completion as is, the
 //                         blocking path requeues);
 //   anything else       — failure, credit returned; complete with it.
-static NTSTATUS VIOSockWriteEnqueueRequest(IN PSOCKET_CONTEXT pSocket, IN WDFREQUEST Request)
+static NTSTATUS VIOSockWriteEnqueueRequest(IN PSOCKET_CONTEXT pSocket, IN WDFREQUEST Request, IN BOOLEAN bNonBlocking)
 {
     PDEVICE_CONTEXT pContext = GetDeviceContextFromSocket(pSocket);
     PVIOSOCK_TX_CONTEXT pRequest = GetRequestTxContext(Request);
@@ -911,9 +944,10 @@ static NTSTATUS VIOSockWriteEnqueueRequest(IN PSOCKET_CONTEXT pSocket, IN WDFREQ
         return status;
     }
 
-    uLen = VIOSockTxGetCredit(pSocket,
-                              (pRequest->BytesToWrite < VIRTIO_VSOCK_MAX_PKT_BUF_SIZE) ? pRequest->BytesToWrite
-                                                                                       : VIRTIO_VSOCK_MAX_PKT_BUF_SIZE);
+    uLen = VIOSockTxReserveCredit(pSocket,
+                                  (pRequest->BytesToWrite < VIRTIO_VSOCK_MAX_PKT_BUF_SIZE) ? pRequest->BytesToWrite
+                                                                                           : VIRTIO_VSOCK_MAX_PKT_BUF_SIZE,
+                                  bNonBlocking);
     if (!uLen)
     {
         return STATUS_CANT_WAIT;
@@ -923,7 +957,7 @@ static NTSTATUS VIOSockWriteEnqueueRequest(IN PSOCKET_CONTEXT pSocket, IN WDFREQ
     pTxEntry = VIOSockTxAllocateEntry(pContext, pSocket, pRequest->ZeroCopy ? 0 : uLen);
     if (!pTxEntry)
     {
-        VIOSockTxPutCredit(pSocket, uLen);
+        VIOSockTxReleaseCredit(pSocket, uLen);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -936,14 +970,14 @@ static NTSTATUS VIOSockWriteEnqueueRequest(IN PSOCKET_CONTEXT pSocket, IN WDFREQ
     if (!NT_SUCCESS(status))
     {
         VIOSockTxFreeEntry(pTxEntry);
-        VIOSockTxPutCredit(pSocket, uLen);
+        VIOSockTxReleaseCredit(pSocket, uLen);
         return status;
     }
 
     if (uPlaced < uLen)
     {
         // zero-copy chunk closed short on SG capacity — return the extra credit
-        VIOSockTxPutCredit(pSocket, uLen - uPlaced);
+        VIOSockTxReleaseCredit(pSocket, uLen - uPlaced);
     }
     pTxEntry->PacketHeader.len = uPlaced;
 
@@ -1044,6 +1078,8 @@ _Requires_lock_not_held_(pSocket->TxLock) static BOOLEAN VIOSockWriteProcessNext
     WDFREQUEST Request;
     PVIOSOCK_TX_CONTEXT pRequest;
     NTSTATUS status = STATUS_SUCCESS;
+    // sampled once: the FD_WRITE arm and the would-block completion must agree on FIONBIO
+    BOOLEAN bNonBlocking = !!VIOSockIsNonBlocking(pSocket);
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_WRITE, "--> %s\n", __FUNCTION__);
 
@@ -1068,37 +1104,24 @@ _Requires_lock_not_held_(pSocket->TxLock) static BOOLEAN VIOSockWriteProcessNext
 
     do
     {
-        status = VIOSockWriteEnqueueRequest(pSocket, Request);
+        status = VIOSockWriteEnqueueRequest(pSocket, Request, bNonBlocking);
     } while (status == STATUS_MORE_ENTRIES);
 
-    if (status == STATUS_CANT_WAIT)
+    // Peer credit exhausted, nothing bitten on the last pass. Non-blocking:
+    // VIOSockTxReserveCredit has dropped FD_WRITE and armed its re-record, and
+    // CANT_WAIT rides into the completion below - partial progress completes
+    // as success with the byte count, zero progress as WSAEWOULDBLOCK.
+    if (status == STATUS_CANT_WAIT && !bNonBlocking)
     {
-        // Peer credit exhausted, nothing bitten on the last pass.
-        if (VIOSockIsNonBlocking(pSocket))
-        {
-            // FD_WRITE is edge-triggered: drop it and arm the re-record.
-            // The clear must precede the arm so a concurrent Rx re-arm cannot
-            // be wiped; a transient miss leaves SOCK_TX_WAIT armed and
-            // self-heals on the next inbound packet.
-            VIOSockEventClearBitLocked(pSocket, FD_WRITE_BIT);
-            VIOSockSetFlag(pSocket, SOCK_TX_WAIT);
+        WdfSpinLockAcquire(pSocket->TxLock);
+        status = VIOSockWriteRequeue(pSocket, Request);
+        WdfSpinLockRelease(pSocket->TxLock);
 
-            // CANT_WAIT rides into the completion below: partial progress
-            // completes as success with the byte count, zero progress as
-            // WSAEWOULDBLOCK. Keep draining the queue.
-        }
-        else
+        if (NT_SUCCESS(status))
         {
-            WdfSpinLockAcquire(pSocket->TxLock);
-            status = VIOSockWriteRequeue(pSocket, Request);
-            WdfSpinLockRelease(pSocket->TxLock);
-
-            if (NT_SUCCESS(status))
-            {
-                return FALSE;
-            }
-            // expired deadline or a failed requeue: complete below
+            return FALSE;
         }
+        // expired deadline or a failed requeue: complete below
     }
 
     // Drop the slicer bias; the last reference completes the request.
