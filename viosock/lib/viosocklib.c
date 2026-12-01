@@ -406,12 +406,15 @@ int WSPAPI VIOSockCleanup(_Out_ LPINT lpErrno)
 int WSPAPI VIOSockCloseSocket(_In_ SOCKET s, _Out_ LPINT lpErrno)
 {
     int iRes = ERROR_SUCCESS;
+    VIRTIO_VSOCK_SOCKET_INFO Info;
 
     *lpErrno = ERROR_SUCCESS;
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_SOCKET, "--> %s, socket: %p\n", __FUNCTION__, (PVOID)s);
 
-    if (!VIOSockIsVsockSocket(s))
+    // A stale value may now name a foreign handle; refuse only a definite "not ours",
+    // so our own sockets still close once the device is gone.
+    if (VIOSockGetSocketInfo(s, &Info) == WSAENOTSOCK)
     {
         TraceEvents(TRACE_LEVEL_INFORMATION, DBG_SOCKET, "%s: not a vsock socket\n", __FUNCTION__);
         return WSP_ERROR(WSAENOTSOCK);
@@ -732,6 +735,7 @@ int WSPAPI VIOSockGetSockOpt(_In_ SOCKET s,
 {
     int iRes = ERROR_SUCCESS;
     VIRTIO_VSOCK_OPT Opt = {0};
+    VIRTIO_VSOCK_SOCKET_INFO Info;
     DWORD dwBytesReturned;
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_SOCKET, "--> %s, socket: %p\n", __FUNCTION__, (PVOID)s);
@@ -748,7 +752,7 @@ int WSPAPI VIOSockGetSockOpt(_In_ SOCKET s,
         return WSP_ERROR(WSAEFAULT);
     }
 
-    if (!VIOSockIsVsockSocket(s))
+    if (VIOSockGetSocketInfo(s, &Info) == WSAENOTSOCK)
     {
         TraceEvents(TRACE_LEVEL_INFORMATION, DBG_SOCKET, "%s: not a vsock socket\n", __FUNCTION__);
         return WSP_ERROR(WSAENOTSOCK);

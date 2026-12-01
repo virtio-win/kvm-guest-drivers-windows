@@ -587,42 +587,37 @@ BOOL VIOSockIsSyncSocket(_In_ SOCKET s)
     return FALSE;
 }
 
-// The driver resolves the handle of a zero-timeout select on a control handle, so
-// nothing is issued on s itself: a foreign file object may be busy with sync I/O.
-BOOL VIOSockIsVsockSocket(_In_ SOCKET s)
+// Asks via a per-call control file (a cached one would block driver unload), so no I/O hits
+// s, whose foreign sync file may be busy. WSAENOTSOCK: not ours; other errors: no device.
+INT VIOSockGetSocketInfo(_In_ SOCKET s, _Out_ PVIRTIO_VSOCK_SOCKET_INFO pInfo)
 {
-    VIRTIO_VSOCK_SELECT Select = {0};
-    HANDLE hFile;
+    ULONGLONG uSocket = (ULONGLONG)(ULONG_PTR)s;
     DWORD dwBytesReturned;
+    HANDLE hControl;
     int iErrno;
-    BOOL bRes;
 
-    Select.Fdss[FDSET_EXCPT].fd_count = 1;
-    Select.Fdss[FDSET_EXCPT].fd_array[0] = (ULONGLONG)(ULONG_PTR)s;
-
-    hFile = VIOSockCreateFile(NULL, TRUE, &iErrno);
-    if (hFile == INVALID_HANDLE_VALUE)
+    hControl = VIOSockCreateFile(NULL, TRUE, &iErrno);
+    if (hControl == INVALID_HANDLE_VALUE)
     {
-        // Without the device (surprise removal) our own sockets read as foreign too and
-        // closesocket leaks them; preferred over closing a handle that may not be ours.
-        return FALSE;
+        return iErrno;
     }
 
-    // a foreign handle fails with STATUS_INVALID_HANDLE before the power and timeout checks
-    bRes = VIOSockDeviceControlEx((SOCKET)hFile,
-                                  TRUE,
-                                  IOCTL_SELECT,
-                                  &Select,
-                                  sizeof(Select),
-                                  &Select,
-                                  sizeof(Select),
-                                  &dwBytesReturned,
-                                  NULL,
-                                  NULL,
-                                  0,
-                                  &iErrno) ||
-           iErrno != WSAENOTSOCK;
+    if (VIOSockDeviceControlEx((SOCKET)hControl,
+                               TRUE,
+                               IOCTL_SOCKET_INFO,
+                               &uSocket,
+                               sizeof(uSocket),
+                               pInfo,
+                               sizeof(*pInfo),
+                               &dwBytesReturned,
+                               NULL,
+                               NULL,
+                               0,
+                               &iErrno))
+    {
+        iErrno = ERROR_SUCCESS;
+    }
 
-    CloseHandle(hFile);
-    return bRes;
+    CloseHandle(hControl);
+    return iErrno;
 }
