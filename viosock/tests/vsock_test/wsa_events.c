@@ -338,6 +338,112 @@ static void ev_fd_accept_on_listen(void)
     closesocket(listener);
 }
 
+/* Bind a listener to a free port; returns the socket, *port gets the port. */
+static SOCKET listen_any(int backlog, unsigned int *port, const char *what)
+{
+    SOCKET s = wsa_socket_new(g_vsock_af, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET)
+    {
+        die(what);
+    }
+    struct sockaddr_vm laddr = {0};
+    laddr.svm_family = (unsigned short)g_vsock_af;
+    laddr.svm_cid = VMADDR_CID_ANY;
+    laddr.svm_port = VMADDR_PORT_ANY;
+    struct sockaddr_vm bound = {0};
+    int blen = sizeof(bound);
+    if (bind(s, (const struct sockaddr *)&laddr, sizeof(laddr)) == SOCKET_ERROR || listen(s, backlog) == SOCKET_ERROR ||
+        getsockname(s, (struct sockaddr *)&bound, &blen) == SOCKET_ERROR)
+    {
+        die(what);
+    }
+    *port = bound.svm_port;
+    return s;
+}
+
+/* Non-blocking dial to this guest; *cev is armed for FD_CONNECT. */
+static SOCKET dial_self(unsigned int port, WSAEVENT *cev, const char *what)
+{
+    SOCKET s = wsa_socket_new(g_vsock_af, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET)
+    {
+        die(what);
+    }
+    *cev = arm(s, FD_CONNECT, what);
+    struct sockaddr_vm caddr = {0};
+    caddr.svm_family = (unsigned short)g_vsock_af;
+    caddr.svm_cid = g_self_cid;
+    caddr.svm_port = port;
+    if (wsa_connect_new(s, (const struct sockaddr *)&caddr, (int)sizeof(caddr)) == SOCKET_ERROR &&
+        WSAGetLastError() != WSAEWOULDBLOCK)
+    {
+        die(what);
+    }
+    return s;
+}
+
+/*
+ * accept() re-enables FD_ACCEPT while connections remain queued: two
+ * connections arrive, WSAEnumNetworkEvents clears the recorded bit, one
+ * accept() must signal the event again for the second one.
+ */
+static void ev_fd_accept_resignal(void)
+{
+    unsigned int port;
+    SOCKET listener = listen_any(2, &port, "fd_accept_resignal listen");
+    WSAEVENT ev = arm(listener, FD_ACCEPT, "fd_accept_resignal");
+
+    WSAEVENT cev[2];
+    SOCKET client[2];
+    client[0] = dial_self(port, &cev[0], "fd_accept_resignal dial 1");
+    client[1] = dial_self(port, &cev[1], "fd_accept_resignal dial 2");
+    Sleep(200); /* both requests queued before the bit is cleared */
+
+    long got = wait_and_enum(listener, ev, 2000, "fd_accept_resignal first");
+    if (!(got & FD_ACCEPT))
+    {
+        fprintf(stderr, "wsa-events: fd_accept_resignal: first FD_ACCEPT missing (0x%lx)\n", got);
+        exit(EXIT_FAILURE);
+    }
+
+    SOCKET accepted[2];
+    accepted[0] = wsa_accept_new(listener, NULL, NULL);
+    if (accepted[0] == INVALID_SOCKET)
+    {
+        die("fd_accept_resignal accept 1");
+    }
+
+    DWORD wr = WSAWaitForMultipleEvents(1, &ev, FALSE, 2000, FALSE);
+    if (wr != WSA_WAIT_EVENT_0)
+    {
+        fprintf(stderr,
+                "wsa-events: fd_accept_resignal: FD_ACCEPT not re-signalled with a connection queued (wait 0x%lx)\n",
+                (unsigned long)wr);
+        exit(EXIT_FAILURE);
+    }
+    got = wait_and_enum(listener, ev, 0, "fd_accept_resignal second");
+    if (!(got & FD_ACCEPT))
+    {
+        fprintf(stderr, "wsa-events: fd_accept_resignal: second FD_ACCEPT missing (0x%lx)\n", got);
+        exit(EXIT_FAILURE);
+    }
+    accepted[1] = wsa_accept_new(listener, NULL, NULL);
+    if (accepted[1] == INVALID_SOCKET)
+    {
+        die("fd_accept_resignal accept 2");
+    }
+    detach(listener, ev);
+
+    for (int i = 0; i < 2; i++)
+    {
+        (void)wait_and_enum(client[i], cev[i], 2000, "fd_accept_resignal connect completion");
+        detach(client[i], cev[i]);
+        closesocket(accepted[i]);
+        closesocket(client[i]);
+    }
+    closesocket(listener);
+}
+
 /*
  * FD_READ is level-triggered: after WSAEnumNetworkEvents drains the
  * pending bit but the socket still has unread data, a follow-up
@@ -844,6 +950,7 @@ void wsa_events_all(unsigned int self_cid)
     ev_fd_write_after_connect();
     ev_fd_write_on_accepted();
     ev_fd_accept_on_listen();
+    ev_fd_accept_resignal();
     ev_fd_read_level_triggered();
     ev_accept_inherits_event();
     ev_fd_close_silent();
