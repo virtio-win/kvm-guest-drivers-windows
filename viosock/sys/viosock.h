@@ -597,6 +597,12 @@ _Requires_lock_not_held_(pSocket->StateLock) VOID VIOSockEventSetBitLocked(IN PS
                                                                            IN ULONG uSetBit,
                                                                            IN NTSTATUS Status);
 
+_Requires_lock_held_(pSocket->StateLock) __inline VOID VIOSockEventClearBit(IN PSOCKET_CONTEXT pSocket,
+                                                                            IN ULONG uClearBit)
+{
+    pSocket->Events &= ~(1 << uClearBit);
+}
+
 _Requires_lock_not_held_(pSocket->StateLock) VOID VIOSockEventClearBitLocked(IN PSOCKET_CONTEXT pSocket,
                                                                              IN ULONG uClearBit);
 
@@ -714,49 +720,6 @@ __inline ULONG32 VIOSockTxHasSpace(IN PSOCKET_CONTEXT pSocket)
     return (llBytes > 0) ? (ULONG32)llBytes : 0;
 }
 
-_Requires_lock_not_held_(pSocket->StateLock) __inline ULONG32 VIOSockTxGetCredit(IN PSOCKET_CONTEXT pSocket,
-                                                                                 IN ULONG32 uCredit
-
-)
-{
-    ULONG32 uRet;
-
-    WdfSpinLockAcquire(pSocket->StateLock);
-    uRet = VIOSockTxHasSpace(pSocket);
-    if (uRet > uCredit)
-    {
-        uRet = uCredit;
-    }
-    pSocket->tx_cnt += uRet;
-    WdfSpinLockRelease(pSocket->StateLock);
-
-    return uRet;
-}
-
-_Requires_lock_not_held_(pSocket->StateLock) __inline VOID VIOSockTxPutCredit(IN PSOCKET_CONTEXT pSocket,
-                                                                              IN ULONG32 uCredit
-
-)
-{
-    WdfSpinLockAcquire(pSocket->StateLock);
-    pSocket->tx_cnt -= uCredit;
-    WdfSpinLockRelease(pSocket->StateLock);
-}
-
-_Requires_lock_not_held_(pSocket->StateLock) __inline ULONG32 VIOSockTxSpaceUpdate(IN PSOCKET_CONTEXT pSocket,
-                                                                                   IN PVIRTIO_VSOCK_HDR pPkt)
-{
-    ULONG32 uSpace;
-
-    WdfSpinLockAcquire(pSocket->StateLock);
-    pSocket->peer_buf_alloc = pPkt->buf_alloc;
-    pSocket->peer_fwd_cnt = pPkt->fwd_cnt;
-    uSpace = VIOSockTxHasSpace(pSocket);
-    WdfSpinLockRelease(pSocket->StateLock);
-
-    return uSpace;
-}
-
 __inline BOOLEAN VIOSockTxMoreReplies(IN PDEVICE_CONTEXT pContext)
 {
     return pContext->TxQueuedReply < (LONG)pContext->RxPktNum;
@@ -828,12 +791,6 @@ _Requires_lock_not_held_(pSocket->StateLock) __inline VOID VIOSockEventSetReadBi
         VIOSockEventSetBitLocked(pSocket, FD_READ_BIT, STATUS_SUCCESS);
     }
 }
-
-_Requires_lock_not_held_(pSocket->StateLock) VOID VIOSockRxPktHandleConnecting(IN PSOCKET_CONTEXT pSocket,
-                                                                               IN PVIRTIO_VSOCK_HDR pPkt,
-                                                                               IN BOOLEAN bTxHasSpace);
-
-VOID VIOSockRxPktHandleDisconnecting(IN PSOCKET_CONTEXT pSocket, IN PVIRTIO_VSOCK_HDR pPkt);
 
 NTSTATUS
 VIOSockReadQueueInit(IN WDFDEVICE hDevice);

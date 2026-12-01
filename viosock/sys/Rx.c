@@ -510,9 +510,8 @@ VIOSockRxVqInit(IN PDEVICE_CONTEXT pContext)
     return status;
 }
 
-_Requires_lock_not_held_(pSocket->StateLock) VOID VIOSockRxPktHandleConnecting(IN PSOCKET_CONTEXT pSocket,
-                                                                               IN PVIRTIO_VSOCK_HDR pPkt,
-                                                                               IN BOOLEAN bTxHasSpace)
+_Requires_lock_not_held_(pSocket->StateLock) static VOID VIOSockRxPktHandleConnecting(IN PSOCKET_CONTEXT pSocket,
+                                                                                      IN PVIRTIO_VSOCK_HDR pPkt)
 {
     WDFREQUEST PendedRequest;
     NTSTATUS status;
@@ -539,7 +538,7 @@ _Requires_lock_not_held_(pSocket->StateLock) VOID VIOSockRxPktHandleConnecting(I
                     if (VIOSockStateGet(pSocket) == VIOSOCK_STATE_CONNECTED)
                     {
                         bSetEvent = VIOSockEventMarkBit(pSocket, FD_CONNECT_BIT, STATUS_SUCCESS);
-                        if (bTxHasSpace)
+                        if (VIOSockTxHasSpace(pSocket))
                         {
                             bSetEvent |= VIOSockEventMarkBit(pSocket, FD_WRITE_BIT, STATUS_SUCCESS);
                         }
@@ -729,15 +728,25 @@ _Requires_lock_not_held_(pSocket->RxLock) BOOLEAN VIOSockRxEnqueueTxEntry(IN PSO
 
 VOID VIOSockRxProcessTxHasSpace(IN PSOCKET_CONTEXT pSocket)
 {
-    if (VIOSockResetFlag(pSocket, SOCK_TX_WAIT))
+    ULONG32 uSpace;
+
+    // One StateLock section with the space check, as the arm in VIOSockTxReserveCredit:
+    // either the send sees the new credit or this sees SOCK_TX_WAIT.
+    WdfSpinLockAcquire(pSocket->StateLock);
+    uSpace = VIOSockTxHasSpace(pSocket);
+    if (uSpace && VIOSockResetFlag(pSocket, SOCK_TX_WAIT))
     {
-        VIOSockEventSetBitLocked(pSocket, FD_WRITE_BIT, STATUS_SUCCESS);
+        VIOSockEventSetBit(pSocket, FD_WRITE_BIT, STATUS_SUCCESS);
     }
+    WdfSpinLockRelease(pSocket->StateLock);
 
     // Same trigger, other consumer: sends parked in the per-socket
     // WriteQueue on zero credit resume here. Unconditional on
     // SOCK_TX_WAIT - parked blocking requests never set that flag.
-    VIOSockWriteProcessQueue(pSocket);
+    if (uSpace)
+    {
+        VIOSockWriteProcessQueue(pSocket);
+    }
 }
 
 // Returns TRUE iff the payload was enqueued on the socket's Rx queue.
@@ -745,8 +754,7 @@ VOID VIOSockRxProcessTxHasSpace(IN PSOCKET_CONTEXT pSocket)
 // there — the caller must not free it in that case.
 static BOOLEAN VIOSockRxPktHandleConnected(IN PSOCKET_CONTEXT pSocket,
                                            IN PVIRTIO_VSOCK_HDR pPktHdr,
-                                           IN BOOLEAN bLoopback,
-                                           IN BOOLEAN bTxHasSpace)
+                                           IN BOOLEAN bLoopback)
 {
     BOOLEAN bEnqueued = FALSE;
 
@@ -756,10 +764,7 @@ static BOOLEAN VIOSockRxPktHandleConnected(IN PSOCKET_CONTEXT pSocket,
     // send has blocked (SOCK_TX_WAIT) and TX space has reopened — checked on
     // every op, since the peer piggybacks fwd_cnt on any packet, not just on
     // OP_CREDIT_UPDATE.
-    if (bTxHasSpace)
-    {
-        VIOSockRxProcessTxHasSpace(pSocket);
-    }
+    VIOSockRxProcessTxHasSpace(pSocket);
 
     switch (pPktHdr->op)
     {
@@ -828,7 +833,7 @@ static BOOLEAN VIOSockRxPktHandleConnected(IN PSOCKET_CONTEXT pSocket,
     return bEnqueued;
 }
 
-VOID VIOSockRxPktHandleDisconnecting(IN PSOCKET_CONTEXT pSocket, IN PVIRTIO_VSOCK_HDR pPkt)
+static VOID VIOSockRxPktHandleDisconnecting(IN PSOCKET_CONTEXT pSocket, IN PVIRTIO_VSOCK_HDR pPkt)
 {
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_SOCKET, "--> %s\n", __FUNCTION__);
 
@@ -875,9 +880,17 @@ static __inline BOOLEAN VIOSockRxPktNeedsReset(IN PVIRTIO_VSOCK_HDR pPktHdr)
            pPktHdr->op != VIRTIO_VSOCK_OP_CREDIT_REQUEST;
 }
 
+_Requires_lock_not_held_(pSocket->StateLock) static __inline VOID VIOSockTxSpaceUpdate(IN PSOCKET_CONTEXT pSocket,
+                                                                                       IN PVIRTIO_VSOCK_HDR pPkt)
+{
+    WdfSpinLockAcquire(pSocket->StateLock);
+    pSocket->peer_buf_alloc = pPkt->buf_alloc;
+    pSocket->peer_fwd_cnt = pPkt->fwd_cnt;
+    WdfSpinLockRelease(pSocket->StateLock);
+}
+
 VOID VIOSockRxPktHandle(IN PDEVICE_CONTEXT pContext, IN PVIRTIO_VSOCK_HDR pPktHdr, IN BOOLEAN bLoopback)
 {
-    BOOLEAN bTxHasSpace;
     BOOLEAN bEnqueued = FALSE;
     PSOCKET_CONTEXT pSocket = NULL;
 
@@ -925,15 +938,15 @@ VOID VIOSockRxPktHandle(IN PDEVICE_CONTEXT pContext, IN PVIRTIO_VSOCK_HDR pPktHd
                     pPktHdr->op,
                     bLoopback);
 
-        bTxHasSpace = !!VIOSockTxSpaceUpdate(pSocket, pPktHdr);
+        VIOSockTxSpaceUpdate(pSocket, pPktHdr);
 
         switch (VIOSockStateGet(pSocket))
         {
             case VIOSOCK_STATE_CONNECTING:
-                VIOSockRxPktHandleConnecting(pSocket, pPktHdr, bTxHasSpace);
+                VIOSockRxPktHandleConnecting(pSocket, pPktHdr);
                 break;
             case VIOSOCK_STATE_CONNECTED:
-                bEnqueued = VIOSockRxPktHandleConnected(pSocket, pPktHdr, bLoopback, bTxHasSpace);
+                bEnqueued = VIOSockRxPktHandleConnected(pSocket, pPktHdr, bLoopback);
                 break;
             case VIOSOCK_STATE_CLOSING:
                 VIOSockRxPktHandleDisconnecting(pSocket, pPktHdr);
