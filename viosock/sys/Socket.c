@@ -647,7 +647,9 @@ _Requires_lock_held_(pSocket->RxLock) NTSTATUS VIOSockPendedRequestSet(IN PSOCKE
     if (!NT_SUCCESS(status))
     {
         ASSERT(status == STATUS_CANCELLED);
-        VIOSockPendedRequestCleanup(pSocket, pRequest);
+        // No timer reference yet: the timer starts below, and a resumed request's was dropped by the Get
+        pSocket->PendedRequest = WDF_NO_HANDLE;
+        VIOSockSocketObjectDereference(pSocket);
 
         TraceEvents(TRACE_LEVEL_WARNING, DBG_SOCKET, "Pended request canceled: 0x%x\n", status);
     }
