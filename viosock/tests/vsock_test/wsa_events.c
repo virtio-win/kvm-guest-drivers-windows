@@ -445,6 +445,46 @@ static void ev_fd_accept_resignal(void)
 }
 
 /*
+ * A refused connect leaves the socket unconnected: getpeername must fail
+ * with WSAENOTCONN, not report the address that was dialled.
+ */
+static void ev_getpeername_after_refused_connect(void)
+{
+    unsigned int port;
+    SOCKET gone = listen_any(1, &port, "getpeername_refused listen");
+    closesocket(gone); /* nobody listens on port any more */
+
+    WSAEVENT cev;
+    SOCKET client = dial_self(port, &cev, "getpeername_refused dial");
+    DWORD wr = WSAWaitForMultipleEvents(1, &cev, FALSE, 5000, FALSE);
+    WSANETWORKEVENTS ne = {0};
+    if (wr != WSA_WAIT_EVENT_0 || WSAEnumNetworkEvents(client, cev, &ne) == SOCKET_ERROR ||
+        !(ne.lNetworkEvents & FD_CONNECT) || ne.iErrorCode[FD_CONNECT_BIT] == 0)
+    {
+        fprintf(stderr,
+                "wsa-events: getpeername_refused: connect did not fail (wait 0x%lx, events 0x%lx, err %d)\n",
+                (unsigned long)wr,
+                ne.lNetworkEvents,
+                ne.iErrorCode[FD_CONNECT_BIT]);
+        exit(EXIT_FAILURE);
+    }
+    detach(client, cev);
+
+    struct sockaddr_vm peer = {0};
+    int plen = (int)sizeof(peer);
+    if (getpeername(client, (struct sockaddr *)&peer, &plen) != SOCKET_ERROR || WSAGetLastError() != WSAENOTCONN)
+    {
+        fprintf(stderr,
+                "wsa-events: getpeername_refused: expected WSAENOTCONN, got WSA %d (cid %u port %u)\n",
+                WSAGetLastError(),
+                peer.svm_cid,
+                peer.svm_port);
+        exit(EXIT_FAILURE);
+    }
+    closesocket(client);
+}
+
+/*
  * FD_READ is level-triggered: after WSAEnumNetworkEvents drains the
  * pending bit but the socket still has unread data, a follow-up
  * arm + wait fires FD_READ again.
@@ -951,6 +991,7 @@ void wsa_events_all(unsigned int self_cid)
     ev_fd_write_on_accepted();
     ev_fd_accept_on_listen();
     ev_fd_accept_resignal();
+    ev_getpeername_after_refused_connect();
     ev_fd_read_level_triggered();
     ev_accept_inherits_event();
     ev_fd_close_silent();
