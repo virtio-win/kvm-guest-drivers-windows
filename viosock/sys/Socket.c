@@ -1707,8 +1707,7 @@ static NTSTATUS VIOSockBind(IN WDFREQUEST Request)
         return STATUS_INVALID_ADDRESS_COMPONENT;
     }
 
-    if (pAddr->svm_cid != (ULONG32)pContext->Config.guest_cid && pAddr->svm_cid != VMADDR_CID_ANY &&
-        pAddr->svm_cid != VMADDR_CID_LOCAL)
+    if (pAddr->svm_cid != (ULONG32)pContext->Config.guest_cid && pAddr->svm_cid != VMADDR_CID_ANY)
     {
         TraceEvents(TRACE_LEVEL_WARNING, DBG_SOCKET, "Invalid cid: %u\n", pAddr->svm_cid);
         return STATUS_INVALID_ADDRESS_COMPONENT;
