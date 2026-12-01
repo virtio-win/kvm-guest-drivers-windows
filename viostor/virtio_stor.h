@@ -229,6 +229,7 @@ typedef struct _ADAPTER_EXTENSION
     ULONG num_queues;
     INQUIRYDATA inquiry_data;
     blk_config info;
+    ULONG max_unmap_lba_count; /* Whole logical blocks; zero disables SCSI UNMAP. */
     ULONG queue_depth;
     BOOLEAN dump_mode;
     ULONG msix_vectors;

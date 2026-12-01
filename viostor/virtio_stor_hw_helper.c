@@ -313,7 +313,7 @@ RhelDoUnMap(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
     SET_VA_PA();
 
     unmapList = (PUNMAP_LIST_HEADER)srbDataBuffer;
-    if (!(CHECKBIT(adaptExt->features, VIRTIO_BLK_F_DISCARD)) || (unmapList == NULL) ||
+    if (!adaptExt->max_unmap_lba_count || (unmapList == NULL) ||
         (srbDataBufferLength < sizeof(*unmapList)))
     {
         Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
@@ -349,6 +349,11 @@ RhelDoUnMap(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
         ULONG blockDescrLbaCount;
         REVERSE_BYTES_QUAD(&blockDescrStartingLba, BlockDescriptors[i].StartingLba);
         REVERSE_BYTES(&blockDescrLbaCount, BlockDescriptors[i].LbaCount);
+        if (blockDescrLbaCount > adaptExt->max_unmap_lba_count)
+        {
+            Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
+            return FALSE;
+        }
         RhelDbgPrint(TRACE_LEVEL_INFORMATION,
                      "Count %d BlockDescrCount = %d blockDescrStartingLba = %llu blockDescrLbaCount = %lu\n",
                      i,
@@ -734,6 +739,7 @@ VOID RhelGetDiskGeometry(IN PVOID DeviceExtension)
         RhelDbgPrint(TRACE_LEVEL_INFORMATION, " opt_io_size = %d\n", adaptExt->info.opt_io_size);
     }
 
+    adaptExt->max_unmap_lba_count = 0;
     if (CHECKBIT(adaptExt->features, VIRTIO_BLK_F_DISCARD))
     {
         virtio_get_config(&adaptExt->vdev, FIELD_OFFSET(blk_config, discard_sector_alignment), &v, sizeof(v));
@@ -749,6 +755,11 @@ VOID RhelGetDiskGeometry(IN PVOID DeviceExtension)
 
         virtio_get_config(&adaptExt->vdev, FIELD_OFFSET(blk_config, max_discard_sectors), &v, sizeof(v));
         adaptExt->info.max_discard_sectors = v ? v : UINT_MAX;
+        if (adaptExt->info.blk_size >= SECTOR_SIZE && adaptExt->info.blk_size % SECTOR_SIZE == 0)
+        {
+            /* Virtio counts 512-byte sectors; SCSI Block Limits counts logical blocks. */
+            adaptExt->max_unmap_lba_count = adaptExt->info.max_discard_sectors / (adaptExt->info.blk_size / SECTOR_SIZE);
+        }
         RhelDbgPrint(TRACE_LEVEL_INFORMATION, " max_discard_sectors = %d\n", adaptExt->info.max_discard_sectors);
 
         virtio_get_config(&adaptExt->vdev, FIELD_OFFSET(blk_config, max_discard_seg), &v, sizeof(v));

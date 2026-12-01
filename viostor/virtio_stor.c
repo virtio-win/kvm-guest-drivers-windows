@@ -1745,7 +1745,7 @@ RhelScsiGetInquiryData(IN PVOID DeviceExtension, IN OUT PSRB_TYPE Srb)
         SupportPages->SupportedPageList[2] = VPD_DEVICE_IDENTIFIERS;
         SupportPages->SupportedPageList[3] = VPD_BLOCK_LIMITS;
         SupportPages->PageLength = 4;
-        if (CHECKBIT(adaptExt->features, VIRTIO_BLK_F_DISCARD))
+        if (adaptExt->max_unmap_lba_count)
         {
             SupportPages->SupportedPageList[4] = VPD_BLOCK_DEVICE_CHARACTERISTICS;
             SupportPages->SupportedPageList[5] = VPD_LOGICAL_BLOCK_PROVISIONING;
@@ -1793,14 +1793,13 @@ RhelScsiGetInquiryData(IN PVOID DeviceExtension, IN OUT PSRB_TYPE Srb)
         REVERSE_BYTES_SHORT(&LimitsPage->OptimalTransferLengthGranularity, &adaptExt->info.min_io_size);
         REVERSE_BYTES(&LimitsPage->MaximumTransferLength, &max_io_size);
         REVERSE_BYTES(&LimitsPage->OptimalTransferLength, &adaptExt->info.opt_io_size);
-        if (CHECKBIT(adaptExt->features, VIRTIO_BLK_F_DISCARD))
+        if (adaptExt->max_unmap_lba_count)
         {
-            ULONG max_discard_sectors = adaptExt->info.max_discard_sectors;
             ULONG discard_sector_alignment = 0;
             ULONG opt_unmap_granularity = adaptExt->info.discard_sector_alignment / adaptExt->info.blk_size;
 
             pageLen = 0x3c;
-            REVERSE_BYTES(&LimitsPage->MaximumUnmapLBACount, &max_discard_sectors);
+            REVERSE_BYTES(&LimitsPage->MaximumUnmapLBACount, &adaptExt->max_unmap_lba_count);
             REVERSE_BYTES(&LimitsPage->MaximumUnmapBlockDescriptorCount, &adaptExt->info.max_discard_seg);
             REVERSE_BYTES(&LimitsPage->OptimalUnmapGranularity, &opt_unmap_granularity);
             REVERSE_BYTES(&LimitsPage->UnmapGranularityAlignment, &discard_sector_alignment);
@@ -1839,7 +1838,7 @@ RhelScsiGetInquiryData(IN PVOID DeviceExtension, IN OUT PSRB_TYPE Srb)
         ProvisioningPage->LBPRZ = 0;
         ProvisioningPage->LBPWS10 = 0;
         ProvisioningPage->LBPWS = 0;
-        ProvisioningPage->LBPU = CHECKBIT(adaptExt->features, VIRTIO_BLK_F_DISCARD) ? 1 : 0;
+        ProvisioningPage->LBPU = adaptExt->max_unmap_lba_count != 0;
         /* Virtio-blk exposes discard support, but not the backing storage's provisioning type. */
         ProvisioningPage->ProvisioningType = PROVISIONING_TYPE_UNKNOWN;
         SrbStatus = RhelCopyVpdPage(Srb, &response, sizeof(response));
@@ -2123,7 +2122,7 @@ RhelScsiGetCapacity(IN PVOID DeviceExtension, IN OUT PSRB_TYPE Srb)
         {
             readCapEx->LogicalPerPhysicalExponent = adaptExt->info.physical_block_exp;
             srbdatalen = FIELD_OFFSET(READ_CAPACITY16_DATA, Reserved3);
-            readCapEx->LBPME = CHECKBIT(adaptExt->features, VIRTIO_BLK_F_DISCARD) ? 1 : 0;
+            readCapEx->LBPME = adaptExt->max_unmap_lba_count != 0;
             readCapEx->LBPRZ = 0;
             SRB_SET_DATA_TRANSFER_LENGTH(Srb, FIELD_OFFSET(READ_CAPACITY16_DATA, Reserved3));
         }
