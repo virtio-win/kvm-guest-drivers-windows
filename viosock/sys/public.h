@@ -40,6 +40,9 @@
 #define IOCTL_GET_CONFIG              DEFINE_DEVICE_IOCTL(1)
 #define IOCTL_SELECT                  DEFINE_DEVICE_IOCTL(2)
 #define IOCTL_GET_AF                  DEFINE_DEVICE_IOCTL(3)
+// Accepted on any viosock file. Input: an optional ULONGLONG socket handle to
+// describe instead of the target file; a foreign one fails with STATUS_INVALID_HANDLE.
+#define IOCTL_SOCKET_INFO             DEFINE_DEVICE_IOCTL(4)
 
 // socket ioctls
 #define IOCTL_SOCKET_BIND             DEFINE_SOCKET_IOCTL(1)
@@ -116,6 +119,11 @@ typedef struct _VIRTIO_VSOCK_DEFER_ACCEPT
     ULONG32 Sequence;
     VIRTIO_VSOCK_DEFER_ACTION Action;
 } VIRTIO_VSOCK_DEFER_ACCEPT, *PVIRTIO_VSOCK_DEFER_ACCEPT;
+
+typedef struct _VIRTIO_VSOCK_SOCKET_INFO
+{
+    VIRTIO_VSOCK_TYPE Type; // 0 for a control file
+} VIRTIO_VSOCK_SOCKET_INFO, *PVIRTIO_VSOCK_SOCKET_INFO;
 
 #ifndef MSG_PEEK
 #define MSG_PEEK 0x2
