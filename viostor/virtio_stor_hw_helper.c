@@ -644,6 +644,7 @@ VOID RhelGetDiskGeometry(IN PVOID DeviceExtension)
 {
     u64 cap;
     u32 v;
+    ULONG max_unmap_lba_count = 0;
     struct virtio_blk_geometry vgeo;
 
     PADAPTER_EXTENSION adaptExt = (PADAPTER_EXTENSION)DeviceExtension;
@@ -739,7 +740,6 @@ VOID RhelGetDiskGeometry(IN PVOID DeviceExtension)
         RhelDbgPrint(TRACE_LEVEL_INFORMATION, " opt_io_size = %d\n", adaptExt->info.opt_io_size);
     }
 
-    adaptExt->max_unmap_lba_count = 0;
     if (CHECKBIT(adaptExt->features, VIRTIO_BLK_F_DISCARD))
     {
         virtio_get_config(&adaptExt->vdev, FIELD_OFFSET(blk_config, discard_sector_alignment), &v, sizeof(v));
@@ -758,7 +758,7 @@ VOID RhelGetDiskGeometry(IN PVOID DeviceExtension)
         if (adaptExt->info.blk_size >= SECTOR_SIZE && adaptExt->info.blk_size % SECTOR_SIZE == 0)
         {
             /* Virtio counts 512-byte sectors; SCSI Block Limits counts logical blocks. */
-            adaptExt->max_unmap_lba_count = adaptExt->info.max_discard_sectors / (adaptExt->info.blk_size / SECTOR_SIZE);
+            max_unmap_lba_count = adaptExt->info.max_discard_sectors / (adaptExt->info.blk_size / SECTOR_SIZE);
         }
         RhelDbgPrint(TRACE_LEVEL_INFORMATION, " max_discard_sectors = %d\n", adaptExt->info.max_discard_sectors);
 
@@ -766,6 +766,8 @@ VOID RhelGetDiskGeometry(IN PVOID DeviceExtension)
         adaptExt->info.max_discard_seg = min(v, MAX_DISCARD_SEGMENTS);
         RhelDbgPrint(TRACE_LEVEL_INFORMATION, " max_discard_seg = %d\n", adaptExt->info.max_discard_seg);
     }
+
+    adaptExt->max_unmap_lba_count = max_unmap_lba_count;
 }
 
 VOID VioStorVQLock(IN PVOID DeviceExtension, IN ULONG MessageID, IN OUT PSTOR_LOCK_HANDLE LockHandle, IN BOOLEAN isr)
