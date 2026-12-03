@@ -3,7 +3,7 @@
 ;INX_COPYRIGHT_1
 ;INX_COPYRIGHT_2
 ;
-; viogpudo.inf
+; viogpu3d.inf
 ;
 ;Installation Notes:
 ;    Step by step driver installation wiki:
@@ -16,7 +16,7 @@ Class=Display
 ClassGUID={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%VENDOR%
 DriverVer= 09/05/2018, 1.01.01.0001
-CatalogFile=viogpudo.cat
+CatalogFile=viogpu3d.cat
 PnpLockdown     = 1
 
 [DestinationDirs]
@@ -27,52 +27,55 @@ DefaultDestDir = INX_PLATFORM_DRIVERS_DIR
 1 = %DiskId1%,,,""
 
 [SourceDisksFiles]
-viogpudo.sys = 1,,
+viogpu3d.sys = 1,,
 
 
 [Manufacturer]
-%VENDOR%=VioGpu,NT$ARCH$
+%VENDOR%=VioGpu3d,NT$ARCH$
 
-[VioGpu.NT$ARCH$]
-%VioGpuDod.DeviceDesc% = VioGpuDod_Inst, PCI\VEN_1AF4&DEV_1050&SUBSYS_1100_INX_SUBSYS_VENDOR_ID&REV_01, PCI\VEN_1AF4&DEV_1050
+; The IDs of viogpudo. FeatureScore FA ranks this driver below viogpudo (F9) and above
+; Microsoft Basic Display (FB), so where both packages are installed viogpudo stays the default
+; and this driver is picked by hand.
+[VioGpu3d.NT$ARCH$]
+%VioGpu3d.DeviceDesc% = VioGpu3d_Inst, PCI\VEN_1AF4&DEV_1050&SUBSYS_1100_INX_SUBSYS_VENDOR_ID&REV_01, PCI\VEN_1AF4&DEV_1050
 
-[VioGpuDod_Files_Driver]
-viogpudo.sys,,,2
+[VioGpu3d_Files_Driver]
+viogpu3d.sys,,,2
 
-[VioGpuDod_Inst]
+[VioGpu3d_Inst]
 Include=msdv.inf
-FeatureScore=F9
-CopyFiles=VioGpuDod_Files_Driver
-AddReg=VioGpuDod_DeviceSettings
+FeatureScore=FA
+CopyFiles=VioGpu3d_Files_Driver
+AddReg=VioGpu3d_DeviceSettings
 
 
-[VioGpuDod_Inst.Services]
-AddService = VioGpuDod,0x00000002,VioGpuDod_Service_Inst, VioGpuDod_EventLog_Inst
+[VioGpu3d_Inst.Services]
+AddService = VioGpu3d,0x00000002,VioGpu3d_Service_Inst, VioGpu3d_EventLog_Inst
 
-[VioGpuDod_Inst.HW]
-AddReg = VioGpuDod_PCI_MSIX
+[VioGpu3d_Inst.HW]
+AddReg = VioGpu3d_PCI_MSIX
 
 
-[VioGpuDod_Service_Inst]
+[VioGpu3d_Service_Inst]
 ServiceType = %SERVICE_KERNEL_DRIVER%
 StartType = %SERVICE_DEMAND_START%
 ErrorControl = %SERVICE_ERROR_IGNORE%
-ServiceBinary = %INX_PLATFORM_DRIVERS_DIR%\viogpudo.sys
+ServiceBinary = %INX_PLATFORM_DRIVERS_DIR%\viogpu3d.sys
 
-[VioGpuDod_EventLog_Inst]
-AddReg = VioGpuDod_EventLog_Inst.AddReg
+[VioGpu3d_EventLog_Inst]
+AddReg = VioGpu3d_EventLog_Inst.AddReg
 
-[VioGpuDod_EventLog_Inst.AddReg]
+[VioGpu3d_EventLog_Inst.AddReg]
 HKR,,EventMessageFile,%REG_EXPAND_SZ%,"%%SystemRoot%%\System32\IoLogMsg.dll"
 HKR,,TypesSupported,%REG_DWORD%,7
 
-[VioGpuDod_DeviceSettings]
+[VioGpu3d_DeviceSettings]
 HKR,, HWCursor,                    %REG_DWORD%, 0
 HKR,, FlexResolution,              %REG_DWORD%, 1
 HKR,, UsePhysicalMemory,           %REG_DWORD%, 0
 HKR,, UsePresentProgress,          %REG_DWORD%, 0
 
-[VioGpuDod_PCI_MSIX]
+[VioGpu3d_PCI_MSIX]
 HKR, "Interrupt Management",, 0x00000010
 HKR, "Interrupt Management\MessageSignaledInterruptProperties",, 0x00000010
 HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 1
@@ -84,8 +87,8 @@ HKR, "Interrupt Management\Affinity Policy", DevicePriority, 0x00010001, 3
 [Strings]
 
 ;  *******Localizable Strings*******
-diskId1 = "INX_PREFIX_VENDORVirtIO GPU controller Installation Disk"
-VioGpuDod.DeviceDesc = "INX_PREFIX_VENDORVirtIO GPU DOD controller"
+diskId1 = "INX_PREFIX_VENDORVirtIO GPU 3D controller Installation Disk"
+VioGpu3d.DeviceDesc = "INX_PREFIX_VENDORVirtIO GPU 3D controller"
 VENDOR = "INX_COMPANY"
 
 ;  *******Non Localizable Strings*******

@@ -23,7 +23,7 @@
  *
  **********************************************************************/
 #include "viogpu.h"
-#include "..\viogpudo\viogpudo.h"
+#include "..\viogpu3d\viogpu3d.h"
 #if !DBG
 #include "viogpu_pci.tmh"
 #endif

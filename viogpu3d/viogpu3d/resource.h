@@ -1,6 +1,6 @@
 //{{NO_DEPENDENCIES}}
 // Microsoft Visual C++ generated include file.
-// Used by viogpudo.rc
+// Used by viogpu3d.rc
 
 // Next default values for new objects
 //

@@ -38,11 +38,11 @@
 
 #define WPP_CHECK_FOR_NULL_STRING  // to prevent exceptions due to NULL strings.
 
-// Tracing GUID - {D6B96B2C-72BF-4CA5-BB89-9FCA5C82F020}
+// Tracing GUID - {2670D47F-1246-427F-82C8-08A7D1E33BCC}
 
 #define WPP_CONTROL_GUIDS                                              \
     WPP_DEFINE_CONTROL_GUID(                                           \
-        VioGpuDodTraceGuid, (D6B96B2C,72BF,4CA5,BB89,9FCA5C82F020),    \
+        VioGpu3dTraceGuid, (2670D47F,1246,427F,82C8,08A7D1E33BCC),    \
         WPP_DEFINE_BIT(TRACE_ALL)                                      \
         )
 
