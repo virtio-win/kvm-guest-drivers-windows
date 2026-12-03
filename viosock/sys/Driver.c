@@ -35,7 +35,6 @@
 #endif
 
 DRIVER_INITIALIZE DriverEntry;
-VOID VIOSockTimerInit();
 
 // Context cleanup callbacks generally run at IRQL <= DISPATCH_LEVEL but
 // WDFDRIVER context cleanup is guaranteed to run at PASSIVE_LEVEL.
@@ -45,11 +44,7 @@ EVT_WDF_OBJECT_CONTEXT_CLEANUP _IRQL_requires_(PASSIVE_LEVEL) VIOSockEvtDriverCo
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(INIT, DriverEntry)
 #pragma alloc_text(PAGE, VIOSockEvtDriverContextCleanup)
-#pragma alloc_text(INIT, VIOSockTimerInit)
 #endif
-
-ULONG ulTimeIncrement;
-LONGLONG llTimerToleranceTicks;
 
 NTSTATUS DriverEntry(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRING RegistryPath)
 {
@@ -83,8 +78,6 @@ NTSTATUS DriverEntry(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRING Registry
         return status;
     }
 
-    VIOSockTimerInit();
-
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_INIT, "<-- %s\n", __FUNCTION__);
     return status;
 }
@@ -96,12 +89,6 @@ VOID VIOSockEvtDriverContextCleanup(IN WDFOBJECT Driver)
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_PNP, "--> %s\n", __FUNCTION__);
 
     WPP_CLEANUP(WdfDriverWdmGetDriverObject((WDFDRIVER)Driver));
-}
-
-VOID VIOSockTimerInit()
-{
-    ulTimeIncrement = KeQueryTimeIncrement();
-    llTimerToleranceTicks = VIOSOCK_TIMER_TOLERANCE / ulTimeIncrement;
 }
 
 NTSTATUS VIOSockTimerCreate(IN PVIOSOCK_TIMER pTimer, IN WDFOBJECT ParentObject, IN PFN_WDF_TIMER EvtTimerFunc)
@@ -120,10 +107,19 @@ NTSTATUS VIOSockTimerCreate(IN PVIOSOCK_TIMER pTimer, IN WDFOBJECT ParentObject,
     return WdfTimerCreate(&timerConfig, &Attributes, &pTimer->Timer);
 }
 
+// A passed armed deadline means the timer has fired or is about to: arm it anew
+VOID VIOSockTimerSetDeadline(IN PVIOSOCK_TIMER pTimer, IN LONGLONG Deadline)
+{
+    if (Deadline < pTimer->Deadline || VIOSockTimerDeadlineIsExpired(pTimer->Deadline))
+    {
+        pTimer->Deadline = Deadline;
+        // a passed deadline fires at once and the worker takes another pass
+        WdfTimerStart(pTimer->Timer, -max(VIOSockTimerDeadlineRemaining(Deadline), 1));
+    }
+}
+
 VOID VIOSockTimerStartDeadline(IN PVIOSOCK_TIMER pTimer, IN PVIOSOCK_TIMER_ENTRY pEntry OPTIONAL, IN LONGLONG Deadline)
 {
-    BOOLEAN bSetTimer = FALSE;
-
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_SOCKET, "--> %s, Deadline: %lld\n", __FUNCTION__, Deadline);
 
     ASSERT(Deadline > 0 && Deadline != MAXLONGLONG);
@@ -138,23 +134,5 @@ VOID VIOSockTimerStartDeadline(IN PVIOSOCK_TIMER pTimer, IN PVIOSOCK_TIMER_ENTRY
         pEntry->Deadline = Deadline;
     }
 
-    // pTimer->Deadline is MAXLONGLONG when the timer is not running (after Create or Cancel).
-    // The else branch for 0 is unreachable: VIOSockTimerCreate initializes to MAXLONGLONG.
-    if (pTimer->Deadline != MAXLONGLONG)
-    {
-        if (Deadline + VIOSOCK_TIMER_TOLERANCE_TICKS < pTimer->Deadline)
-        {
-            bSetTimer = TRUE;
-        }
-    }
-    else
-    {
-        bSetTimer = TRUE;
-    }
-
-    if (bSetTimer)
-    {
-        pTimer->Deadline = Deadline;
-        WdfTimerStart(pTimer->Timer, -VIOSockTimerDeadlineToTimeout(Deadline));
-    }
+    VIOSockTimerSetDeadline(pTimer, Deadline);
 }
