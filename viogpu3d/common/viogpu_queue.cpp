@@ -44,6 +44,26 @@ static BOOLEAN BuildSGElement(VirtIOBufferDescriptor *sg, PVOID buf, ULONG size)
     return FALSE;
 }
 
+// Splits a buffer of nonpaged memory at its page boundaries, as each page may lie anywhere in physical memory.
+static BOOLEAN AppendSGElements(VirtIOBufferDescriptor *sg, UINT *count, UINT max, PVOID buf, ULONG size)
+{
+    PUCHAR p = (PUCHAR)buf;
+    while (size != 0)
+    {
+        if (*count >= max || !MmIsAddressValid(p))
+        {
+            return FALSE;
+        }
+        ULONG chunk = min(size, (ULONG)(PAGE_SIZE - BYTE_OFFSET(p)));
+        sg[*count].physAddr = MmGetPhysicalAddress(p);
+        sg[*count].length = chunk;
+        (*count)++;
+        p += chunk;
+        size -= chunk;
+    }
+    return TRUE;
+}
+
 static void NotifyEventCompleteCB(void *ctx)
 {
     KeSetEvent((PKEVENT)ctx, IO_NO_INCREMENT, FALSE);
@@ -300,7 +320,6 @@ BOOLEAN CtrlQueue::GetEdidInfo(PGPU_VBUFFER buf, UINT id, PBYTE edid)
     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
     PGPU_CMD_GET_EDID cmd = (PGPU_CMD_GET_EDID)buf->buf;
     PGPU_RESP_EDID resp = (PGPU_RESP_EDID)buf->resp_buf;
-    PUCHAR resp_edit = (PUCHAR)(resp->edid + (ULONGLONG)id * EDID_V1_BLOCK_SIZE);
     if (resp->hdr.type != VIRTIO_GPU_RESP_OK_EDID)
     {
         DbgPrint(TRACE_LEVEL_VERBOSE, (" %s type = %x: disabled\n", __FUNCTION__, resp->hdr.type));
@@ -312,7 +331,16 @@ BOOLEAN CtrlQueue::GetEdidInfo(PGPU_VBUFFER buf, UINT id, PBYTE edid)
         return FALSE;
     }
 
-    RtlCopyMemory(edid, resp_edit, EDID_RAW_BLOCK_SIZE);
+    // Each reply holds its own scanout's EDID from edid[0].
+    ULONG size = min(resp->size, (ULONG)EDID_RAW_BLOCK_SIZE);
+    if (size < EDID_V1_BLOCK_SIZE)
+    {
+        DbgPrint(TRACE_LEVEL_VERBOSE, (" %s short edid = %d bytes\n", __FUNCTION__, resp->size));
+        return FALSE;
+    }
+
+    RtlZeroMemory(edid, EDID_RAW_BLOCK_SIZE);
+    RtlCopyMemory(edid, resp->edid, size);
     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
 
     return TRUE;
@@ -506,69 +534,50 @@ UINT CtrlQueue::QueueBuffer(PGPU_VBUFFER buf)
     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
 
     VirtIOBufferDescriptor sg[SGLIST_SIZE];
-    UINT sgleft = SGLIST_SIZE;
     UINT outcnt = 0, incnt = 0;
-    UINT ret = 0;
+    int ret = -1;
     KIRQL SavedIrql;
 
-    if (buf->size > PAGE_SIZE)
+    if (!AppendSGElements(sg, &outcnt, SGLIST_SIZE, buf->buf, buf->size) ||
+        !AppendSGElements(sg, &outcnt, SGLIST_SIZE, buf->data_buf, buf->data_size))
     {
-        DbgPrint(TRACE_LEVEL_ERROR, ("<--> %s size is too big %d\n", __FUNCTION__, buf->size));
-        return 0;
+        DbgPrint(TRACE_LEVEL_ERROR,
+                 ("<--> %s command of %d + %u bytes does not fit\n", __FUNCTION__, buf->size, buf->data_size));
+        return (UINT)-1;
     }
-
-    if (BuildSGElement(&sg[outcnt + incnt], (PVOID)buf->buf, buf->size))
+    UINT total = outcnt;
+    if (!AppendSGElements(sg, &total, SGLIST_SIZE, buf->resp_buf, buf->resp_size))
     {
-        outcnt++;
-        sgleft--;
+        DbgPrint(TRACE_LEVEL_ERROR, ("<--> %s reply of %d bytes does not fit\n", __FUNCTION__, buf->resp_size));
+        return (UINT)-1;
     }
+    incnt = total - outcnt;
 
-    if (buf->data_size)
+    // The device frees descriptors as it answers; at PASSIVE_LEVEL wait for that rather than drop the command.
+    for (UINT attempt = 0; attempt < 1000; attempt++)
     {
-        ULONG data_size = buf->data_size;
-        PVOID data_buf = (PVOID)buf->data_buf;
-        while (data_size)
+        Lock(&SavedIrql);
+        ret = AddBuf(&sg[0], outcnt, incnt, buf, NULL, 0);
+        Kick();
+        Unlock(SavedIrql);
+        if (ret >= 0 || KeGetCurrentIrql() > PASSIVE_LEVEL)
         {
-            if (BuildSGElement(&sg[outcnt + incnt], data_buf, data_size))
-            {
-                data_buf = (PVOID)((LONG_PTR)(data_buf) + PAGE_SIZE);
-                data_size -= min(data_size, PAGE_SIZE);
-                outcnt++;
-                sgleft--;
-                if (sgleft == 0)
-                {
-                    DbgPrint(TRACE_LEVEL_ERROR, ("<--> %s no more sgelenamt spots left %d\n", __FUNCTION__, outcnt));
-                    return 0;
-                }
-            }
+            break;
         }
+        LARGE_INTEGER delay;
+        delay.QuadPart = -10000LL; // 1 ms
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
     }
 
-    if (buf->resp_size > PAGE_SIZE)
+    if (ret < 0)
     {
-        DbgPrint(TRACE_LEVEL_ERROR, ("<--> %s resp_size is too big %d\n", __FUNCTION__, buf->resp_size));
-        return 0;
+        DbgPrint(TRACE_LEVEL_ERROR, ("<--> %s the ring stayed full\n", __FUNCTION__));
+        return (UINT)-1;
     }
-
-    if (buf->resp_size && (sgleft > 0))
-    {
-        if (BuildSGElement(&sg[outcnt + incnt], (PVOID)buf->resp_buf, buf->resp_size))
-        {
-            incnt++;
-            sgleft--;
-        }
-    }
-
-    DbgPrint(TRACE_LEVEL_VERBOSE, ("<--> %s sgleft %d\n", __FUNCTION__, sgleft));
-
-    Lock(&SavedIrql);
-    ret = AddBuf(&sg[0], outcnt, incnt, buf, NULL, 0);
-    Kick();
-    Unlock(SavedIrql);
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s ret = %d\n", __FUNCTION__, ret));
 
-    return ret;
+    return 0;
 }
 
 PGPU_VBUFFER CtrlQueue::DequeueBuffer(_Out_ UINT *len)
@@ -912,7 +921,9 @@ BOOLEAN VioGpuMemSegment::Init(_In_ UINT size, _In_opt_ PPHYSICAL_ADDRESS pPAddr
         {
             MmProbeAndLockPages(m_pMdl, KernelMode, IoWriteAccess);
         }
+        // clang-format off
 #pragma prefast(suppress : __WARNING_EXCEPTIONEXECUTEHANDLER, "try/except is only able to protect against user-mode errors and these are the only errors we try to catch here");
+        // clang-format on
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
             DbgPrint(TRACE_LEVEL_FATAL, ("%s Failed to lock pages with error %x\n", __FUNCTION__, GetExceptionCode()));
@@ -1111,4 +1122,347 @@ PGPU_VBUFFER CrsrQueue::DequeueCursor(_Out_ UINT *len)
     }
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s buf %p len = %u\n", __FUNCTION__, buf, *len));
     return buf;
+}
+
+static void WaitedBufferAnswered(void *ctx)
+{
+    PGPU_VBUFFER buf = (PGPU_VBUFFER)ctx;
+    if (InterlockedCompareExchange(&buf->wait_state, 1, 0) == 2)
+    {
+        // The waiter is gone; the DPC releases the buffer after this returns.
+        buf->auto_release = true;
+        return;
+    }
+    KeSetEvent(&buf->wait_event, IO_NO_INCREMENT, FALSE);
+}
+
+BOOLEAN CtrlQueue::QueueBufferAndWait(PGPU_VBUFFER buf, ULONG timeoutMs, _Out_opt_ BOOLEAN *pLate)
+{
+    if (pLate != NULL)
+    {
+        *pLate = FALSE;
+    }
+    KeInitializeEvent(&buf->wait_event, NotificationEvent, FALSE);
+    buf->wait_state = 0;
+    buf->complete_cb = WaitedBufferAnswered;
+    buf->complete_ctx = buf;
+    buf->auto_release = false;
+
+    if (QueueBuffer(buf) != 0)
+    {
+        ReleaseBuffer(buf);
+        return FALSE;
+    }
+
+    LARGE_INTEGER timeout;
+    timeout.QuadPart = Int32x32To64(timeoutMs, -10000);
+    if (KeWaitForSingleObject(&buf->wait_event, Executive, KernelMode, FALSE, &timeout) == STATUS_TIMEOUT &&
+        InterlockedCompareExchange(&buf->wait_state, 2, 0) == 0)
+    {
+        DbgPrint(TRACE_LEVEL_FATAL,
+                 ("<--> %s no reply to command %x\n", __FUNCTION__, ((PGPU_CTRL_HDR)buf->buf)->type));
+        if (pLate != NULL)
+        {
+            *pLate = TRUE;
+        }
+        return FALSE;
+    }
+    // Answered, possibly just as the wait ended: the event is set or about to be.
+    KeWaitForSingleObject(&buf->wait_event, Executive, KernelMode, FALSE, NULL);
+    return TRUE;
+}
+
+static UINT ReplyType(PGPU_VBUFFER buf)
+{
+    return ((PGPU_CTRL_HDR)buf->resp_buf)->type;
+}
+
+BOOLEAN CtrlQueue::AskCapsetInfo(UINT index, _Out_ PGPU_RESP_CAPSET_INFO info)
+{
+    RtlZeroMemory(info, sizeof(*info));
+
+    PGPU_VBUFFER vbuf;
+    PGPU_RESP_CAPSET_INFO resp = reinterpret_cast<PGPU_RESP_CAPSET_INFO>(new (NonPagedPoolNx) BYTE[sizeof(
+                                                                                                        GPU_RESP_CAPSET_INFO)]);
+    if (!resp)
+    {
+        return FALSE;
+    }
+    RtlZeroMemory(resp, sizeof(*resp));
+    PGPU_CMD_GET_CAPSET_INFO cmd = (PGPU_CMD_GET_CAPSET_INFO)AllocCmdResp(&vbuf, sizeof(*cmd), resp, sizeof(*resp));
+    RtlZeroMemory(cmd, sizeof(*cmd));
+    cmd->hdr.type = VIRTIO_GPU_CMD_GET_CAPSET_INFO;
+    cmd->capset_index = index;
+
+    if (!QueueBufferAndWait(vbuf, 1000))
+    {
+        return FALSE;
+    }
+    BOOLEAN ok = ReplyType(vbuf) == VIRTIO_GPU_RESP_OK_CAPSET_INFO;
+    if (ok)
+    {
+        *info = *resp;
+    }
+    ReleaseBuffer(vbuf);
+    return ok;
+}
+
+BOOLEAN CtrlQueue::AskCapset(UINT capsetId, UINT version, UINT size, _Out_writes_bytes_(size) PVOID data)
+{
+    RtlZeroMemory(data, size);
+
+    PGPU_VBUFFER vbuf;
+    UINT respSize = sizeof(GPU_RESP_CAPSET) + size;
+    PUCHAR resp = new (NonPagedPoolNx) BYTE[respSize];
+    if (!resp)
+    {
+        return FALSE;
+    }
+    RtlZeroMemory(resp, respSize);
+    PGPU_CMD_GET_CAPSET cmd = (PGPU_CMD_GET_CAPSET)AllocCmdResp(&vbuf, sizeof(*cmd), resp, respSize);
+    RtlZeroMemory(cmd, sizeof(*cmd));
+    cmd->hdr.type = VIRTIO_GPU_CMD_GET_CAPSET;
+    cmd->capset_id = capsetId;
+    cmd->capset_version = version;
+
+    if (!QueueBufferAndWait(vbuf, 1000))
+    {
+        return FALSE;
+    }
+    BOOLEAN ok = ReplyType(vbuf) == VIRTIO_GPU_RESP_OK_CAPSET;
+    if (ok)
+    {
+        RtlCopyMemory(data, resp + sizeof(GPU_RESP_CAPSET), size);
+    }
+    ReleaseBuffer(vbuf);
+    return ok;
+}
+
+UINT CtrlQueue::CreateContext(UINT ctxId, UINT capsetId, _In_reads_bytes_(nameLength) const CHAR *name, UINT nameLength)
+{
+    PGPU_VBUFFER vbuf;
+    PGPU_CMD_CTX_CREATE cmd = (PGPU_CMD_CTX_CREATE)AllocCmd(&vbuf, sizeof(GPU_CMD_CTX_CREATE));
+    RtlZeroMemory(cmd, sizeof(*cmd));
+    cmd->hdr.type = VIRTIO_GPU_CMD_CTX_CREATE;
+    cmd->hdr.ctx_id = ctxId;
+    cmd->context_init = capsetId & VIRTIO_GPU_CONTEXT_INIT_CAPSET_ID_MASK;
+    cmd->nlen = min(nameLength, (UINT)VIRTIO_GPU_CONTEXT_NAME_SIZE);
+    RtlCopyMemory(cmd->debug_name, name, cmd->nlen);
+
+    BOOLEAN late;
+    if (!QueueBufferAndWait(vbuf, 1000, &late))
+    {
+        return late ? VIOGPU_RESP_LATE : VIRTIO_GPU_RESP_ERR_UNSPEC;
+    }
+    UINT type = ReplyType(vbuf);
+    ReleaseBuffer(vbuf);
+    return type;
+}
+
+void CtrlQueue::DestroyContext(UINT ctxId)
+{
+    PGPU_VBUFFER vbuf;
+    PGPU_CMD_CTX_DESTROY cmd = (PGPU_CMD_CTX_DESTROY)AllocCmd(&vbuf, sizeof(GPU_CMD_CTX_DESTROY));
+    RtlZeroMemory(cmd, sizeof(*cmd));
+    cmd->hdr.type = VIRTIO_GPU_CMD_CTX_DESTROY;
+    cmd->hdr.ctx_id = ctxId;
+    if (QueueBuffer(vbuf) != 0)
+    {
+        ReleaseBuffer(vbuf);
+    }
+}
+
+UINT CtrlQueue::AttachResourceToContext(UINT ctxId, UINT resId, BOOLEAN attach)
+{
+    PGPU_VBUFFER vbuf;
+    PGPU_CMD_CTX_RESOURCE cmd = (PGPU_CMD_CTX_RESOURCE)AllocCmd(&vbuf, sizeof(GPU_CMD_CTX_RESOURCE));
+    RtlZeroMemory(cmd, sizeof(*cmd));
+    cmd->hdr.type = attach ? VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE : VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE;
+    cmd->hdr.ctx_id = ctxId;
+    cmd->resource_id = resId;
+    UINT ret = QueueBuffer(vbuf);
+    if (ret != 0)
+    {
+        ReleaseBuffer(vbuf);
+    }
+    return ret;
+}
+
+UINT CtrlQueue::CreateBlob(UINT ctxId,
+                           UINT resId,
+                           UINT blobMem,
+                           UINT blobFlags,
+                           ULONGLONG blobId,
+                           ULONGLONG size,
+                           _In_opt_ PGPU_MEM_ENTRY ents,
+                           UINT nents)
+{
+    PGPU_VBUFFER vbuf;
+    PGPU_CMD_RES_CREATE_BLOB cmd = (PGPU_CMD_RES_CREATE_BLOB)AllocCmd(&vbuf, sizeof(GPU_CMD_RES_CREATE_BLOB));
+    RtlZeroMemory(cmd, sizeof(*cmd));
+    cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB;
+    cmd->hdr.ctx_id = ctxId;
+    cmd->resource_id = resId;
+    cmd->blob_mem = blobMem;
+    cmd->blob_flags = blobFlags;
+    cmd->blob_id = blobId;
+    cmd->size = size;
+    cmd->nr_entries = ents ? nents : 0;
+    if (ents && nents)
+    {
+        vbuf->data_buf = ents;
+        vbuf->data_size = sizeof(*ents) * nents;
+    }
+
+    BOOLEAN late;
+    if (!QueueBufferAndWait(vbuf, 1000, &late))
+    {
+        return late ? VIOGPU_RESP_LATE : VIRTIO_GPU_RESP_ERR_UNSPEC;
+    }
+    UINT type = ReplyType(vbuf);
+    ReleaseBuffer(vbuf);
+    return type;
+}
+
+UINT CtrlQueue::CreateResource3D(UINT ctxId, _In_ const GPU_CMD_RES_CREATE_3D *create)
+{
+    PGPU_VBUFFER vbuf;
+    PGPU_CMD_RES_CREATE_3D cmd = (PGPU_CMD_RES_CREATE_3D)AllocCmd(&vbuf, sizeof(GPU_CMD_RES_CREATE_3D));
+    *cmd = *create;
+    cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_3D;
+    cmd->hdr.flags = 0;
+    cmd->hdr.fence_id = 0;
+    cmd->hdr.ctx_id = ctxId;
+
+    BOOLEAN late;
+    if (!QueueBufferAndWait(vbuf, 1000, &late))
+    {
+        return late ? VIOGPU_RESP_LATE : VIRTIO_GPU_RESP_ERR_UNSPEC;
+    }
+    UINT type = ReplyType(vbuf);
+    ReleaseBuffer(vbuf);
+    return type;
+}
+
+UINT CtrlQueue::MapBlob(UINT ctxId, UINT resId, ULONGLONG offset)
+{
+    PGPU_VBUFFER vbuf;
+    PGPU_RESP_MAP_INFO resp = reinterpret_cast<PGPU_RESP_MAP_INFO>(new (NonPagedPoolNx) BYTE[sizeof(GPU_RESP_MAP_INFO)]);
+    if (!resp)
+    {
+        return 0;
+    }
+    RtlZeroMemory(resp, sizeof(*resp));
+    PGPU_CMD_RES_MAP_BLOB cmd = (PGPU_CMD_RES_MAP_BLOB)AllocCmdResp(&vbuf, sizeof(*cmd), resp, sizeof(*resp));
+    RtlZeroMemory(cmd, sizeof(*cmd));
+    cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB;
+    cmd->hdr.ctx_id = ctxId;
+    cmd->resource_id = resId;
+    cmd->offset = offset;
+
+    if (!QueueBufferAndWait(vbuf, 1000))
+    {
+        return 0;
+    }
+    UINT mapInfo = ReplyType(vbuf) == VIRTIO_GPU_RESP_OK_MAP_INFO ? (resp->map_info & VIRTIO_GPU_MAP_CACHE_MASK) : 0;
+    ReleaseBuffer(vbuf);
+    return mapInfo;
+}
+
+UINT CtrlQueue::UnmapBlob(UINT ctxId, UINT resId)
+{
+    PGPU_VBUFFER vbuf;
+    PGPU_CMD_RES_UNMAP_BLOB cmd = (PGPU_CMD_RES_UNMAP_BLOB)AllocCmd(&vbuf, sizeof(GPU_CMD_RES_UNMAP_BLOB));
+    RtlZeroMemory(cmd, sizeof(*cmd));
+    cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB;
+    cmd->hdr.ctx_id = ctxId;
+    cmd->resource_id = resId;
+
+    // The host takes the memory out of the region before it answers; the range is free for another blob only then.
+    if (!QueueBufferAndWait(vbuf, 1000))
+    {
+        return VIRTIO_GPU_RESP_ERR_UNSPEC;
+    }
+    UINT type = ReplyType(vbuf);
+    ReleaseBuffer(vbuf);
+    return type;
+}
+
+UINT CtrlQueue::Submit3D(UINT ctxId,
+                         ULONGLONG fenceId,
+                         BOOLEAN ring,
+                         UCHAR ringIdx,
+                         _In_ PVOID data,
+                         UINT size,
+                         void (*complete)(void *),
+                         void *completeCtx)
+{
+    PGPU_VBUFFER vbuf;
+    PGPU_CMD_SUBMIT cmd = (PGPU_CMD_SUBMIT)AllocCmd(&vbuf, sizeof(GPU_CMD_SUBMIT));
+    RtlZeroMemory(cmd, sizeof(*cmd));
+    cmd->hdr.type = VIRTIO_GPU_CMD_SUBMIT_3D;
+    cmd->hdr.ctx_id = ctxId;
+    if (fenceId != 0)
+    {
+        cmd->hdr.flags = VIRTIO_GPU_FLAG_FENCE | (ring ? VIRTIO_GPU_FLAG_INFO_RING_IDX : 0);
+        cmd->hdr.fence_id = fenceId;
+        cmd->hdr.ring_idx = ring ? ringIdx : 0;
+    }
+    cmd->size = size;
+    vbuf->data_buf = data;
+    vbuf->data_size = size;
+    vbuf->complete_cb = complete;
+    vbuf->complete_ctx = completeCtx;
+    UINT ret = QueueBuffer(vbuf);
+    if (ret != 0)
+    {
+        ReleaseBuffer(vbuf);
+    }
+    return ret;
+}
+
+UINT CtrlQueue::Transfer3D(UINT ctxId,
+                           BOOLEAN toHost,
+                           _In_ const GPU_CMD_TRANSFER_HOST_3D *transfer,
+                           ULONGLONG fenceId,
+                           BOOLEAN ring,
+                           UCHAR ringIdx,
+                           void (*complete)(void *),
+                           void *completeCtx)
+{
+    PGPU_VBUFFER vbuf;
+    PGPU_CMD_TRANSFER_HOST_3D cmd = (PGPU_CMD_TRANSFER_HOST_3D)AllocCmd(&vbuf, sizeof(GPU_CMD_TRANSFER_HOST_3D));
+    *cmd = *transfer;
+    RtlZeroMemory(&cmd->hdr, sizeof(cmd->hdr));
+    cmd->hdr.type = toHost ? VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D : VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D;
+    cmd->hdr.ctx_id = ctxId;
+    if (fenceId != 0)
+    {
+        cmd->hdr.flags = VIRTIO_GPU_FLAG_FENCE | (ring ? VIRTIO_GPU_FLAG_INFO_RING_IDX : 0);
+        cmd->hdr.fence_id = fenceId;
+        cmd->hdr.ring_idx = ring ? ringIdx : 0;
+    }
+    vbuf->complete_cb = complete;
+    vbuf->complete_ctx = completeCtx;
+    UINT ret = QueueBuffer(vbuf);
+    if (ret != 0)
+    {
+        ReleaseBuffer(vbuf);
+    }
+    return ret;
+}
+
+UINT CtrlQueue::SetScanoutBlob(_In_ const GPU_CMD_SET_SCANOUT_BLOB *scanout)
+{
+    PGPU_VBUFFER vbuf;
+    PGPU_CMD_SET_SCANOUT_BLOB cmd = (PGPU_CMD_SET_SCANOUT_BLOB)AllocCmd(&vbuf, sizeof(GPU_CMD_SET_SCANOUT_BLOB));
+    *cmd = *scanout;
+    RtlZeroMemory(&cmd->hdr, sizeof(cmd->hdr));
+    cmd->hdr.type = VIRTIO_GPU_CMD_SET_SCANOUT_BLOB;
+    UINT ret = QueueBuffer(vbuf);
+    if (ret != 0)
+    {
+        ReleaseBuffer(vbuf);
+    }
+    return ret;
 }

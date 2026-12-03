@@ -37,6 +37,7 @@ typedef struct virtio_gpu_config
     u32 events_clear;
     u32 num_scanouts;
     u32 num_capsets;
+    u32 blob_alignment;
 } GPU_CONFIG, *PGPU_CONFIG;
 #pragma pack()
 
@@ -57,8 +58,15 @@ typedef struct virtio_gpu_vbuffer
     void *complete_ctx;
 
     bool auto_release;
+
+    // For QueueBufferAndWait: 0 while waited for, 1 once answered, 2 once the waiter gave up.
+    KEVENT wait_event;
+    volatile LONG wait_state;
 } GPU_VBUFFER, *PGPU_VBUFFER;
 // #pragma pack()
+
+// A create command the host took and did not answer in time: it may still make the resource or context later.
+#define VIOGPU_RESP_LATE     0
 
 #define MAX_INLINE_CMD_SIZE  96
 #define MAX_INLINE_RESP_SIZE 24
@@ -233,8 +241,12 @@ class CtrlQueue : public VioGpuQueue
     PVOID AllocCmd(PGPU_VBUFFER *buf, int sz);
     PVOID AllocCmdResp(PGPU_VBUFFER *buf, int cmd_sz, PVOID resp_buf, int resp_sz);
 
+    // Zero when the device took the buffer; at PASSIVE_LEVEL it waits up to a second for room in a full ring.
     UINT QueueBuffer(PGPU_VBUFFER buf);
     PGPU_VBUFFER DequeueBuffer(_Out_ UINT *len);
+
+    // TRUE: read the reply, then release the buffer. FALSE: not sent, or sent and late (*pLate); not the caller's.
+    BOOLEAN QueueBufferAndWait(PGPU_VBUFFER buf, ULONG timeoutMs, _Out_opt_ BOOLEAN *pLate = NULL);
 
     void CreateResource(UINT res_id, UINT format, UINT width, UINT height);
     void DestroyResource(UINT id);
@@ -248,6 +260,47 @@ class CtrlQueue : public VioGpuQueue
     BOOLEAN AskDisplayInfo(PGPU_VBUFFER *buf);
     BOOLEAN AskEdidInfo(PGPU_VBUFFER *buf, UINT id);
     BOOLEAN GetEdidInfo(PGPU_VBUFFER buf, UINT id, PBYTE edid);
+
+    BOOLEAN AskCapsetInfo(UINT index, _Out_ PGPU_RESP_CAPSET_INFO info);
+    // The capability set's bytes, at most `size` of them, into `data`.
+    BOOLEAN AskCapset(UINT capsetId, UINT version, UINT size, _Out_writes_bytes_(size) PVOID data);
+
+    // The create commands give VIOGPU_RESP_LATE when the host took the command and did not answer in time.
+    UINT CreateContext(UINT ctxId, UINT capsetId, _In_reads_bytes_(nameLength) const CHAR *name, UINT nameLength);
+    void DestroyContext(UINT ctxId);
+    UINT AttachResourceToContext(UINT ctxId, UINT resId, BOOLEAN attach);
+    // Waits for the reply and gives its type, so that a refused blob reaches the caller.
+    UINT CreateBlob(UINT ctxId,
+                    UINT resId,
+                    UINT blobMem,
+                    UINT blobFlags,
+                    ULONGLONG blobId,
+                    ULONGLONG size,
+                    _In_opt_ PGPU_MEM_ENTRY ents,
+                    UINT nents);
+    UINT CreateResource3D(UINT ctxId, _In_ const GPU_CMD_RES_CREATE_3D *create);
+    // The reply's map_info, or zero when the device refused the map.
+    UINT MapBlob(UINT ctxId, UINT resId, ULONGLONG offset);
+    UINT UnmapBlob(UINT ctxId, UINT resId);
+    // Takes ownership of `data`, which comes from new (NonPagedPoolNx) BYTE[]. The fence and its ring go in the
+    // header; `complete` runs at DISPATCH_LEVEL once the device signalled it.
+    UINT Submit3D(UINT ctxId,
+                  ULONGLONG fenceId,
+                  BOOLEAN ring,
+                  UCHAR ringIdx,
+                  _In_ PVOID data,
+                  UINT size,
+                  void (*complete)(void *),
+                  void *completeCtx);
+    UINT Transfer3D(UINT ctxId,
+                    BOOLEAN toHost,
+                    _In_ const GPU_CMD_TRANSFER_HOST_3D *transfer,
+                    ULONGLONG fenceId,
+                    BOOLEAN ring,
+                    UCHAR ringIdx,
+                    void (*complete)(void *),
+                    void *completeCtx);
+    UINT SetScanoutBlob(_In_ const GPU_CMD_SET_SCANOUT_BLOB *scanout);
 
   private:
     volatile LONG m_FenceIdr;

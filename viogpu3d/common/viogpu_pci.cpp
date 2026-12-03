@@ -23,7 +23,6 @@
  *
  **********************************************************************/
 #include "viogpu.h"
-#include "..\viogpu3d\viogpu3d.h"
 #if !DBG
 #include "viogpu_pci.tmh"
 #endif
@@ -216,7 +215,7 @@ PAGED_CODE_SEG_END
 size_t pci_get_resource_len(void *context, int bar)
 {
     IVioGpuPCI *pdev = static_cast<IVioGpuPCI *>(context);
-    return pdev->GetPciResources()->GetBarSize(bar);
+    return (size_t)pdev->GetPciResources()->GetBarSize(bar);
 }
 
 void *pci_map_address_range(void *context, int bar, size_t offset, size_t maxlen)
@@ -292,6 +291,11 @@ VirtIOSystemOps VioGpuSystemOps = {
 PVOID CPciBar::GetVA(PDXGKRNL_INTERFACE pDxgkInterface)
 {
     NTSTATUS Status;
+    // The host-visible region's BAR is never mapped whole; blobs are mapped one by one.
+    if (m_uSize > MAXULONG)
+    {
+        return nullptr;
+    }
     if (m_BaseVA == nullptr)
     {
         if (m_bPortSpace)
@@ -300,7 +304,7 @@ PVOID CPciBar::GetVA(PDXGKRNL_INTERFACE pDxgkInterface)
             {
                 Status = pDxgkInterface->DxgkCbMapMemory(pDxgkInterface->DeviceHandle,
                                                          m_BasePA,
-                                                         m_uSize,
+                                                         (ULONG)m_uSize,
                                                          TRUE,
                                                          FALSE,
                                                          MmNonCached,
@@ -325,7 +329,7 @@ PVOID CPciBar::GetVA(PDXGKRNL_INTERFACE pDxgkInterface)
         {
             Status = pDxgkInterface->DxgkCbMapMemory(pDxgkInterface->DeviceHandle,
                                                      m_BasePA,
-                                                     m_uSize,
+                                                     (ULONG)m_uSize,
                                                      FALSE,
                                                      FALSE,
                                                      MmNonCached,
@@ -429,16 +433,20 @@ bool CPciResources::Init(PDXGKRNL_INTERFACE pDxgkInterface, PCM_RESOURCE_LIST pR
                     }
                     break;
                 case CmResourceTypeMemory:
+                case CmResourceTypeMemoryLarge:
                     {
-                        PHYSICAL_ADDRESS Start = pResDescriptor->u.Port.Start;
-                        ULONG len = pResDescriptor->u.Port.Length;
-                        bar = virtio_get_bar_index(&pci_config, Start);
+                        PHYSICAL_ADDRESS Start;
+                        Start.QuadPart = 0;
+                        // The host-visible region's BAR is 4 GiB, which only a large memory descriptor holds.
+                        ULONGLONG len = RtlCmDecodeMemIoResource(pResDescriptor, (PULONGLONG)&Start.QuadPart);
+                        int found = virtio_get_bar_index(&pci_config, Start);
                         DbgPrint(TRACE_LEVEL_FATAL,
-                                 ("Found IO memory at %08I64X(%d) bar %d\n", Start.QuadPart, len, bar));
-                        if (bar < 0)
+                                 ("Found IO memory at %08I64X(%I64u) bar %d\n", Start.QuadPart, len, found));
+                        if (found < 0)
                         {
                             break;
                         }
+                        bar = found;
                         m_Bars[bar] = CPciBar(Start, len, false, true);
                     }
                     break;
@@ -463,6 +471,76 @@ bool CPciResources::Init(PDXGKRNL_INTERFACE pDxgkInterface, PCM_RESOURCE_LIST pR
         return false;
     }
     return true;
+}
+
+bool CPciResources::FindSharedMemory(UCHAR ShmId, _Out_ UINT *pBar, _Out_ ULONGLONG *pOffset, _Out_ ULONGLONG *pLength)
+{
+    *pBar = 0;
+    *pOffset = 0;
+    *pLength = 0;
+
+    PCI_COMMON_HEADER header;
+    RtlZeroMemory(&header, sizeof(header));
+    ULONG bytesRead = 0;
+    NTSTATUS status = m_pDxgkInterface->DxgkCbReadDeviceSpace(m_pDxgkInterface->DeviceHandle,
+                                                              DXGK_WHICHSPACE_CONFIG,
+                                                              &header,
+                                                              0,
+                                                              sizeof(header),
+                                                              &bytesRead);
+    if (!NT_SUCCESS(status) || bytesRead != sizeof(header) || !(header.Status & PCI_STATUS_CAPABILITIES_LIST))
+    {
+        return false;
+    }
+
+    UCHAR offset = header.u.type0.CapabilitiesPtr;
+    // A configuration space holds at most 48 capabilities, which bounds a looping list.
+    for (UINT visited = 0; offset >= sizeof(header) && visited < 48; visited++)
+    {
+        UCHAR cap[24] = {0};
+        status = m_pDxgkInterface->DxgkCbReadDeviceSpace(m_pDxgkInterface->DeviceHandle,
+                                                         DXGK_WHICHSPACE_CONFIG,
+                                                         cap,
+                                                         offset & ~3,
+                                                         sizeof(cap),
+                                                         &bytesRead);
+        if (!NT_SUCCESS(status) || bytesRead != sizeof(cap))
+        {
+            return false;
+        }
+
+        // virtio_pci_cap64: cap_vndr, cap_next, cap_len, cfg_type, bar, id, padding[2], offset, length, offset_hi,
+        // length_hi.
+        if (cap[0] == PCI_CAPABILITY_ID_VENDOR_SPECIFIC && cap[2] >= sizeof(cap) &&
+            cap[3] == VIRTIO_PCI_CAP_SHARED_MEMORY_CFG && cap[5] == ShmId && cap[4] < PCI_TYPE0_ADDRESSES)
+        {
+            ULONGLONG lo = *(ULONG UNALIGNED *)&cap[8];
+            ULONGLONG len = *(ULONG UNALIGNED *)&cap[12];
+            ULONGLONG hi = *(ULONG UNALIGNED *)&cap[16];
+            ULONGLONG lenHi = *(ULONG UNALIGNED *)&cap[20];
+            ULONGLONG start = lo | (hi << 32);
+            ULONGLONG length = len | (lenHi << 32);
+            ULONGLONG barSize = m_Bars[cap[4]].GetSize();
+            if (length == 0 || start > barSize || length > barSize - start)
+            {
+                DbgPrint(TRACE_LEVEL_ERROR,
+                         ("%s shared memory %u lies outside BAR %u (%I64x + %I64x of %I64x)\n",
+                          __FUNCTION__,
+                          ShmId,
+                          cap[4],
+                          start,
+                          length,
+                          barSize));
+                return false;
+            }
+            *pBar = cap[4];
+            *pOffset = start;
+            *pLength = length;
+            return true;
+        }
+        offset = cap[1];
+    }
+    return false;
 }
 
 PVOID CPciResources::GetMappedAddress(UINT bar, ULONG uOffset)

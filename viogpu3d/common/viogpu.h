@@ -58,6 +58,9 @@ enum virtio_gpu_ctrl_type
     VIRTIO_GPU_CMD_GET_CAPSET_INFO,
     VIRTIO_GPU_CMD_GET_CAPSET,
     VIRTIO_GPU_CMD_GET_EDID,
+    VIRTIO_GPU_CMD_RESOURCE_ASSIGN_UUID,
+    VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB,
+    VIRTIO_GPU_CMD_SET_SCANOUT_BLOB,
 
     /* 3d commands */
     VIRTIO_GPU_CMD_CTX_CREATE = 0x0200,
@@ -68,6 +71,8 @@ enum virtio_gpu_ctrl_type
     VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D,
     VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D,
     VIRTIO_GPU_CMD_SUBMIT_3D,
+    VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB,
+    VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB,
 
     /* cursor commands */
     VIRTIO_GPU_CMD_UPDATE_CURSOR = 0x0300,
@@ -79,6 +84,8 @@ enum virtio_gpu_ctrl_type
     VIRTIO_GPU_RESP_OK_CAPSET_INFO,
     VIRTIO_GPU_RESP_OK_CAPSET,
     VIRTIO_GPU_RESP_OK_EDID,
+    VIRTIO_GPU_RESP_OK_RESOURCE_UUID,
+    VIRTIO_GPU_RESP_OK_MAP_INFO,
 
     /* error responses */
     VIRTIO_GPU_RESP_ERR_UNSPEC = 0x1200,
@@ -115,7 +122,8 @@ typedef struct virtio_gpu_rect
 } GPU_RECT, *PGPU_RECT;
 #pragma pack()
 
-#define VIRTIO_GPU_FLAG_FENCE (1 << 0)
+#define VIRTIO_GPU_FLAG_FENCE         (1 << 0)
+#define VIRTIO_GPU_FLAG_INFO_RING_IDX (1 << 1)
 
 #pragma pack(1)
 typedef struct virtio_gpu_ctrl_hdr
@@ -124,7 +132,8 @@ typedef struct virtio_gpu_ctrl_hdr
     ULONG flags;
     ULONGLONG fence_id;
     ULONG ctx_id;
-    ULONG padding;
+    UCHAR ring_idx;
+    UCHAR padding[3];
 } GPU_CTRL_HDR, *PGPU_CTRL_HDR;
 #pragma pack()
 
@@ -289,6 +298,212 @@ typedef struct virtio_gpu_resp_edid
 #define EDID_V1_BLOCK_SIZE  128
 #define EDID_RAW_BLOCK_SIZE 256
 
+#pragma pack(1)
+typedef struct virtio_gpu_box
+{
+    ULONG x;
+    ULONG y;
+    ULONG z;
+    ULONG width;
+    ULONG height;
+    ULONG depth;
+} GPU_BOX, *PGPU_BOX;
+#pragma pack()
+
+/* VIRTIO_GPU_CMD_GET_CAPSET_INFO */
+#define VIRTIO_GPU_MAX_CAPSET_ID 63
+#pragma pack(1)
+typedef struct virtio_gpu_get_capset_info
+{
+    GPU_CTRL_HDR hdr;
+    ULONG capset_index;
+    ULONG padding;
+} GPU_CMD_GET_CAPSET_INFO, *PGPU_CMD_GET_CAPSET_INFO;
+#pragma pack()
+
+/* VIRTIO_GPU_RESP_OK_CAPSET_INFO */
+#pragma pack(1)
+typedef struct virtio_gpu_resp_capset_info
+{
+    GPU_CTRL_HDR hdr;
+    ULONG capset_id;
+    ULONG capset_max_version;
+    ULONG capset_max_size;
+    ULONG padding;
+} GPU_RESP_CAPSET_INFO, *PGPU_RESP_CAPSET_INFO;
+#pragma pack()
+
+/* VIRTIO_GPU_CMD_GET_CAPSET */
+#pragma pack(1)
+typedef struct virtio_gpu_get_capset
+{
+    GPU_CTRL_HDR hdr;
+    ULONG capset_id;
+    ULONG capset_version;
+} GPU_CMD_GET_CAPSET, *PGPU_CMD_GET_CAPSET;
+#pragma pack()
+
+/* VIRTIO_GPU_RESP_OK_CAPSET: the capability set follows the header */
+#pragma pack(1)
+typedef struct virtio_gpu_resp_capset
+{
+    GPU_CTRL_HDR hdr;
+} GPU_RESP_CAPSET, *PGPU_RESP_CAPSET;
+#pragma pack()
+
+/* VIRTIO_GPU_CMD_CTX_CREATE: context_init carries the capset id in its low byte */
+#define VIRTIO_GPU_CONTEXT_INIT_CAPSET_ID_MASK 0x000000ff
+#define VIRTIO_GPU_CONTEXT_NAME_SIZE           64
+#pragma pack(1)
+typedef struct virtio_gpu_ctx_create
+{
+    GPU_CTRL_HDR hdr;
+    ULONG nlen;
+    ULONG context_init;
+    CHAR debug_name[VIRTIO_GPU_CONTEXT_NAME_SIZE];
+} GPU_CMD_CTX_CREATE, *PGPU_CMD_CTX_CREATE;
+#pragma pack()
+
+/* VIRTIO_GPU_CMD_CTX_DESTROY */
+#pragma pack(1)
+typedef struct virtio_gpu_ctx_destroy
+{
+    GPU_CTRL_HDR hdr;
+} GPU_CMD_CTX_DESTROY, *PGPU_CMD_CTX_DESTROY;
+#pragma pack()
+
+/* VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE, VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE */
+#pragma pack(1)
+typedef struct virtio_gpu_ctx_resource
+{
+    GPU_CTRL_HDR hdr;
+    ULONG resource_id;
+    ULONG padding;
+} GPU_CMD_CTX_RESOURCE, *PGPU_CMD_CTX_RESOURCE;
+#pragma pack()
+
+/* VIRTIO_GPU_CMD_RESOURCE_CREATE_3D */
+#pragma pack(1)
+typedef struct virtio_gpu_resource_create_3d
+{
+    GPU_CTRL_HDR hdr;
+    ULONG resource_id;
+    ULONG target;
+    ULONG format;
+    ULONG bind;
+    ULONG width;
+    ULONG height;
+    ULONG depth;
+    ULONG array_size;
+    ULONG last_level;
+    ULONG nr_samples;
+    ULONG flags;
+    ULONG padding;
+} GPU_CMD_RES_CREATE_3D, *PGPU_CMD_RES_CREATE_3D;
+#pragma pack()
+
+/* VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D, VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D */
+#pragma pack(1)
+typedef struct virtio_gpu_transfer_host_3d
+{
+    GPU_CTRL_HDR hdr;
+    GPU_BOX box;
+    ULONGLONG offset;
+    ULONG resource_id;
+    ULONG level;
+    ULONG stride;
+    ULONG layer_stride;
+} GPU_CMD_TRANSFER_HOST_3D, *PGPU_CMD_TRANSFER_HOST_3D;
+#pragma pack()
+
+/* VIRTIO_GPU_CMD_SUBMIT_3D: the command stream follows */
+#pragma pack(1)
+typedef struct virtio_gpu_cmd_submit
+{
+    GPU_CTRL_HDR hdr;
+    ULONG size;
+    ULONG padding;
+} GPU_CMD_SUBMIT, *PGPU_CMD_SUBMIT;
+#pragma pack()
+
+/* VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB */
+#define VIRTIO_GPU_BLOB_MEM_GUEST             0x0001
+#define VIRTIO_GPU_BLOB_MEM_HOST3D            0x0002
+#define VIRTIO_GPU_BLOB_MEM_HOST3D_GUEST      0x0003
+
+#define VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE     0x0001
+#define VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE    0x0002
+#define VIRTIO_GPU_BLOB_FLAG_USE_CROSS_DEVICE 0x0004
+#pragma pack(1)
+typedef struct virtio_gpu_resource_create_blob
+{
+    GPU_CTRL_HDR hdr;
+    ULONG resource_id;
+    ULONG blob_mem;
+    ULONG blob_flags;
+    ULONG nr_entries;
+    ULONGLONG blob_id;
+    ULONGLONG size;
+} GPU_CMD_RES_CREATE_BLOB, *PGPU_CMD_RES_CREATE_BLOB;
+#pragma pack()
+
+/* VIRTIO_GPU_CMD_SET_SCANOUT_BLOB */
+#pragma pack(1)
+typedef struct virtio_gpu_set_scanout_blob
+{
+    GPU_CTRL_HDR hdr;
+    GPU_RECT r;
+    ULONG scanout_id;
+    ULONG resource_id;
+    ULONG width;
+    ULONG height;
+    ULONG format;
+    ULONG padding;
+    ULONG strides[4];
+    ULONG offsets[4];
+} GPU_CMD_SET_SCANOUT_BLOB, *PGPU_CMD_SET_SCANOUT_BLOB;
+#pragma pack()
+
+/* VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB */
+#pragma pack(1)
+typedef struct virtio_gpu_resource_map_blob
+{
+    GPU_CTRL_HDR hdr;
+    ULONG resource_id;
+    ULONG padding;
+    ULONGLONG offset;
+} GPU_CMD_RES_MAP_BLOB, *PGPU_CMD_RES_MAP_BLOB;
+#pragma pack()
+
+/* VIRTIO_GPU_RESP_OK_MAP_INFO */
+#define VIRTIO_GPU_MAP_CACHE_MASK     0x0f
+#define VIRTIO_GPU_MAP_CACHE_NONE     0x00
+#define VIRTIO_GPU_MAP_CACHE_CACHED   0x01
+#define VIRTIO_GPU_MAP_CACHE_UNCACHED 0x02
+#define VIRTIO_GPU_MAP_CACHE_WC       0x03
+#pragma pack(1)
+typedef struct virtio_gpu_resp_map_info
+{
+    GPU_CTRL_HDR hdr;
+    ULONG map_info;
+    ULONG padding;
+} GPU_RESP_MAP_INFO, *PGPU_RESP_MAP_INFO;
+#pragma pack()
+
+/* VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB */
+#pragma pack(1)
+typedef struct virtio_gpu_resource_unmap_blob
+{
+    GPU_CTRL_HDR hdr;
+    ULONG resource_id;
+    ULONG padding;
+} GPU_CMD_RES_UNMAP_BLOB, *PGPU_CMD_RES_UNMAP_BLOB;
+#pragma pack()
+
+/* VIRTIO_PCI_CAP_SHARED_MEMORY_CFG and the host-visible region's shmid (VIRTIO 1.4, 4.1.4.7 and 5.7.3) */
+#define VIRTIO_PCI_CAP_SHARED_MEMORY_CFG 8
+#define VIRTIO_GPU_SHM_ID_HOST_VISIBLE   1
+
 #pragma pack(push)
 #pragma pack(1)
 
@@ -325,9 +540,13 @@ typedef struct _COLOR_CHARACTERISTICS
 
 #pragma pack(pop)
 
-#define VIRTIO_GPU_F_VIRGL 0
-#define VIRTIO_GPU_F_EDID  1
+#define VIRTIO_GPU_F_VIRGL          0
+#define VIRTIO_GPU_F_EDID           1
+#define VIRTIO_GPU_F_RESOURCE_UUID  2
+#define VIRTIO_GPU_F_RESOURCE_BLOB  3
+#define VIRTIO_GPU_F_CONTEXT_INIT   4
+#define VIRTIO_GPU_F_BLOB_ALIGNMENT 5
 
-#define ISR_REASON_DISPLAY 1
-#define ISR_REASON_CURSOR  2
-#define ISR_REASON_CHANGE  4
+#define ISR_REASON_DISPLAY          1
+#define ISR_REASON_CURSOR           2
+#define ISR_REASON_CHANGE           4

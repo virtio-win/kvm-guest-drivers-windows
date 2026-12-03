@@ -8,7 +8,7 @@
 class CPciBar
 {
   public:
-    CPciBar(PHYSICAL_ADDRESS BasePA, ULONG uSize, bool bPortSpace, bool bIoMapped)
+    CPciBar(PHYSICAL_ADDRESS BasePA, ULONGLONG uSize, bool bPortSpace, bool bIoMapped)
         : m_BasePA(BasePA), m_uSize(uSize), m_BaseVA(nullptr), m_bPortSpace(bPortSpace), m_bIoMapped(bIoMapped)
     {
         ASSERT(!m_bPortSpace || m_BasePA.HighPart == 0);
@@ -23,7 +23,7 @@ class CPciBar
         ASSERT(m_BaseVA == nullptr);
     }
 
-    ULONG GetSize()
+    ULONGLONG GetSize()
     {
         return m_uSize;
     }
@@ -46,7 +46,7 @@ class CPciBar
 
   private:
     PHYSICAL_ADDRESS m_BasePA;
-    ULONG m_uSize;
+    ULONGLONG m_uSize;
     PVOID m_BaseVA;
     bool m_bPortSpace;
     bool m_bIoMapped;
@@ -69,7 +69,7 @@ class CPciResources
 
     bool Init(PDXGKRNL_INTERFACE pDxgkInterface, PCM_RESOURCE_LIST pResList);
 
-    ULONG GetBarSize(UINT bar)
+    ULONGLONG GetBarSize(UINT bar)
     {
         ASSERT(bar < PCI_TYPE0_ADDRESSES);
         return m_Bars[bar].GetSize();
@@ -96,6 +96,9 @@ class CPciResources
     }
 
     PVOID GetMappedAddress(UINT bar, ULONG uOffset);
+
+    // A VIRTIO_PCI_CAP_SHARED_MEMORY_CFG capability: the BAR and the range in it of shared memory region ShmId.
+    bool FindSharedMemory(UCHAR ShmId, _Out_ UINT *pBar, _Out_ ULONGLONG *pOffset, _Out_ ULONGLONG *pLength);
 
   private:
     PDXGKRNL_INTERFACE m_pDxgkInterface;
