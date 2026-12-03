@@ -95,6 +95,7 @@ typedef struct _DEVICE_CONTEXT
 #ifdef USE_BALLOON_SERVICE
     WDFREQUEST PendingWriteRequest;
     BOOLEAN HandleWriteRequest;
+    BOOLEAN StatsInvalidateOnReturn;
 #else  // USE_BALLOON_SERVICE
     WDFWORKITEM StatWorkItem;
     LONG WorkCount;
