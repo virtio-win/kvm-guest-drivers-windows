@@ -313,8 +313,7 @@ RhelDoUnMap(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
     SET_VA_PA();
 
     unmapList = (PUNMAP_LIST_HEADER)srbDataBuffer;
-    if (!adaptExt->max_unmap_lba_count || (unmapList == NULL) ||
-        (srbDataBufferLength < sizeof(*unmapList)))
+    if (!adaptExt->max_unmap_lba_count || (unmapList == NULL) || (srbDataBufferLength < sizeof(*unmapList)))
     {
         Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
         return FALSE;
