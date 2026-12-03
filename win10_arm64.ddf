@@ -114,3 +114,9 @@
 .\viosock\Install\Win10\ARM64\viosockwspsvc.pdb
 .\viosock\Install\Win10\ARM64\vstbridge.exe
 .\viosock\Install\Win10\ARM64\vstbridge.pdb
+; viogpu3d driver
+.Set DestinationDir=viogpu3d
+.\viogpu3d\Install\Win10\ARM64\viogpu3d.cat
+.\viogpu3d\Install\Win10\ARM64\viogpu3d.inf
+.\viogpu3d\Install\Win10\ARM64\viogpu3d.pdb
+.\viogpu3d\Install\Win10\ARM64\viogpu3d.sys

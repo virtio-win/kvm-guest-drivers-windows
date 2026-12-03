@@ -18,5 +18,7 @@ virtio-gpu:
     - '[Vv][Ii]([Rr][Tt][Ii])?[Oo](\s|-)*[Gg][Pp][Uu]'
 virtio-input:
     - '[Vv][Ii]([Rr][Tt][Ii])?[Oo](\s|-)*[Ii][Nn][Pp][Uu][Tt]'
+virtio-gpu-3d:
+    - '[Vv][Ii]([Rr][Tt][Ii])?[Oo](\s|-)*[Gg][Pp][Uu](\s|-)*3[Dd]'
 std-vga:
     - '[Ss][Tt][Dd][-]?[Vv][Gg][Aa]'

@@ -1,0 +1,109 @@
+;/*++
+;
+;INX_COPYRIGHT_1
+;INX_COPYRIGHT_2
+;
+; viogpu3d.inf
+;
+;Installation Notes:
+;    Step by step driver installation wiki:
+;        https://github.com/virtio-win/kvm-guest-drivers-windows/wiki/Driver-installation
+;
+
+[Version]
+Signature="$Windows NT$"
+Class=Display
+ClassGUID={4d36e968-e325-11ce-bfc1-08002be10318}
+Provider=%VENDOR%
+DriverVer= 09/05/2018, 1.01.01.0001
+CatalogFile=viogpu3d.cat
+PnpLockdown     = 1
+
+[DestinationDirs]
+DefaultDestDir = INX_PLATFORM_DRIVERS_DIR
+
+
+[SourceDisksNames]
+1 = %DiskId1%,,,""
+
+[SourceDisksFiles]
+viogpu3d.sys = 1,,
+
+
+[Manufacturer]
+%VENDOR%=VioGpu3d,NT$ARCH$
+
+; The IDs of viogpudo. FeatureScore FA ranks this driver below viogpudo (F9) and above
+; Microsoft Basic Display (FB), so where both packages are installed viogpudo stays the default
+; and this driver is picked by hand.
+[VioGpu3d.NT$ARCH$]
+%VioGpu3d.DeviceDesc% = VioGpu3d_Inst, PCI\VEN_1AF4&DEV_1050&SUBSYS_1100_INX_SUBSYS_VENDOR_ID&REV_01, PCI\VEN_1AF4&DEV_1050
+
+[VioGpu3d_Files_Driver]
+viogpu3d.sys,,,2
+
+[VioGpu3d_Inst]
+Include=msdv.inf
+FeatureScore=FA
+CopyFiles=VioGpu3d_Files_Driver
+AddReg=VioGpu3d_DeviceSettings
+
+
+[VioGpu3d_Inst.Services]
+AddService = VioGpu3d,0x00000002,VioGpu3d_Service_Inst, VioGpu3d_EventLog_Inst
+
+[VioGpu3d_Inst.HW]
+AddReg = VioGpu3d_PCI_MSIX
+
+
+[VioGpu3d_Service_Inst]
+ServiceType = %SERVICE_KERNEL_DRIVER%
+StartType = %SERVICE_DEMAND_START%
+ErrorControl = %SERVICE_ERROR_IGNORE%
+ServiceBinary = %INX_PLATFORM_DRIVERS_DIR%\viogpu3d.sys
+
+[VioGpu3d_EventLog_Inst]
+AddReg = VioGpu3d_EventLog_Inst.AddReg
+
+[VioGpu3d_EventLog_Inst.AddReg]
+HKR,,EventMessageFile,%REG_EXPAND_SZ%,"%%SystemRoot%%\System32\IoLogMsg.dll"
+HKR,,TypesSupported,%REG_DWORD%,7
+
+[VioGpu3d_DeviceSettings]
+HKR,, HWCursor,                    %REG_DWORD%, 0
+HKR,, FlexResolution,              %REG_DWORD%, 1
+HKR,, UsePhysicalMemory,           %REG_DWORD%, 0
+HKR,, UsePresentProgress,          %REG_DWORD%, 0
+
+[VioGpu3d_PCI_MSIX]
+HKR, "Interrupt Management",, 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties",, 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 1
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, 0x00010001, 4
+HKR, "Interrupt Management\Affinity Policy",, 0x00000010
+HKR, "Interrupt Management\Affinity Policy", DevicePolicy, 0x00010001, 5
+HKR, "Interrupt Management\Affinity Policy", DevicePriority, 0x00010001, 3
+
+[Strings]
+
+;  *******Localizable Strings*******
+diskId1 = "INX_PREFIX_VENDORVirtIO GPU 3D controller Installation Disk"
+VioGpu3d.DeviceDesc = "INX_PREFIX_VENDORVirtIO GPU 3D controller"
+VENDOR = "INX_COMPANY"
+
+;  *******Non Localizable Strings*******
+SERVICE_BOOT_START = 0x0
+SERVICE_SYSTEM_START = 0x1
+SERVICE_AUTO_START = 0x2
+SERVICE_DEMAND_START = 0x3
+SERVICE_DISABLED = 0x4
+
+SERVICE_KERNEL_DRIVER = 0x1
+SERVICE_ERROR_IGNORE = 0x0
+SERVICE_ERROR_NORMAL = 0x1
+SERVICE_ERROR_SEVERE = 0x2
+SERVICE_ERROR_CRITICAL = 0x3
+
+REG_MULTI_SZ   = 0x00010000
+REG_EXPAND_SZ = 0x00020000
+REG_DWORD = 0x00010001
