@@ -1,3 +1,24 @@
+Date    3 Dec 2026
+repo    https://github.com/virtio-win/kvm-guest-drivers-windows.git
+tag     mm327
+
+Fixed issues:
+* RHEL-185247: Make NetKVM statistics counters atomic
+* vioserial: skip control queue handling when multiport is absent
+* viofs: add a volume prefix option to mount a share as a network file system
+* netkvm: Add ntttcp performance test scripts
+* [viosock] Fix lost wakeup between VIOSockAccept and VIOSockAcceptEnqueuePkt
+* viosock: tests: File-I/O variants, loopback stress, kernel WSK harness and more vsock_test coverage [SKIP-HCK-CI]
+* VIRTWINKVM-3246 Add code ownership for Balloon and viomem
+* viosock: Rework the socket driver and the WSP library
+* Add @alexfs to viofs owners section
+* vioscsi: preserve transfer length for busy retries and report actual length on underrun
+* RHEL-183393 viostor: Bound VPD responses to request buffer lengths
+* vioscsi: Rescan the bus on VIRTIO_SCSI_T_EVENTS_MISSED
+* fwcfg: Load the driver at boot start
+* netkvm: fix bugcheck 0xD1 by dropping oversized packets spread over non-mergeable RX buffers
+* RHEL-300703: viostor: fix sense_info race between concurrently dispatched SRBs in VirtIoStartIo()
+
 Date    13 Nov 2026
 repo    https://github.com/virtio-win/kvm-guest-drivers-windows.git
 tag     mm326
