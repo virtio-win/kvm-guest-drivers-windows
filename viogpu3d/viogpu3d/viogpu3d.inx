@@ -5,6 +5,9 @@
 ;
 ; viogpu3d.inf
 ;
+; The full WDDM driver of a virtio GPU with 3D: virgl contexts, blobs and Venus.
+; It needs VIRTIO_GPU_F_VIRGL; without it the device fails to start and Windows keeps Basic Display.
+;
 ;Installation Notes:
 ;    Step by step driver installation wiki:
 ;        https://github.com/virtio-win/kvm-guest-drivers-windows/wiki/Driver-installation
@@ -70,10 +73,7 @@ HKR,,EventMessageFile,%REG_EXPAND_SZ%,"%%SystemRoot%%\System32\IoLogMsg.dll"
 HKR,,TypesSupported,%REG_DWORD%,7
 
 [VioGpu3d_DeviceSettings]
-HKR,, HWCursor,                    %REG_DWORD%, 0
 HKR,, FlexResolution,              %REG_DWORD%, 1
-HKR,, UsePhysicalMemory,           %REG_DWORD%, 0
-HKR,, UsePresentProgress,          %REG_DWORD%, 0
 
 [VioGpu3d_PCI_MSIX]
 HKR, "Interrupt Management",, 0x00000010

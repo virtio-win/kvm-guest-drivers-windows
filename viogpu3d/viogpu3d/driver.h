@@ -1,7 +1,7 @@
 /*
- * Copyright (C) 2019-2022 Red Hat, Inc.
- *
- * Written By: Vadim Rozenfeld <vrozenfe@redhat.com>
+ * Copyright (C) 2019-2020 Red Hat, Inc.
+ * Copyright (C) 2023 Max R (viogpu3d, virtio-win pull request 943)
+ * Copyright (C) 2026 OSMates contributors
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -28,145 +28,83 @@
  */
 
 #pragma once
+
 #include "helper.h"
 
+// The DDI types make the compiler check each entry point against the WDK.
 extern "C" DRIVER_INITIALIZE DriverEntry;
 
-VOID VioGpuDodUnload(VOID);
+DXGKDDI_UNLOAD VioGpu3dUnload;
+DXGKDDI_ADD_DEVICE VioGpu3dAddDevice;
+DXGKDDI_REMOVE_DEVICE VioGpu3dRemoveDevice;
+DXGKDDI_START_DEVICE VioGpu3dStartDevice;
+DXGKDDI_STOP_DEVICE VioGpu3dStopDevice;
+DXGKDDI_RESET_DEVICE VioGpu3dResetDevice;
+DXGKDDI_DISPATCH_IO_REQUEST VioGpu3dDispatchIoRequest;
+DXGKDDI_SET_POWER_STATE VioGpu3dSetPowerState;
+DXGKDDI_QUERY_CHILD_RELATIONS VioGpu3dQueryChildRelations;
+DXGKDDI_QUERY_CHILD_STATUS VioGpu3dQueryChildStatus;
+DXGKDDI_QUERY_DEVICE_DESCRIPTOR VioGpu3dQueryDeviceDescriptor;
+DXGKDDI_INTERRUPT_ROUTINE VioGpu3dInterruptRoutine;
+DXGKDDI_DPC_ROUTINE VioGpu3dDpcRoutine;
+DXGKDDI_STOP_DEVICE_AND_RELEASE_POST_DISPLAY_OWNERSHIP VioGpu3dStopDeviceAndReleasePostDisplayOwnership;
+DXGKDDI_SYSTEM_DISPLAY_ENABLE VioGpu3dSystemDisplayEnable;
+DXGKDDI_SYSTEM_DISPLAY_WRITE VioGpu3dSystemDisplayWrite;
 
-NTSTATUS
-VioGpuDodAddDevice(_In_ DEVICE_OBJECT *pPhysicalDeviceObject, _Outptr_ PVOID *ppDeviceContext);
+DXGKDDI_QUERYADAPTERINFO VioGpu3dQueryAdapterInfo;
+DXGKDDI_CREATEDEVICE VioGpu3dCreateDevice;
+DXGKDDI_DESTROYDEVICE VioGpu3dDestroyDevice;
+DXGKDDI_CREATEALLOCATION VioGpu3dCreateAllocation;
+DXGKDDI_DESTROYALLOCATION VioGpu3dDestroyAllocation;
+DXGKDDI_DESCRIBEALLOCATION VioGpu3dDescribeAllocation;
+DXGKDDI_GETSTANDARDALLOCATIONDRIVERDATA VioGpu3dGetStandardAllocationDriverData;
+DXGKDDI_OPENALLOCATIONINFO VioGpu3dOpenAllocation;
+DXGKDDI_CLOSEALLOCATION VioGpu3dCloseAllocation;
+DXGKDDI_CREATECONTEXT VioGpu3dCreateContext;
+DXGKDDI_DESTROYCONTEXT VioGpu3dDestroyContext;
+DXGKDDI_SUBMITCOMMANDVIRTUAL VioGpu3dSubmitCommandVirtual;
+DXGKDDI_SUBMITCOMMAND VioGpu3dSubmitCommand;
+DXGKDDI_PREEMPTCOMMAND VioGpu3dPreemptCommand;
+DXGKDDI_PATCH VioGpu3dPatch;
+DXGKDDI_RENDER VioGpu3dRender;
+DXGKDDI_RENDERGDI VioGpu3dRenderGdi;
+DXGKDDI_PRESENT VioGpu3dPresent;
+DXGKDDI_BUILDPAGINGBUFFER VioGpu3dBuildPagingBuffer;
+DXGKDDI_SETPOINTERPOSITION VioGpu3dSetPointerPosition;
+DXGKDDI_SETPOINTERSHAPE VioGpu3dSetPointerShape;
+DXGKDDI_RESETFROMTIMEOUT VioGpu3dResetFromTimeout;
+DXGKDDI_RESTARTFROMTIMEOUT VioGpu3dRestartFromTimeout;
+DXGKDDI_ESCAPE VioGpu3dEscape;
+DXGKDDI_COLLECTDBGINFO VioGpu3dCollectDbgInfo;
+DXGKDDI_QUERYCURRENTFENCE VioGpu3dQueryCurrentFence;
+DXGKDDI_QUERYDEPENDENTENGINEGROUP VioGpu3dQueryDependentEngineGroup;
+DXGKDDI_QUERYENGINESTATUS VioGpu3dQueryEngineStatus;
+DXGKDDI_RESETENGINE VioGpu3dResetEngine;
+DXGKDDI_CANCELCOMMAND VioGpu3dCancelCommand;
+DXGKDDI_GETNODEMETADATA VioGpu3dGetNodeMetadata;
+DXGKDDI_CALIBRATEGPUCLOCK VioGpu3dCalibrateGpuClock;
+DXGKDDI_SETSTABLEPOWERSTATE VioGpu3dSetStablePowerState;
+DXGKDDI_CREATEPROCESS VioGpu3dCreateProcess;
+DXGKDDI_DESTROYPROCESS VioGpu3dDestroyProcess;
+DXGKDDI_GETROOTPAGETABLESIZE VioGpu3dGetRootPageTableSize;
+DXGKDDI_SETROOTPAGETABLE VioGpu3dSetRootPageTable;
+DXGKDDI_MAPCPUHOSTAPERTURE VioGpu3dMapCpuHostAperture;
+DXGKDDI_UNMAPCPUHOSTAPERTURE VioGpu3dUnmapCpuHostAperture;
 
-NTSTATUS
-VioGpuDodRemoveDevice(_In_ VOID *pDeviceContext);
+DXGKDDI_ISSUPPORTEDVIDPN VioGpu3dIsSupportedVidPn;
+DXGKDDI_RECOMMENDFUNCTIONALVIDPN VioGpu3dRecommendFunctionalVidPn;
+DXGKDDI_RECOMMENDVIDPNTOPOLOGY VioGpu3dRecommendVidPnTopology;
+DXGKDDI_RECOMMENDMONITORMODES VioGpu3dRecommendMonitorModes;
+DXGKDDI_ENUMVIDPNCOFUNCMODALITY VioGpu3dEnumVidPnCofuncModality;
+DXGKDDI_SETVIDPNSOURCEVISIBILITY VioGpu3dSetVidPnSourceVisibility;
+DXGKDDI_COMMITVIDPN VioGpu3dCommitVidPn;
+DXGKDDI_UPDATEACTIVEVIDPNPRESENTPATH VioGpu3dUpdateActiveVidPnPresentPath;
+DXGKDDI_QUERYVIDPNHWCAPABILITY VioGpu3dQueryVidPnHWCapability;
+DXGKDDI_SETVIDPNSOURCEADDRESS VioGpu3dSetVidPnSourceAddress;
+DXGKDDI_CONTROLINTERRUPT VioGpu3dControlInterrupt;
+DXGKDDI_GETSCANLINE VioGpu3dGetScanLine;
 
-NTSTATUS
-VioGpuDodStartDevice(_In_ VOID *pDeviceContext,
-                     _In_ DXGK_START_INFO *pDxgkStartInfo,
-                     _In_ DXGKRNL_INTERFACE *pDxgkInterface,
-                     _Out_ ULONG *pNumberOfViews,
-                     _Out_ ULONG *pNumberOfChildren);
-
-NTSTATUS
-VioGpuDodStopDevice(_In_ VOID *pDeviceContext);
-
-VOID VioGpuDodResetDevice(_In_ VOID *pDeviceContext);
-
-NTSTATUS
-VioGpuDodDispatchIoRequest(_In_ VOID *pDeviceContext,
-                           _In_ ULONG VidPnSourceId,
-                           _In_ VIDEO_REQUEST_PACKET *pVideoRequestPacket);
-
-NTSTATUS
-VioGpuDodSetPowerState(_In_ VOID *pDeviceContext,
-                       _In_ ULONG HardwareUid,
-                       _In_ DEVICE_POWER_STATE DevicePowerState,
-                       _In_ POWER_ACTION ActionType);
-
-NTSTATUS
-VioGpuDodQueryChildRelations(_In_ VOID *pDeviceContext,
-                             _Out_writes_bytes_(ChildRelationsSize) DXGK_CHILD_DESCRIPTOR *pChildRelations,
-                             _In_ ULONG ChildRelationsSize);
-
-NTSTATUS
-VioGpuDodQueryChildStatus(_In_ VOID *pDeviceContext,
-                          _Inout_ DXGK_CHILD_STATUS *pChildStatus,
-                          _In_ BOOLEAN NonDestructiveOnly);
-
-NTSTATUS
-VioGpuDodQueryDeviceDescriptor(_In_ VOID *pDeviceContext,
-                               _In_ ULONG ChildUid,
-                               _Inout_ DXGK_DEVICE_DESCRIPTOR *pDeviceDescriptor);
-
-BOOLEAN
-VioGpuDodInterruptRoutine(_In_ VOID *pDeviceContext, _In_ ULONG MessageNumber);
-
-VOID VioGpuDodDpcRoutine(_In_ VOID *pDeviceContext);
-
-NTSTATUS
-APIENTRY
-VioGpuDodQueryAdapterInfo(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapterInfo);
-
-NTSTATUS
-APIENTRY
-VioGpuDodSetPointerPosition(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SETPOINTERPOSITION *pSetPointerPosition);
-
-NTSTATUS
-APIENTRY
-VioGpuDodSetPointerShape(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape);
-
-NTSTATUS
-APIENTRY
-VioGpuDodEscape(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_ESCAPE *pEscape);
-
-NTSTATUS
-VioGpuDodQueryInterface(_In_ CONST PVOID pDeviceContext, _In_ CONST PQUERY_INTERFACE pQueryInterface);
-
-NTSTATUS
-APIENTRY
-VioGpuDodPresentDisplayOnly(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PRESENT_DISPLAYONLY *pPresentDisplayOnly);
-
-NTSTATUS
-APIENTRY
-VioGpuDodIsSupportedVidPn(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_ISSUPPORTEDVIDPN *pIsSupportedVidPn);
-
-NTSTATUS
-APIENTRY
-VioGpuDodRecommendFunctionalVidPn(_In_ CONST HANDLE hAdapter,
-                                  _In_ CONST DXGKARG_RECOMMENDFUNCTIONALVIDPN *CONST pRecommendFunctionalVidPn);
-
-NTSTATUS
-APIENTRY
-VioGpuDodRecommendVidPnTopology(_In_ CONST HANDLE hAdapter,
-                                _In_ CONST DXGKARG_RECOMMENDVIDPNTOPOLOGY *CONST pRecommendVidPnTopology);
-
-NTSTATUS
-APIENTRY
-VioGpuDodRecommendMonitorModes(_In_ CONST HANDLE hAdapter,
-                               _In_ CONST DXGKARG_RECOMMENDMONITORMODES *CONST pRecommendMonitorModes);
-
-NTSTATUS
-APIENTRY
-VioGpuDodEnumVidPnCofuncModality(_In_ CONST HANDLE hAdapter,
-                                 _In_ CONST DXGKARG_ENUMVIDPNCOFUNCMODALITY *CONST pEnumCofuncModality);
-
-NTSTATUS
-APIENTRY
-VioGpuDodSetVidPnSourceVisibility(_In_ CONST HANDLE hAdapter,
-                                  _In_ CONST DXGKARG_SETVIDPNSOURCEVISIBILITY *pSetVidPnSourceVisibility);
-
-NTSTATUS
-APIENTRY
-VioGpuDodCommitVidPn(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_COMMITVIDPN *CONST pCommitVidPn);
-
-NTSTATUS
-APIENTRY
-VioGpuDodUpdateActiveVidPnPresentPath(_In_ CONST HANDLE hAdapter,
-                                      _In_ CONST DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *CONST pUpdateActiveVidPnPresentPath);
-
-NTSTATUS
-APIENTRY
-VioGpuDodQueryVidPnHWCapability(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_QUERYVIDPNHWCAPABILITY *pVidPnHWCaps);
-
-NTSTATUS
-APIENTRY
-VioGpuDodStopDeviceAndReleasePostDisplayOwnership(_In_ VOID *pDeviceContext,
-                                                  _In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
-                                                  _Out_ DXGK_DISPLAY_INFORMATION *DisplayInfo);
-
-NTSTATUS
-APIENTRY
-VioGpuDodSystemDisplayEnable(_In_ VOID *pDeviceContext,
-                             _In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
-                             _In_ PDXGKARG_SYSTEM_DISPLAY_ENABLE_FLAGS Flags,
-                             _Out_ UINT *Width,
-                             _Out_ UINT *Height,
-                             _Out_ D3DDDIFORMAT *ColorFormat);
-
-VOID APIENTRY VioGpuDodSystemDisplayWrite(_In_ VOID *pDeviceContext,
-                                          _In_ VOID *Source,
-                                          _In_ UINT SourceWidth,
-                                          _In_ UINT SourceHeight,
-                                          _In_ UINT SourceStride,
-                                          _In_ UINT PositionX,
-                                          _In_ UINT PositionY);
+#if DBG
+void DebugPrintFuncSerial(CONST char *format, ...);
+void DebugPrintFuncKdPrint(CONST char *format, ...);
+#endif

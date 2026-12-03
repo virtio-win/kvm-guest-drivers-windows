@@ -68,6 +68,7 @@ extern "C"
 #include "trace.h"
 }
 
+// One source and one target: scanout 0. The display code came from viogpu3d of pull request 943, which drives one.
 #define MAX_CHILDREN                       1
 #define MAX_VIEWS                          1
 #define BITS_PER_BYTE                      8

@@ -38,9 +38,16 @@ extern "C"
 
 #include "viogpu_pci.h"
 #include "viogpu_idr.h"
-#include "viogpum.h"
 
 extern VirtIOSystemOps VioGpuSystemOps;
+
+#pragma pack(1)
+typedef struct _VIOGPU_DISP_MODE
+{
+    USHORT XResolution;
+    USHORT YResolution;
+} VIOGPU_DISP_MODE, *PVIOGPU_DISP_MODE;
+#pragma pack()
 
 enum virtio_gpu_ctrl_type
 {

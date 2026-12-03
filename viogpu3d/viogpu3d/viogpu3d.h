@@ -1,7 +1,7 @@
 /*
- * Copyright (C) 2019-2022 Red Hat, Inc.
- *
- * Written By: Vadim Rozenfeld <vrozenfe@redhat.com>
+ * Copyright (C) 2019-2020 Red Hat, Inc.
+ * Copyright (C) 2023 Max R (viogpu3d, virtio-win pull request 943)
+ * Copyright (C) 2026 OSMates contributors
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -29,12 +29,398 @@
 
 #pragma once
 
+#include "helper.h"
 #include "viogpu.h"
 #include "viogpu_queue.h"
+#include "viogpu3d_uapi.h"
 
-#pragma pack(push)
-#pragma pack(1)
+// Engines. The Venus ICD of Mesa's Windows work opens one virtual context a ring on the ring nodes, or, built for
+// hardware queues, one on the Venus node.
+#define VIOGPU3D_NODE_COUNT         64
+#define VIOGPU3D_NODE_SYSTEM        0
+#define VIOGPU3D_NODE_VENUS         1
+#define VIOGPU3D_NODE_PAGING        2
+#define VIOGPU3D_NODE_FIRST_RING    3
+#define VIOGPU3D_RING_COUNT         64
 
+// The one segment: system memory the device reaches through backing entries. Segment 0 is the implicit system memory
+// segment VidMm enumerates itself.
+#define VIOGPU3D_SEGMENT_SYSTEM     0
+#define VIOGPU3D_SEGMENT_APERTURE   1
+#define VIOGPU3D_APERTURE_SIZE      (1ull << 30)
+
+// GPU virtual addresses: 32 bits over 4 KiB pages, written by the CPU, in tables of one page in system memory (a table
+// there may not pass 4 KiB): two levels of 256 entries and a root of 16. A virtio GPU reads no GPU virtual address; the
+// tables exist because VidMm keeps the WDDM 2.0 model only with them.
+#define VIOGPU3D_VA_BITS            32
+#define VIOGPU3D_PT_LEVELS          3
+#define VIOGPU3D_PT_INDEX_BITS      8
+#define VIOGPU3D_PT_ROOT_INDEX_BITS (VIOGPU3D_VA_BITS - 12 - (VIOGPU3D_PT_LEVELS - 1) * VIOGPU3D_PT_INDEX_BITS)
+#define VIOGPU3D_PT_ENTRIES         (PAGE_SIZE / sizeof(DXGK_PTE))
+
+#define VIOGPU3D_PAGING_BUFFER_SIZE (16u * PAGE_SIZE)
+#define VIOGPU3D_DMA_BUFFER_SIZE    (64u * 1024)
+
+// The largest display: 16,777,216 pixels, 64 MiB at 4 bytes, so 5120 x 2880 fits.
+#define VIOGPU3D_MAX_DISPLAY_PIXELS (16u * 1024 * 1024)
+#define VIOGPU3D_MAX_DISPLAY_SIDE   8184
+#define VIOGPU3D_REFRESH_HZ         60
+
+#define VIOGPU3D_TAG                '3dGV'
+
+class VioGpu3dAdapter;
+class VioGpu3dDevice;
+class VioGpu3dContext;
+class VioGpu3dAllocation;
+class VioGpuVidPN;
+
+// A DMA buffer the scheduler gave a node, done once every fenced command it sent has signalled.
+struct VIOGPU3D_DMA
+{
+    LIST_ENTRY Link;
+    VioGpu3dAdapter *Adapter;
+    UINT Node;
+    UINT FenceId;
+    // One for the submission itself, released once every command went out, and one for each fenced command.
+    volatile LONG Outstanding;
+    BOOLEAN Done;
+};
+
+struct VIOGPU3D_NODE_STATE
+{
+    LIST_ENTRY Pending;
+    UINT LastSubmitted;
+    UINT LastCompleted;
+    BOOLEAN PreemptRequested;
+    UINT PreemptionFenceId;
+    // LastCompleted at the last DxgkDdiQueryEngineStatus.
+    UINT QueriedCompleted;
+};
+
+#define VIOGPU3D_FENCE_WAITERS 4
+
+// A fence an EXEC_BUF escape sent, which a later FENCE command of a submission waits for.
+struct VIOGPU3D_ESCAPE_FENCE
+{
+    LIST_ENTRY Link;
+    VioGpu3dAdapter *Adapter;
+    VioGpu3dDevice *Device;
+    ULONGLONG FenceId;
+    BOOLEAN Signaled;
+    VIOGPU3D_DMA *Waiters[VIOGPU3D_FENCE_WAITERS];
+};
+
+struct VIOGPU3D_CAPSET
+{
+    UINT Id;
+    UINT MaxVersion;
+    UINT MaxSize;
+};
+
+struct VIOGPU3D_USER_MAPPING
+{
+    LIST_ENTRY Link;
+    PEPROCESS Process;
+    PVOID Address;
+    // MmMapLockedPagesSpecifyCache's view for a 32-bit process, else DxgkCbMapMemory's.
+    BOOLEAN Below4G;
+};
+
+enum VIOGPU3D_ALLOCATION_KIND
+{
+    VIOGPU3D_ALLOCATION_BLOB,
+    VIOGPU3D_ALLOCATION_3D,
+    // Shadow and staging surfaces: only the present reads them, so no host resource.
+    VIOGPU3D_ALLOCATION_CPU,
+    // VIOGPU3D_ALLOCATE_EMPTY_TAG: a page of aperture and nothing else.
+    VIOGPU3D_ALLOCATION_EMPTY,
+};
+
+struct VIOGPU3D_CPU_VIEW
+{
+    PUCHAR Bits;
+    UINT Width;
+    UINT Height;
+    UINT Pitch;
+    // Device memory mapped uncached or write-combined takes aligned 4-byte accesses only.
+    BOOLEAN Cached;
+};
+
+#define VIOGPU3D_PRESENT_MAGIC 0x50334756u
+#define VIOGPU3D_PRESENT_BLT   1u
+#define VIOGPU3D_PRESENT_FILL  2u
+#define VIOGPU3D_PRESENT_RECTS 16u
+
+// Only Present writes a non-virtual context's private data (no Render), so these pointers are the driver's own.
+struct VIOGPU3D_PRESENT_OP
+{
+    UINT Magic;
+    UINT Kind;
+    VioGpu3dAllocation *Source;
+    VioGpu3dAllocation *Destination;
+    // A destination rectangle's place in the source.
+    LONG SourceDx;
+    LONG SourceDy;
+    UINT Color;
+    UINT RectCount;
+    RECT Rects[VIOGPU3D_PRESENT_RECTS];
+};
+
+#define VIOGPU3D_PRESENT_PRIVATE_SIZE (8 * sizeof(VIOGPU3D_PRESENT_OP))
+
+struct VIOGPU3D_PRESENT_WORK
+{
+    LIST_ENTRY Link;
+    VIOGPU3D_DMA *Dma;
+    UINT Count;
+    VIOGPU3D_PRESENT_OP Ops[1];
+};
+
+// One WDDM allocation and the virtio resource behind it.
+class VioGpu3dAllocation
+{
+  public:
+    VioGpu3dAllocation(VioGpu3dAdapter *adapter);
+    ~VioGpu3dAllocation();
+
+    NTSTATUS Init(_Inout_ DXGK_ALLOCATIONINFO *pInfo,
+                  _In_opt_ const VIRTIO_WDDM_CREATE_RESOURCE *pResource,
+                  UINT resourceSize);
+    // The host resource, made in the creating device's context once the runtime binds the allocation to it.
+    NTSTATUS CreateOnHost(_In_ VioGpu3dDevice *pDevice);
+    void NoteFailedCreate(UINT reply);
+    NTSTATUS Open(_In_ VioGpu3dDevice *pDevice);
+    void Close(_In_ VioGpu3dDevice *pDevice);
+
+    NTSTATUS MapToProcess(_Out_ PVOID *pAddress);
+    NTSTATUS UnmapFromProcess(PVOID address);
+
+    NTSTATUS AttachBacking(_In_ PMDL pMdl, SIZE_T offset, SIZE_T pages);
+    void DetachBacking();
+
+    void DescribeAllocation(_Inout_ DXGKARG_DESCRIBEALLOCATION *pDescribe) const;
+
+    // At PASSIVE_LEVEL, while a DMA buffer that names the allocation runs.
+    BOOLEAN GetCpuView(_Out_ VIOGPU3D_CPU_VIEW *pView);
+    BOOLEAN IsPresentable() const;
+
+    UINT GetResId() const
+    {
+        return m_ResId;
+    }
+    BOOLEAN IsBlob() const
+    {
+        return m_Kind == VIOGPU3D_ALLOCATION_BLOB;
+    }
+    BOOLEAN IsKernelSurface() const
+    {
+        return m_KernelSurface;
+    }
+    const VIRTIO_WDDM_CREATE_ALLOCATION &GetInfo() const
+    {
+        return m_Info;
+    }
+    BOOLEAN IsPrimary() const
+    {
+        return m_Primary;
+    }
+    UINT GetStandardType() const
+    {
+        return m_StandardType;
+    }
+    UINT GetKind() const
+    {
+        return m_Kind;
+    }
+    void SetPrimary(D3DDDI_VIDEO_PRESENT_SOURCE_ID sourceId, UINT width, UINT height, UINT pitch, D3DDDIFORMAT format);
+    UINT GetWidth() const
+    {
+        return m_Width;
+    }
+    UINT GetHeight() const
+    {
+        return m_Height;
+    }
+    UINT GetPitch() const
+    {
+        return m_Pitch;
+    }
+    D3DDDIFORMAT GetFormat() const
+    {
+        return m_Format;
+    }
+
+  private:
+    NTSTATUS InitKernelSurface(_Inout_ DXGK_ALLOCATIONINFO *pInfo,
+                               _Inout_ VIRTIO_WDDM_CREATE_ALLOCATION *pCreate,
+                               _In_ const VIOGPU3D_SURFACE *pSurface);
+    NTSTATUS SendPrelude(_In_ VioGpu3dDevice *pDevice);
+    NTSTATUS HostMapLocked();
+    NTSTATUS SystemViewLocked();
+    NTSTATUS RegionMdlLocked();
+    NTSTATUS MapBelow4GLocked(_Out_ PVOID *pAddress);
+    NTSTATUS UnmapViewLocked(_In_ const VIOGPU3D_USER_MAPPING *pMapping);
+    void ReleaseHostMapping();
+
+    VioGpu3dAdapter *m_pAdapter;
+    VIOGPU3D_ALLOCATION_KIND m_Kind;
+    VIRTIO_WDDM_CREATE_ALLOCATION m_Info;
+    UINT m_ResId;
+    BOOLEAN m_Created;
+    // A create the host took without answering in time: the host may still make the resource.
+    BOOLEAN m_CreateLate;
+    // The host refused the create because another resource has the id: the id is not this allocation's to free.
+    BOOLEAN m_IdInUse;
+    UINT m_CreatorCtxId;
+    PUCHAR m_pPrelude;
+    UINT m_PreludeSize;
+
+    BOOLEAN m_KernelSurface;
+    UINT m_StandardType;
+    BOOLEAN m_Primary;
+    UINT m_Width;
+    UINT m_Height;
+    UINT m_Pitch;
+    D3DDDIFORMAT m_Format;
+
+    BOOLEAN m_Backed;
+    // A CPU surface's pages while VidMm keeps them in the aperture.
+    PMDL m_pApertureMdl;
+    ULONG m_ApertureMdlOffset;
+
+    // The region's range while the host maps the blob there; the system view and its MDL once something needs them.
+    KEVENT m_MapLock;
+    BOOLEAN m_HostMapped;
+    ULONGLONG m_RegionOffset;
+    ULONGLONG m_RegionSize;
+    MEMORY_CACHING_TYPE m_CacheType;
+    PVOID m_pKernelVa;
+    PMDL m_pRegionMdl;
+    LIST_ENTRY m_UserMappings;
+};
+
+// A device of one process, and the virtio context its user-mode driver makes for it.
+class VioGpu3dDevice
+{
+  public:
+    VioGpu3dDevice(VioGpu3dAdapter *adapter);
+    ~VioGpu3dDevice();
+
+    NTSTATUS InitContext(_In_ const VIRTIO_WDDM_CONTEXT_INIT *pInit);
+    UINT GetCtxId() const
+    {
+        return m_CtxId;
+    }
+    UINT GetRingCount() const
+    {
+        return m_NumRings;
+    }
+    // GDI's or the system's device: a kernel client, with no user-mode driver to fill its DMA buffers.
+    BOOLEAN IsKernelClient() const
+    {
+        return m_KernelClient;
+    }
+    void SetKernelClient(BOOLEAN kernelClient)
+    {
+        m_KernelClient = kernelClient;
+    }
+    PEPROCESS GetProcess() const
+    {
+        return m_Process;
+    }
+    VioGpu3dAdapter *GetAdapter() const
+    {
+        return m_pAdapter;
+    }
+
+  private:
+    VioGpu3dAdapter *m_pAdapter;
+    PEPROCESS m_Process;
+    UINT m_CtxId;
+    UINT m_CapsetId;
+    UINT m_NumRings;
+    BOOLEAN m_KernelClient;
+};
+
+class VioGpu3dContext
+{
+  public:
+    VioGpu3dContext(VioGpu3dDevice *device, UINT node, DXGK_CREATECONTEXTFLAGS flags);
+
+    NTSTATUS SubmitVirtual(_In_ const DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmit);
+    NTSTATUS ExecBuffer(_Inout_ VIRTIO_WDDM_EXEC_BUFFER *pExec, UINT size);
+
+    VioGpu3dDevice *GetDevice() const
+    {
+        return m_pDevice;
+    }
+    UINT GetNode() const
+    {
+        return m_Node;
+    }
+    DXGK_CREATECONTEXTFLAGS GetFlags() const
+    {
+        return m_Flags;
+    }
+    void SetRootPageTable(const D3DGPU_PHYSICAL_ADDRESS &address, UINT entries)
+    {
+        m_RootPageTable = address;
+        m_RootPageTableEntries = entries;
+    }
+    // CDD's blts and fills come through Present, which needs a DMA buffer, also on a context with virtual addressing.
+    BOOLEAN HasDmaBuffer() const
+    {
+        return !m_Flags.VirtualAddressing || m_Flags.GdiContext || m_pDevice->IsKernelClient();
+    }
+
+  private:
+    NTSTATUS SendCommand(_In_ const VIRTIO_WDDM_COMMAND_HEADER *pHeader,
+                         _In_reads_bytes_(pHeader->Size) const UCHAR *pBody,
+                         _In_opt_ VIOGPU3D_DMA *pDma,
+                         _Out_opt_ ULONGLONG *pFenceId);
+
+    VioGpu3dDevice *m_pDevice;
+    UINT m_Node;
+    DXGK_CREATECONTEXTFLAGS m_Flags;
+    // What a GPU MMU would load for this context; the device reaches memory by resource, so nothing reads it.
+    D3DGPU_PHYSICAL_ADDRESS m_RootPageTable;
+    UINT m_RootPageTableEntries;
+};
+
+// The host-visible region: shared memory region 1, where the host maps blobs, at blob alignment.
+class VioGpu3dHostVisible
+{
+  public:
+    VioGpu3dHostVisible();
+    ~VioGpu3dHostVisible();
+
+    NTSTATUS Init(PHYSICAL_ADDRESS base, ULONGLONG size, ULONG alignment);
+    void Close();
+    BOOLEAN IsPresent() const
+    {
+        return m_Size != 0;
+    }
+    ULONG GetAlignment() const
+    {
+        return m_Alignment;
+    }
+    PHYSICAL_ADDRESS GetBase() const
+    {
+        return m_Base;
+    }
+    NTSTATUS Allocate(ULONGLONG size, _Out_ ULONGLONG *pOffset);
+    void Free(ULONGLONG offset, ULONGLONG size);
+
+  private:
+    PHYSICAL_ADDRESS m_Base;
+    ULONGLONG m_Size;
+    ULONG m_Alignment;
+    RTL_BITMAP m_Bitmap;
+    PULONG m_pBits;
+    FAST_MUTEX m_Lock;
+};
+
+#pragma pack(push, 1)
 typedef struct
 {
     UINT DriverStarted : 1;
@@ -43,213 +429,31 @@ typedef struct
     UINT VgaDevice : 1;
     UINT FlexResolution : 1;
     UINT UsePhysicalMemory : 1;
-    UINT UsePresentProgress : 1;
-    UINT Unused : 25;
+    UINT Unused : 26;
 } DRIVER_STATUS_FLAG;
-
 #pragma pack(pop)
 
-typedef struct _CURRENT_MODE
-{
-    DXGK_DISPLAY_INFORMATION DispInfo;
-    D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation;
-    D3DKMDT_VIDPN_PRESENT_PATH_SCALING Scaling;
-    UINT SrcModeWidth;
-    UINT SrcModeHeight;
-    struct _CURRENT_MODE_FLAGS
-    {
-        UINT SourceNotVisible : 1;
-        UINT FullscreenPresent : 1;
-        UINT FrameBufferIsActive : 1;
-        UINT DoNotMapOrUnmap : 1;
-        UINT IsInternal : 1;
-        UINT Unused : 27;
-    } Flags;
+virtio_gpu_formats ColorFormat(UINT format);
 
-    PVOID FrameBuffer;
-    PVOID RamFrameBuffer;
-} CURRENT_MODE;
-
-class VioGpuDod;
-
-class VioGpuAdapter : IVioGpuPCI
+class VioGpu3dAdapter final : IVioGpuPCI
 {
   public:
-    VioGpuAdapter(_In_ VioGpuDod *pVioGpuDod);
-    ~VioGpuAdapter(void);
-    NTSTATUS SetCurrentMode(ULONG Mode, CURRENT_MODE *pCurrentMode);
-    ULONG GetModeCount(void)
-    {
-        return m_ModeCount;
-    }
-    NTSTATUS SetPowerState(DXGK_DEVICE_INFO *pDeviceInfo,
-                           DEVICE_POWER_STATE DevicePowerState,
-                           CURRENT_MODE *pCurrentMode);
-    NTSTATUS HWInit(PCM_RESOURCE_LIST pResList, DXGK_DISPLAY_INFORMATION *pDispInfo);
-    NTSTATUS HWClose(void);
-    NTSTATUS ExecutePresentDisplayOnly(_In_ BYTE *DstAddr,
-                                       _In_ UINT DstBitPerPixel,
-                                       _In_ BYTE *SrcAddr,
-                                       _In_ UINT SrcBytesPerPixel,
-                                       _In_ LONG SrcPitch,
-                                       _In_ ULONG NumMoves,
-                                       _In_ D3DKMT_MOVE_RECT *pMoves,
-                                       _In_ ULONG NumDirtyRects,
-                                       _In_ RECT *pDirtyRect,
-                                       _In_ D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation,
-                                       _In_ const CURRENT_MODE *pModeCur);
-    VOID BlackOutScreen(CURRENT_MODE *pCurrentMod);
-    BOOLEAN InterruptRoutine(_In_ PDXGKRNL_INTERFACE pDxgkInterface, _In_ ULONG MessageNumber);
-    VOID DpcRoutine(_In_ PDXGKRNL_INTERFACE pDxgkInterface);
-    VOID ResetDevice(VOID);
-    NTSTATUS SetPointerShape(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape, _In_ CONST CURRENT_MODE *pModeCur);
-    NTSTATUS SetPointerPosition(_In_ CONST DXGKARG_SETPOINTERPOSITION *pSetPointerPosition,
-                                _In_ CONST CURRENT_MODE *pModeCur);
-    NTSTATUS Escape(_In_ CONST DXGKARG_ESCAPE *pEscap);
-    CPciResources *GetPciResources(void)
-    {
-        return &m_PciResources;
-    }
-    BOOLEAN ResetToVgaMode(void);
-    BOOLEAN IsMSIEnabled()
-    {
-        return m_PciResources.IsMSIEnabled();
-    }
-    PHYSICAL_ADDRESS GetFrameBufferPA(void)
-    {
-        return m_PciResources.GetPciBar(0)->GetPA();
-    }
-    SIZE_T GetFrameSegmentSize(void)
-    {
-        return m_FrameSegment.GetSize();
-    }
-    PDXGKRNL_INTERFACE GetDxgkInterface(void);
+    VioGpu3dAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject);
+    ~VioGpu3dAdapter(void);
 
-    PVIDEO_MODE_INFORMATION GetModeInfo(UINT idx)
-    {
-        return &m_ModeInfo[idx];
-    }
-    USHORT GetModeNumber(USHORT idx)
-    {
-        return (USHORT)m_ModeInfo[idx].ModeIndex;
-    }
-    USHORT GetCurrentModeIndex(void)
-    {
-        return m_CurrentModeIndex;
-    }
-    VOID SetCurrentModeIndex(USHORT idx)
-    {
-        m_CurrentModeIndex = idx;
-    }
-    VioGpuDod *GetVioGpu(void)
-    {
-        return m_pVioGpuDod;
-    }
-    ULONG GetInstanceId(void)
-    {
-        return m_Id;
-    }
-    PBYTE GetEdidData(void);
-    PBYTE GetCTA861Data(void);
-
-  protected:
-  private:
-    NTSTATUS VioGpuAdapterInit(DXGK_DISPLAY_INFORMATION *pDispInfo);
-    void SetVideoModeInfo(UINT Idx, PVIOGPU_DISP_MODE pModeInfo);
-    void VioGpuAdapterClose(void);
-    NTSTATUS BuildModeList(DXGK_DISPLAY_INFORMATION *pDispInfo);
-    BOOLEAN AckFeature(UINT64 Feature);
-    BOOLEAN GetDisplayInfo(void);
-    int ProcessEdid(void);
-    void FixEdid(void);
-    BOOLEAN GetEdids(void);
-    int AddEdidModes(void);
-    BOOLEAN UpdateModes(USHORT xres, USHORT yres, int &cnt);
-    NTSTATUS UpdateChildStatus(BOOLEAN connect);
-    void SetCustomDisplay(_In_ USHORT xres, _In_ USHORT yres);
-    BOOLEAN CreateFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, CURRENT_MODE *pCurrentMode);
-    void DestroyFrameBufferObj(BOOLEAN bReset, BOOLEAN bKeepBuffer);
-    BOOLEAN CreateCursor(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape, _In_ CONST CURRENT_MODE *pCurrentMode);
-    BOOLEAN UpdateCursor(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape, _In_ CONST CURRENT_MODE *pCurrentMode);
-    void DestroyCursor(void);
-    BOOLEAN GpuObjectAttach(UINT res_id, VioGpuObj *obj);
-    void static ThreadWork(_In_ PVOID Context);
-    void ThreadWorkRoutine(void);
-    void ConfigChanged(void);
-    NTSTATUS VirtIoDeviceInit(void);
-    VOID CreateResolutionEvent(VOID);
-    VOID NotifyResolutionEvent(VOID);
-    VOID CloseResolutionEvent(VOID);
-
-  private:
-    VioGpuDod *m_pVioGpuDod;
-    PVIDEO_MODE_INFORMATION m_ModeInfo;
-    ULONG m_ModeCount;
-    USHORT m_CurrentModeIndex;
-    USHORT m_CustomModeIndex;
-    ULONG m_Id;
-    BYTE m_EDIDs[EDID_RAW_BLOCK_SIZE];
-    BOOLEAN m_bEDID;
-
-    VirtIODevice m_VioDev;
-    CPciResources m_PciResources;
+    // Shared with the display code taken from viogpu3d of pull request 943.
+    VioGpuVidPN *vidpn;
+    VioGpuIdr resourceIdr;
+    VioGpuIdr ctxIdr;
+    // After CTX_CREATE failed: a late create is destroyed in queue order, and an id the host has stays out of use.
+    void ReleaseFailedContextId(UINT ctxId, UINT reply);
+    CtrlQueue ctrlQueue;
+    VioGpuMemSegment frameSegment;
     UINT64 m_u64HostFeatures;
     UINT64 m_u64GuestFeatures;
     UINT32 m_u32NumCapsets;
     UINT32 m_u32NumScanouts;
-    CtrlQueue m_CtrlQueue;
-    CrsrQueue m_CursorQueue;
-    VioGpuBuf m_GpuBuf;
-    VioGpuIdr m_Idr;
-    VioGpuObj *m_pFrameBuf;
-    VioGpuObj *m_pCursorBuf;
-    // Serializes SetPointerShape against SetPointerPosition: dxgkrnl calls the two pointer DDIs from
-    // different threads without synchronizing them. A concurrent MOVE_CURSOR can then interleave with the
-    // two-step shape update (control-queue image upload followed by the cursor-queue UPDATE_CURSOR) and the
-    // commands reach the device out of order, leaving a stale or stuck cursor. Both DDIs run at
-    // PASSIVE_LEVEL, so a guarded mutex is legal here and may be held across the upload.
-    KGUARDED_MUTEX m_CursorMutex;
-    // Pointer visibility, guarded by m_CursorMutex. Windows hides the hardware cursor (Flags.Visible = 0)
-    // whenever it draws the pointer itself, for instance while DWM composes it into the primary during a
-    // window move or resize loop, and shows it again afterwards.
-    BOOLEAN m_bCursorHidden;
-    // Hot spot of the current shape, replayed by the UPDATE_CURSOR that re-attaches the sprite after a hide.
-    UINT m_CursorHotX;
-    UINT m_CursorHotY;
-    VioGpuMemSegment m_CursorSegment;
-    VioGpuMemSegment m_FrameSegment;
-    volatile ULONG m_PendingWorks;
-    KEVENT m_ConfigUpdateEvent;
-    PETHREAD m_pWorkThread;
-    BOOLEAN m_bStopWorkThread;
-    PKEVENT m_ResolutionEvent;
-    HANDLE m_ResolutionEventHandle;
-};
 
-class VioGpuDod
-{
-  private:
-    DEVICE_OBJECT *m_pPhysicalDevice;
-    DXGKRNL_INTERFACE m_DxgkInterface;
-    DXGK_DEVICE_INFO m_DeviceInfo;
-
-    DEVICE_POWER_STATE m_MonitorPowerState;
-    DEVICE_POWER_STATE m_AdapterPowerState;
-    DRIVER_STATUS_FLAG m_Flags;
-
-    CURRENT_MODE m_CurrentMode;
-
-    DXGK_DISPLAY_INFORMATION m_SystemDisplayInfo;
-
-    DXGKARG_SETPOINTERSHAPE m_PointerShape;
-    VioGpuAdapter *m_pHWDevice;
-
-    USHORT m_PersistentDispMode0Width;
-    USHORT m_PersistentDispMode0Height;
-
-  public:
-    VioGpuDod(_In_ DEVICE_OBJECT *pPhysicalDeviceObject);
-    ~VioGpuDod(void);
 #pragma code_seg(push)
 #pragma code_seg()
     BOOLEAN IsDriverActive() const
@@ -268,61 +472,17 @@ class VioGpuDod
     {
         return m_Flags.PointerEnabled;
     }
-    void SetPointerEnabled(BOOLEAN Enabled)
-    {
-        m_Flags.PointerEnabled = Enabled;
-    }
     BOOLEAN IsVgaDevice(void) const
     {
         return m_Flags.VgaDevice;
-    }
-    void SetVgaDevice(BOOLEAN Vga)
-    {
-        m_Flags.VgaDevice = Vga;
     }
     BOOLEAN IsFlexResolution(void) const
     {
         return m_Flags.FlexResolution;
     }
-    void SetFlexResolution(BOOLEAN FlexRes)
-    {
-        m_Flags.FlexResolution = FlexRes;
-    }
     BOOLEAN IsUsePhysicalMemory() const
     {
         return m_Flags.UsePhysicalMemory;
-    }
-    void SetUsePhysicalMemory(BOOLEAN enable)
-    {
-        m_Flags.UsePhysicalMemory = enable;
-    }
-    BOOLEAN IsUsePresentProgress() const
-    {
-        return m_Flags.UsePresentProgress;
-    }
-    void SetUsePresentProgress(BOOLEAN enable)
-    {
-        m_Flags.UsePresentProgress = enable;
-    }
-    void SetPersistentDispMode0Width(USHORT res)
-    {
-        m_PersistentDispMode0Width = res;
-    }
-    USHORT GetPersistentDispMode0Width()
-    {
-        return m_PersistentDispMode0Width;
-    }
-    void SetPersistentDispMode0Height(USHORT res)
-    {
-        m_PersistentDispMode0Height = res;
-    }
-    USHORT GetPersistentDispMode0Height()
-    {
-        return m_PersistentDispMode0Height;
-    }
-    BOOLEAN IsPersistentDispMode0Set()
-    {
-        return (m_PersistentDispMode0Width > 0) && (m_PersistentDispMode0Height > 0);
     }
 #pragma code_seg(pop)
 
@@ -332,7 +492,6 @@ class VioGpuDod
                          _Out_ ULONG *pNumberOfChildren);
     NTSTATUS StopDevice(VOID);
     VOID ResetDevice(VOID);
-    NTSTATUS DispatchIoRequest(_In_ ULONG VidPnSourceId, _In_ VIDEO_REQUEST_PACKET *pVideoRequestPacket);
     NTSTATUS SetPowerState(_In_ ULONG HardwareUid,
                            _In_ DEVICE_POWER_STATE DevicePowerState,
                            _In_ POWER_ACTION ActionType);
@@ -343,59 +502,154 @@ class VioGpuDod
     BOOLEAN InterruptRoutine(_In_ ULONG MessageNumber);
     VOID DpcRoutine(VOID);
     NTSTATUS QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapterInfo);
-    NTSTATUS SetPointerPosition(_In_ CONST DXGKARG_SETPOINTERPOSITION *pSetPointerPosition);
-    NTSTATUS SetPointerShape(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape);
     NTSTATUS Escape(_In_ CONST DXGKARG_ESCAPE *pEscape);
-    NTSTATUS PresentDisplayOnly(_In_ CONST DXGKARG_PRESENT_DISPLAYONLY *pPresentDisplayOnly);
-    NTSTATUS QueryInterface(_In_ CONST PQUERY_INTERFACE QueryInterface);
-    NTSTATUS IsSupportedVidPn(_Inout_ DXGKARG_ISSUPPORTEDVIDPN *pIsSupportedVidPn);
-    NTSTATUS RecommendFunctionalVidPn(_In_ CONST DXGKARG_RECOMMENDFUNCTIONALVIDPN *CONST pRecommendFunctionalVidPn);
-    NTSTATUS RecommendVidPnTopology(_In_ CONST DXGKARG_RECOMMENDVIDPNTOPOLOGY *CONST pRecommendVidPnTopology);
-    NTSTATUS RecommendMonitorModes(_In_ CONST DXGKARG_RECOMMENDMONITORMODES *CONST pRecommendMonitorModes);
-    NTSTATUS EnumVidPnCofuncModality(_In_ CONST DXGKARG_ENUMVIDPNCOFUNCMODALITY *CONST pEnumCofuncModality);
-    NTSTATUS SetVidPnSourceVisibility(_In_ CONST DXGKARG_SETVIDPNSOURCEVISIBILITY *pSetVidPnSourceVisibility);
-    NTSTATUS CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN *CONST pCommitVidPn);
-    NTSTATUS
-    UpdateActiveVidPnPresentPath(_In_ CONST DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *CONST pUpdateActiveVidPnPresentPath);
-    NTSTATUS QueryVidPnHWCapability(_Inout_ DXGKARG_QUERYVIDPNHWCAPABILITY *pVidPnHWCaps);
     NTSTATUS StopDeviceAndReleasePostDisplayOwnership(_In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
                                                       _Out_ DXGK_DISPLAY_INFORMATION *pDisplayInfo);
-    NTSTATUS SystemDisplayEnable(_In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
-                                 _In_ PDXGKARG_SYSTEM_DISPLAY_ENABLE_FLAGS Flags,
-                                 _Out_ UINT *pWidth,
-                                 _Out_ UINT *pHeight,
-                                 _Out_ D3DDDIFORMAT *pColorFormat);
-    VOID SystemDisplayWrite(_In_reads_bytes_(SourceHeight *SourceStride) VOID *pSource,
-                            _In_ UINT SourceWidth,
-                            _In_ UINT SourceHeight,
-                            _In_ UINT SourceStride,
-                            _In_ INT PositionX,
-                            _In_ INT PositionY);
-    NTSTATUS SetRegisterConfigInfo(void);
+
+    NTSTATUS CreateAllocation(_Inout_ DXGKARG_CREATEALLOCATION *pCreateAllocation);
+    NTSTATUS DestroyAllocation(_In_ CONST DXGKARG_DESTROYALLOCATION *pDestroyAllocation);
+    NTSTATUS GetStandardAllocationDriverData(_Inout_ DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA *pStandard);
+    NTSTATUS BuildPagingBuffer(_Inout_ DXGKARG_BUILDPAGINGBUFFER *pBuildPagingBuffer);
+    NTSTATUS Present(_In_ VioGpu3dContext *pContext, _Inout_ DXGKARG_PRESENT *pPresent);
+
+    NTSTATUS SubmitCommand(_In_ CONST DXGKARG_SUBMITCOMMAND *pSubmitCommand);
+    NTSTATUS PreemptCommand(_In_ CONST DXGKARG_PREEMPTCOMMAND *pPreemptCommand);
+    NTSTATUS QueryCurrentFence(_Inout_ DXGKARG_QUERYCURRENTFENCE *pCurrentFence);
+    NTSTATUS QueryDependentEngineGroup(_Inout_ DXGKARG_QUERYDEPENDENTENGINEGROUP *pQueryDependentEngineGroup);
+    NTSTATUS QueryEngineStatus(_Inout_ DXGKARG_QUERYENGINESTATUS *pQueryEngineStatus);
+    NTSTATUS ResetEngine(_Inout_ DXGKARG_RESETENGINE *pResetEngine);
+    NTSTATUS ResetFromTimeout(VOID);
+    NTSTATUS RestartFromTimeout(VOID);
 
     PDXGKRNL_INTERFACE GetDxgkInterface(void)
     {
         return &m_DxgkInterface;
     }
+    CPciResources *GetPciResources(void)
+    {
+        return &m_PciResources;
+    }
+    BOOLEAN IsMSIEnabled()
+    {
+        return m_PciResources.IsMSIEnabled();
+    }
+    PHYSICAL_ADDRESS GetFrameBufferPA(void)
+    {
+        return m_PciResources.GetPciBar(0)->GetPA();
+    }
+    NTSTATUS NotifyInterrupt(DXGKARGCB_NOTIFY_INTERRUPT_DATA *interruptData, BOOL triggerDpc);
+
+    BOOLEAN HasVenus() const
+    {
+        return m_HasVenus;
+    }
+    VioGpu3dHostVisible *GetHostVisible()
+    {
+        return &m_HostVisible;
+    }
+    ULONG GetBlobAlignment() const
+    {
+        return m_BlobAlignment;
+    }
+    UINT GetOwnCtxId() const
+    {
+        return m_OwnCtxId;
+    }
+    ULONGLONG GetSurfaceCookie() const
+    {
+        return m_SurfaceCookie;
+    }
+    const VIOGPU3D_CAPSET *FindCapset(UINT id) const;
+    // dxgkrnl refuses DxgkCbGetHandleData to a WDDM 2.0 driver ("WDDM2 driver calls WDDM1.x DDI!"): each allocation
+    // acquired here holds a reference until ReleaseAllocation.
+    VioGpu3dAllocation *AcquireAllocation(D3DKMT_HANDLE handle, _Out_ DXGKARG_RELEASE_HANDLE *pRelease);
+    void ReleaseAllocation(DXGKARG_RELEASE_HANDLE release);
+
+    // Submission tracking, from the scheduler to the device's fences and back.
+    VIOGPU3D_DMA *BeginDma(UINT node, UINT fenceId);
+    void EndDma(VIOGPU3D_DMA *pDma);
+    static void DmaFenceSignaled(void *ctx);
+    ULONGLONG NextFenceId()
+    {
+        return (ULONGLONG)InterlockedIncrement64((volatile LONG64 *)&m_NextFence);
+    }
+    // The work thread ends pDma once it ran the ops.
+    BOOLEAN QueuePresentOps(_In_reads_bytes_(size) const VOID *pPrivateData, UINT size, _In_ VIOGPU3D_DMA *pDma);
+    VIOGPU3D_ESCAPE_FENCE *TrackEscapeFence(VioGpu3dDevice *pDevice, ULONGLONG fenceId);
+    static void EscapeFenceSignaled(void *ctx);
+    void WaitForEscapeFence(VioGpu3dDevice *pDevice, ULONGLONG fenceId, VIOGPU3D_DMA *pDma);
+    void ForgetDevice(VioGpu3dDevice *pDevice);
 
   private:
     BOOLEAN CheckHardware();
-    NTSTATUS WriteRegistryString(_In_ HANDLE DevInstRegKeyHandle, _In_ PCWSTR pszwValueName, _In_ PCSTR pszValue);
-    NTSTATUS WriteRegistryDWORD(_In_ HANDLE DevInstRegKeyHandle, _In_ PCWSTR pszwValueName, _In_ PDWORD pdwValue);
-    NTSTATUS ReadRegistryDWORD(_In_ HANDLE DevInstRegKeyHandle, _In_ PCWSTR pszwValueName, _Inout_ PDWORD pdwValue);
-    NTSTATUS SetSourceModeAndPath(CONST D3DKMDT_VIDPN_SOURCE_MODE *pSourceMode,
-                                  CONST D3DKMDT_VIDPN_PRESENT_PATH *pPath);
-    NTSTATUS AddSingleMonitorMode(_In_ CONST DXGKARG_RECOMMENDMONITORMODES *CONST pRecommendMonitorModes);
-    NTSTATUS AddSingleSourceMode(_In_ CONST DXGK_VIDPNSOURCEMODESET_INTERFACE *pVidPnSourceModeSetInterface,
-                                 D3DKMDT_HVIDPNSOURCEMODESET hVidPnSourceModeSet,
-                                 D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId);
-    NTSTATUS AddSingleTargetMode(_In_ CONST DXGK_VIDPNTARGETMODESET_INTERFACE *pVidPnTargetModeSetInterface,
-                                 D3DKMDT_HVIDPNTARGETMODESET hVidPnTargetModeSet,
-                                 _In_opt_ CONST D3DKMDT_VIDPN_SOURCE_MODE *pVidPnPinnedSourceModeInfo,
-                                 D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId);
-    NTSTATUS IsVidPnSourceModeFieldsValid(CONST D3DKMDT_VIDPN_SOURCE_MODE *pSourceMode) const;
-    NTSTATUS IsVidPnPathFieldsValid(CONST D3DKMDT_VIDPN_PRESENT_PATH *pPath) const;
-    NTSTATUS SetRegisterInfo(_In_ ULONG Id, _In_ DWORD MemSize);
-    NTSTATUS GetRegisterInfo(void);
-    VOID BuildVideoSignalInfo(D3DKMDT_VIDEO_SIGNAL_INFO *pVideoSignalInfo, PVIDEO_MODE_INFORMATION pModeInfo);
+    NTSTATUS HWInit(PCM_RESOURCE_LIST pResList);
+    NTSTATUS HWClose(void);
+    void StopWorkThread(void);
+    NTSTATUS VioGpuAdapterInit();
+    void VioGpuAdapterClose(void);
+    NTSTATUS VirtIoDeviceInit(void);
+    BOOLEAN AckFeature(UINT64 Feature);
+    void QueryCapsets(void);
+    NTSTATUS ReadRegistryDWORD(_In_ HANDLE hKey, _In_ PCWSTR pszwValueName, _Inout_ PDWORD pdwValue);
+    void ReadSettings(void);
+
+    static void ThreadWork(_In_ PVOID Context);
+    void ThreadWorkRoutine(void);
+    void ConfigChanged(void);
+    NTSTATUS UpdateChildStatus(BOOLEAN connect);
+
+    void CompleteNode(UINT node);
+    void ReportCompletion(UINT node, UINT fenceId);
+    void ReportPreemption(UINT node, UINT preemptionFenceId, UINT lastCompleted);
+
+    NTSTATUS CreateOwnContext(void);
+    void DestroyOwnContext(void);
+    VIOGPU3D_PRESENT_WORK *TakePresentWork(BOOLEAN run);
+    void TakeNodePresentWork(UINT node, _Out_ PLIST_ENTRY pList);
+    void RunPresents(BOOLEAN execute);
+    void RunPresentOp(_In_ const VIOGPU3D_PRESENT_OP *pOp);
+
+    NTSTATUS EscapeCapset(_Inout_ VIRTIO_WDDM_CAPSET *pCapset, UINT size);
+    NTSTATUS EscapeResourceInfo(_Inout_ VIRTIO_WDDM_RESOURCE_INFO *pInfo);
+    NTSTATUS EscapeBlobMap(_Inout_ VIRTIO_WDDM_BLOB_MAP *pMap);
+
+    NTSTATUS QuerySegment4(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQuery);
+
+    DEVICE_OBJECT *m_pPhysicalDevice;
+    DXGKRNL_INTERFACE m_DxgkInterface;
+    DXGK_DEVICE_INFO m_DeviceInfo;
+    LUID m_AdapterLuid;
+
+    DEVICE_POWER_STATE m_AdapterPowerState;
+    DRIVER_STATUS_FLAG m_Flags;
+
+    VirtIODevice m_VioDev;
+    CPciResources m_PciResources;
+    CrsrQueue m_CursorQueue;
+    VioGpuBuf m_GpuBuf;
+    volatile ULONG m_PendingWorks;
+    KEVENT m_ConfigUpdateEvent;
+    PETHREAD m_pWorkThread;
+    BOOLEAN m_bStopWorkThread;
+
+    BOOLEAN m_HasVenus;
+    ULONG m_BlobAlignment;
+    VioGpu3dHostVisible m_HostVisible;
+    UINT m_OwnCtxId;
+    // Marks the records GetStandardAllocationDriverData writes, so that no process can claim a kernel surface.
+    ULONGLONG m_SurfaceCookie;
+
+    KSPIN_LOCK m_PresentLock;
+    LIST_ENTRY m_PresentWork;
+    KEVENT m_PresentEvent;
+    // Signaled while the work thread runs no op.
+    KEVENT m_PresentIdle;
+    VIOGPU3D_CAPSET m_Capsets[VIRTIO_GPU_MAX_CAPSET_ID + 1];
+    UINT64 m_CapsetMask;
+
+    KSPIN_LOCK m_NodeLock;
+    VIOGPU3D_NODE_STATE m_Nodes[VIOGPU3D_NODE_COUNT];
+    volatile LONG64 m_NextFence;
+    LIST_ENTRY m_EscapeFences;
+    UINT m_EscapeFenceCount;
 };
