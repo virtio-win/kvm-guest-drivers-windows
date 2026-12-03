@@ -1,0 +1,56 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 16
+VisualStudioVersion = 16.0.34031.81
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "viogpu3d", "viogpu3d\viogpu3d.vcxproj", "{44AEF588-AA7F-4208-B1F5-C7A01CA78B9A}"
+	ProjectSection(ProjectDependencies) = postProject
+		{01D87C47-437A-4A16-8FD9-33FA5C99339E} = {01D87C47-437A-4A16-8FD9-33FA5C99339E}
+	EndProjectSection
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "VirtIO", "VirtIO", "{FDC41C6A-D362-4A21-9333-288BB4BF8030}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "VirtioLib", "..\VirtIO\VirtioLib.vcxproj", "{01D87C47-437A-4A16-8FD9-33FA5C99339E}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Win10 Release|ARM64 = Win10 Release|ARM64
+		Win10 Release|x64 = Win10 Release|x64
+		Win10 Release|x86 = Win10 Release|x86
+		Win11 Release|ARM64 = Win11 Release|ARM64
+		Win11 Release|x64 = Win11 Release|x64
+		Win11 Release|x86 = Win11 Release|x86
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{44AEF588-AA7F-4208-B1F5-C7A01CA78B9A}.Win10 Release|ARM64.ActiveCfg = Win10 Release|ARM64
+		{44AEF588-AA7F-4208-B1F5-C7A01CA78B9A}.Win10 Release|ARM64.Build.0 = Win10 Release|ARM64
+		{44AEF588-AA7F-4208-B1F5-C7A01CA78B9A}.Win10 Release|x64.ActiveCfg = Win10 Release|x64
+		{44AEF588-AA7F-4208-B1F5-C7A01CA78B9A}.Win10 Release|x64.Build.0 = Win10 Release|x64
+		{44AEF588-AA7F-4208-B1F5-C7A01CA78B9A}.Win10 Release|x86.ActiveCfg = Win10 Release|x64
+		{44AEF588-AA7F-4208-B1F5-C7A01CA78B9A}.Win11 Release|ARM64.ActiveCfg = Win11 Release|ARM64
+		{44AEF588-AA7F-4208-B1F5-C7A01CA78B9A}.Win11 Release|ARM64.Build.0 = Win11 Release|ARM64
+		{44AEF588-AA7F-4208-B1F5-C7A01CA78B9A}.Win11 Release|x64.ActiveCfg = Win11 Release|x64
+		{44AEF588-AA7F-4208-B1F5-C7A01CA78B9A}.Win11 Release|x64.Build.0 = Win11 Release|x64
+		{44AEF588-AA7F-4208-B1F5-C7A01CA78B9A}.Win11 Release|x86.ActiveCfg = Win11 Release|x64
+		{01D87C47-437A-4A16-8FD9-33FA5C99339E}.Win10 Release|ARM64.ActiveCfg = Win10 Release|ARM64
+		{01D87C47-437A-4A16-8FD9-33FA5C99339E}.Win10 Release|ARM64.Build.0 = Win10 Release|ARM64
+		{01D87C47-437A-4A16-8FD9-33FA5C99339E}.Win10 Release|x64.ActiveCfg = Win10 Release|x64
+		{01D87C47-437A-4A16-8FD9-33FA5C99339E}.Win10 Release|x64.Build.0 = Win10 Release|x64
+		{01D87C47-437A-4A16-8FD9-33FA5C99339E}.Win10 Release|x86.ActiveCfg = Win10 Release|Win32
+		{01D87C47-437A-4A16-8FD9-33FA5C99339E}.Win10 Release|x86.Build.0 = Win10 Release|Win32
+		{01D87C47-437A-4A16-8FD9-33FA5C99339E}.Win11 Release|ARM64.ActiveCfg = Win11 Release|ARM64
+		{01D87C47-437A-4A16-8FD9-33FA5C99339E}.Win11 Release|ARM64.Build.0 = Win11 Release|ARM64
+		{01D87C47-437A-4A16-8FD9-33FA5C99339E}.Win11 Release|x64.ActiveCfg = Win11 Release|x64
+		{01D87C47-437A-4A16-8FD9-33FA5C99339E}.Win11 Release|x64.Build.0 = Win11 Release|x64
+		{01D87C47-437A-4A16-8FD9-33FA5C99339E}.Win11 Release|x86.ActiveCfg = Win11 Release|Win32
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{01D87C47-437A-4A16-8FD9-33FA5C99339E} = {FDC41C6A-D362-4A21-9333-288BB4BF8030}
+	EndGlobalSection
+	GlobalSection(ExtensibilityGlobals) = postSolution
+		SolutionGuid = {5D8A013A-F8FE-4ABD-8CE9-C6D6699CEC35}
+	EndGlobalSection
+EndGlobal

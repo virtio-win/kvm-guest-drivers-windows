@@ -121,6 +121,12 @@ stdvga:
     - stdvga/
   exclude:
     - stdvga/LICENSE
+viogpu3d:
+  include:
+    - viogpu3d/
+  exclude:
+    - viogpu3d/LICENSE
+    - viogpu3d/viogpu3d/LICENSE
 "*":
   include:
     - /
