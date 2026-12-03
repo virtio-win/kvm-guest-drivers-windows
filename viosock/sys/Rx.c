@@ -64,7 +64,6 @@ typedef struct _VIOSOCK_RX_CONTEXT
         struct
         {
             VIOSOCK_TIMER_ENTRY TimerEntry;
-            LONG Counter;
             ULONG Flags;
             PCHAR FreePtr;
         };
@@ -1194,8 +1193,6 @@ _Requires_lock_not_held_(pSocket->RxLock) static NTSTATUS VIOSockReadForward(IN 
 
     if (!VIOSockIsNonBlocking(pSocket) && pSocket->RecvTimeout != MAXLONGLONG)
     {
-        pRequest->Counter = 0;
-
         WdfSpinLockAcquire(pSocket->RxLock);
         VIOSockTimerStartTimeout(&pSocket->ReadTimer, &pRequest->TimerEntry, pSocket->RecvTimeout);
         WdfSpinLockRelease(pSocket->RxLock);
@@ -1998,9 +1995,8 @@ VIOSockReadSocketQueueInit(IN PSOCKET_CONTEXT pSocket)
 //////////////////////////////////////////////////////////////////////////
 VOID VIOSockReadTimerFunc(WDFTIMER Timer)
 {
-    static LONG lCounter;
     PSOCKET_CONTEXT pSocket = GetSocketContext(WdfTimerGetParentObject(Timer));
-    LONGLONG MinRemainingTicks = MAXLONGLONG;
+    LONGLONG MinDeadline = MAXLONGLONG;
     WDFREQUEST PrevTagRequest = WDF_NO_HANDLE, TagRequest = WDF_NO_HANDLE, Request;
     NTSTATUS status;
     LIST_ENTRY CompletionList;
@@ -2008,7 +2004,6 @@ VOID VIOSockReadTimerFunc(WDFTIMER Timer)
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_READ, "--> %s\n", __FUNCTION__);
 
-    InterlockedIncrement(&lCounter);
     InitializeListHead(&CompletionList);
 
     do
@@ -2026,48 +2021,39 @@ VOID VIOSockReadTimerFunc(WDFTIMER Timer)
 
             WdfSpinLockAcquire(pSocket->RxLock);
 
-            if (VIOSockTimerEntryIsSet(&pRequest->TimerEntry) && pRequest->Counter < lCounter)
+            if (VIOSockTimerEntryIsExpired(&pRequest->TimerEntry))
             {
-                LONGLONG llRemainingTicks = VIOSockTimerEntryRemainingTicks(&pRequest->TimerEntry);
-                if (llRemainingTicks <= VIOSOCK_TIMER_TOLERANCE_TICKS)
+                status = WdfIoQueueRetrieveFoundRequest(pSocket->ReadQueue, TagRequest, &Request);
+
+                WdfObjectDereference(TagRequest);
+
+                // PrevTagRequest is no longer referenced: rescan from the head
+                TagRequest = PrevTagRequest = WDF_NO_HANDLE;
+
+                if (status == STATUS_NOT_FOUND)
                 {
-                    status = WdfIoQueueRetrieveFoundRequest(pSocket->ReadQueue, TagRequest, &Request);
-
-                    WdfObjectDereference(TagRequest);
-
-                    if (status == STATUS_NOT_FOUND)
-                    {
-                        TagRequest = PrevTagRequest = WDF_NO_HANDLE;
-                        status = STATUS_SUCCESS;
-                    }
-                    else if (!NT_SUCCESS(status))
-                    {
-                        TraceEvents(TRACE_LEVEL_ERROR,
-                                    DBG_READ,
-                                    "WdfIoQueueRetrieveFoundRequest failed: 0x%08x\n",
-                                    status);
-                        WdfSpinLockRelease(pSocket->RxLock);
-                        break;
-                    }
-                    else
-                    {
-                        TraceEvents(TRACE_LEVEL_VERBOSE, DBG_READ, "Complete expired queued Rx request %p\n", Request);
-
-                        VIOSockTimerDeref(&pSocket->ReadTimer, FALSE);
-                        InsertTailList(&CompletionList, &pRequest->ListEntry);
-                        pRequest->ThisRequest = Request;
-                    }
+                    status = STATUS_SUCCESS;
+                }
+                else if (!NT_SUCCESS(status))
+                {
+                    TraceEvents(TRACE_LEVEL_ERROR, DBG_READ, "WdfIoQueueRetrieveFoundRequest failed: 0x%08x\n", status);
+                    WdfSpinLockRelease(pSocket->RxLock);
+                    break;
                 }
                 else
                 {
-                    if (llRemainingTicks < MinRemainingTicks)
-                    {
-                        MinRemainingTicks = llRemainingTicks;
-                    }
+                    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_READ, "Complete expired queued Rx request %p\n", Request);
 
-                    pRequest->Counter = lCounter;
-                    PrevTagRequest = TagRequest;
+                    VIOSockTimerDeref(&pSocket->ReadTimer, FALSE);
+                    InsertTailList(&CompletionList, &pRequest->ListEntry);
+                    pRequest->ThisRequest = Request;
                 }
+            }
+            else
+            {
+                // MAXLONGLONG for a request without a timeout
+                MinDeadline = min(MinDeadline, pRequest->TimerEntry.Deadline);
+                PrevTagRequest = TagRequest;
             }
 
             WdfSpinLockRelease(pSocket->RxLock);
@@ -2083,10 +2069,10 @@ VOID VIOSockReadTimerFunc(WDFTIMER Timer)
         }
     } while (NT_SUCCESS(status));
 
-    if (MinRemainingTicks != MAXLONGLONG)
+    if (MinDeadline != MAXLONGLONG)
     {
         WdfSpinLockAcquire(pSocket->RxLock);
-        VIOSockTimerSetDeadline(&pSocket->ReadTimer, VIOSockTimerTicksToDeadline(MinRemainingTicks));
+        VIOSockTimerSetDeadline(&pSocket->ReadTimer, MinDeadline);
         WdfSpinLockRelease(pSocket->RxLock);
     }
 
@@ -2098,5 +2084,5 @@ VOID VIOSockReadTimerFunc(WDFTIMER Timer)
                                           pRequest->BufferLen - pRequest->FreeBytes);
     }
 
-    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_READ, "<-- %s, status: 0x%08x, counter: %u\n", __FUNCTION__, status, lCounter);
+    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_READ, "<-- %s, status: 0x%08x\n", __FUNCTION__, status);
 }

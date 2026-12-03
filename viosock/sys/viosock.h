@@ -115,28 +115,22 @@ typedef struct VirtIOBufferDescriptor VIOSOCK_SG_DESC, *PVIOSOCK_SG_DESC;
 #define VIOSOCK_BACKLOG_MAX              200
 #define VIOSOCK_BACKLOG_HINT_MAX         65535
 //////////////////////////////////////////////////////////////////////////
-#define VIOSOCK_TIMER_TOLERANCE          MSEC_TO_NANO(50)
-#define VIOSOCK_TIMER_TOLERANCE_TICKS    llTimerToleranceTicks
-#define VIOSOCK_TIMER_TIME_INCREMENT     ulTimeIncrement
-
-extern ULONG ulTimeIncrement;
-extern LONGLONG llTimerToleranceTicks;
-
 // All fields of VIOSOCK_TIMER must be read and written under the caller's lock
 // (e.g. WdfWaitLock or WdfSpinLock that guards the associated request list).
+// Deadlines are absolute KeQueryInterruptTime values (100 ns), MAXLONGLONG = none.
 typedef struct _VIOSOCK_TIMER
 {
     WDFTIMER Timer;
-    LONGLONG Deadline; // absolute tick count of expiry
+    LONGLONG Deadline; // armed expiry
     ULONG StartRefs;   // stop timer if refs = 0
 } VIOSOCK_TIMER, *PVIOSOCK_TIMER;
 
 // Per-request deadline tracking; must be accessed under the same lock as VIOSOCK_TIMER.
 // Deadline == MAXLONGLONG means no expiry. Always initialize with VIOSockTimerEntryInit
-// because WDF zero-initializes object contexts (Deadline=0 would look like tick 0 = expired).
+// because WDF zero-initializes object contexts (Deadline=0 would look expired).
 typedef struct _VIOSOCK_TIMER_ENTRY
 {
-    LONGLONG Deadline; // absolute tick count of expiry (MAXLONGLONG = no deadline, 0 = not initialized)
+    LONGLONG Deadline; // absolute interrupt time of expiry (MAXLONGLONG = no deadline)
 } VIOSOCK_TIMER_ENTRY, *PVIOSOCK_TIMER_ENTRY;
 
 #define VIOSOCK_DEVICE_NAME L"\\Device\\Viosock"
@@ -853,51 +847,23 @@ _IRQL_requires_max_(PASSIVE_LEVEL) VOID VIOSockEvtVqCleanup(IN PDEVICE_CONTEXT p
 _IRQL_requires_max_(DISPATCH_LEVEL) VOID VIOSockEvtVqProcess(IN PDEVICE_CONTEXT pContext);
 
 //////////////////////////////////////////////////////////////////////////
-__inline LONGLONG VIOSockTimerTimeoutToTicks(IN LONGLONG Timeout)
+__inline LONGLONG VIOSockTimerDeadlineRemaining(IN LONGLONG Deadline)
 {
-    // round up, so a timeout shorter than a tick does not expire at once
-    return (Timeout + VIOSOCK_TIMER_TIME_INCREMENT - 1) / VIOSOCK_TIMER_TIME_INCREMENT;
-}
+    LONGLONG llRemaining = Deadline - (LONGLONG)KeQueryInterruptTime();
 
-__inline LONGLONG VIOSockTimerTicksToTimeout(IN LONGLONG Ticks)
-{
-    return Ticks * VIOSOCK_TIMER_TIME_INCREMENT;
-}
-
-__inline LONGLONG VIOSockTimerTicksToDeadline(IN LONGLONG Ticks)
-{
-    LARGE_INTEGER liTicks;
-
-    KeQueryTickCount(&liTicks);
-    return liTicks.QuadPart + Ticks;
-}
-
-__inline LONGLONG VIOSockTimerDeadlineRemainingTicks(IN LONGLONG Deadline)
-{
-    LARGE_INTEGER liNow;
-    LONGLONG llRemaining;
-
-    KeQueryTickCount(&liNow);
-    llRemaining = (Deadline - liNow.QuadPart);
     return llRemaining > 0 ? llRemaining : 0;
 }
 
-// The tolerance only batches completions in the timer workers; a request is not failed early.
 __inline BOOLEAN VIOSockTimerDeadlineIsExpired(IN LONGLONG Deadline)
 {
-    return VIOSockTimerDeadlineRemainingTicks(Deadline) == 0;
+    return VIOSockTimerDeadlineRemaining(Deadline) == 0;
 }
 
+// KeQueryInterruptTime lags real time by up to a clock tick, so a timeout may complete
+// up to that much early; a precise clock (QPC) would fix it
 __inline LONGLONG VIOSockTimerTimeoutToDeadline(IN LONGLONG Timeout)
 {
-    return Timeout == MAXLONGLONG ? MAXLONGLONG : VIOSockTimerTicksToDeadline(VIOSockTimerTimeoutToTicks(Timeout));
-}
-
-// Caller must ensure Deadline != MAXLONGLONG; passing MAXLONGLONG overflows on multiply.
-__inline LONGLONG VIOSockTimerDeadlineToTimeout(IN LONGLONG Deadline)
-{
-    return Deadline == MAXLONGLONG ? MAXLONGLONG
-                                   : VIOSockTimerTicksToTimeout(VIOSockTimerDeadlineRemainingTicks(Deadline));
+    return Timeout == MAXLONGLONG ? MAXLONGLONG : (LONGLONG)KeQueryInterruptTime() + Timeout;
 }
 
 __inline BOOLEAN VIOSockTimerEntryIsSet(IN PVIOSOCK_TIMER_ENTRY pEntry)
@@ -910,18 +876,7 @@ __inline VOID VIOSockTimerEntryInit(IN PVIOSOCK_TIMER_ENTRY pEntry)
     pEntry->Deadline = MAXLONGLONG;
 }
 
-__inline LONGLONG VIOSockTimerEntryRemainingTicks(IN PVIOSOCK_TIMER_ENTRY pEntry)
-{
-    if (!VIOSockTimerEntryIsSet(pEntry))
-    {
-        return MAXLONGLONG;
-    }
-
-    return VIOSockTimerDeadlineRemainingTicks(pEntry->Deadline);
-}
-
-// Safe to call without a prior IsSet check: MAXLONGLONG - now is always a large positive
-// value, so RemainingTicks > 0 and the function returns FALSE for unset entries.
+// FALSE for an unset entry: MAXLONGLONG is never reached
 __inline BOOLEAN VIOSockTimerEntryIsExpired(IN PVIOSOCK_TIMER_ENTRY pEntry)
 {
     return VIOSockTimerDeadlineIsExpired(pEntry->Deadline);
@@ -930,6 +885,8 @@ __inline BOOLEAN VIOSockTimerEntryIsExpired(IN PVIOSOCK_TIMER_ENTRY pEntry)
 NTSTATUS VIOSockTimerCreate(IN PVIOSOCK_TIMER pTimer, IN WDFOBJECT ParentObject, IN PFN_WDF_TIMER EvtTimerFunc);
 
 VOID VIOSockTimerStartDeadline(IN PVIOSOCK_TIMER pTimer, IN PVIOSOCK_TIMER_ENTRY pEntry OPTIONAL, IN LONGLONG Deadline);
+
+VOID VIOSockTimerSetDeadline(IN PVIOSOCK_TIMER pTimer, IN LONGLONG Deadline);
 
 __inline VOID VIOSockTimerStartTimeout(IN PVIOSOCK_TIMER pTimer,
                                        IN PVIOSOCK_TIMER_ENTRY pEntry OPTIONAL,
@@ -940,29 +897,6 @@ __inline VOID VIOSockTimerStartTimeout(IN PVIOSOCK_TIMER pTimer,
     {
         VIOSockTimerStartDeadline(pTimer, pEntry, VIOSockTimerTimeoutToDeadline(Timeout));
     }
-}
-
-__inline VOID VIOSockTimerSetDeadline(IN PVIOSOCK_TIMER pTimer, IN LONGLONG Deadline)
-{
-    LONGLONG Timeout;
-
-    ASSERT(Deadline > 0);
-    if (!Deadline || Deadline == MAXLONGLONG)
-    {
-        ASSERT(!pTimer->StartRefs);
-        pTimer->Deadline = MAXLONGLONG;
-        return;
-    }
-
-    pTimer->Deadline = Deadline;
-    Timeout = VIOSockTimerDeadlineToTimeout(Deadline);
-    WdfTimerStart(pTimer->Timer, -Timeout);
-}
-
-__inline VOID VIOSockTimerSetTimeout(IN PVIOSOCK_TIMER pTimer, IN LONGLONG Timeout)
-{
-    ASSERT(Timeout > 0);
-    VIOSockTimerSetDeadline(pTimer, VIOSockTimerTimeoutToDeadline(Timeout));
 }
 
 __inline VOID VIOSockTimerCancel(IN PVIOSOCK_TIMER pTimer)
