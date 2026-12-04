@@ -1332,6 +1332,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL) static NTSTATUS VIOSockStreamSocketInit(IN P
 {
     NTSTATUS status = STATUS_SUCCESS;
     WDF_OBJECT_ATTRIBUTES Attributes;
+    WDFCOLLECTION LockParent;
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_CREATE_CLOSE, "%s\n", __FUNCTION__);
     pSocket->ReadDequeueInProgress = 0;
@@ -1349,8 +1350,24 @@ _IRQL_requires_max_(DISPATCH_LEVEL) static NTSTATUS VIOSockStreamSocketInit(IN P
 
     KeInitializeEvent(&pSocket->CloseEvent, NotificationEvent, FALSE);
 
+    // The socket locks are parented to an otherwise unused collection, a child of the socket object, rather than
+    // to the socket object itself. Static Driver Verifier has no model for WdfObjectCreate (sdv_WdfObjectCreate is
+    // declared but has no body), so the socket handle is an arbitrary value to it, which the ParentObjectCheckLock
+    // rule cannot tell from its "no parent set" marker: every lock parented to the socket is reported as a lock with
+    // the default (driver) parent. A collection is created by a modelled DDI and gives the locks a parent SDV can
+    // see. Lifetime is unchanged: the locks are grandchildren of the socket object, deleted together with it, and
+    // still valid in its EvtCleanupCallback, since children are destroyed only after the parent's cleanup.
     WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
     Attributes.ParentObject = pSocket->ThisSocket;
+    status = WdfCollectionCreate(&Attributes, &LockParent);
+    if (!NT_SUCCESS(status))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_CREATE_CLOSE, "WdfCollectionCreate failed (LockParent) - 0x%x\n", status);
+        return status;
+    }
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
+    Attributes.ParentObject = LockParent;
     status = WdfSpinLockCreate(&Attributes, &pSocket->StateLock);
     if (!NT_SUCCESS(status))
     {
@@ -1359,7 +1376,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL) static NTSTATUS VIOSockStreamSocketInit(IN P
     }
 
     WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
-    Attributes.ParentObject = pSocket->ThisSocket;
+    Attributes.ParentObject = LockParent;
     status = WdfSpinLockCreate(&Attributes, &pSocket->RxLock);
     if (!NT_SUCCESS(status))
     {
@@ -1378,7 +1395,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL) static NTSTATUS VIOSockStreamSocketInit(IN P
     pSocket->RcvLowat = 1; // SO_RCVLOWAT default: any byte makes the socket readable
 
     WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
-    Attributes.ParentObject = pSocket->ThisSocket;
+    Attributes.ParentObject = LockParent;
     status = WdfSpinLockCreate(&Attributes, &pSocket->TxLock);
     if (!NT_SUCCESS(status))
     {
