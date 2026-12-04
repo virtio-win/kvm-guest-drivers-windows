@@ -682,6 +682,12 @@ VOID BalloonEvtFileClose(IN WDFFILEOBJECT FileObject)
             devCtx->StatsInvalidateOnReturn = TRUE;
         }
     }
+    else if (devCtx->MemStats)
+    {
+        // No stats queue (device out of D0): the driver owns MemStats and
+        // BalloonInit adds it back on D0 entry, so invalidate it now.
+        RtlFillMemory(devCtx->MemStats, sizeof(BALLOON_STAT) * VIRTIO_BALLOON_S_NR, -1);
+    }
     WdfSpinLockRelease(devCtx->StatQueueLock);
 
     if (submitStats)
