@@ -65,3 +65,31 @@ class VioScsiDiagGuid
     [read, WmiDataId(7), WmiVersion(1),
      Description("Completed virtqueue buffers not matched to any pending SRB")] uint32 UnmatchedCompletions;
 };
+
+[
+    Dynamic, Provider("WMIProv"),
+    WMI,
+    Description("VirtIO SCSI Telemetry"),
+    guid("{5166C0A0-213B-45DE-9822-AFD418C70CEF}"),
+    HeaderName("VioScsiTelemetry"),
+    GuidName1("VioScsiWmi_Telemetry_Guid"),
+    WmiExpense(0)
+]
+class VioScsiTelemetryGuid
+{
+    [read, key] String InstanceName;
+    [read] boolean Active;
+
+    [WmiMethodId(1), Implemented, Description("Read a chunk of the driver's live STOR_TELEMETRY block; call with Offset=0 first (this refreshes SnapshotTime and per-target OldestInFlightTime)")]
+    void GetChunk([in, Description("Byte offset into the telemetry block")] uint32 Offset,
+                  [in, Description("Requested chunk length, clamped to 4096")] uint32 Length,
+                  [out, Description("sizeof of the full telemetry block")] uint32 TotalSize,
+                  [out, Description("Bytes actually returned in Data, 0 at/past end")] uint32 ChunkLength,
+                  // WmiSizeIs alone sizes the array, as in the WMI method
+                  // examples. Do not add Max() here: with it, WMI expects the
+                  // full array on every call and rejects a shorter final chunk.
+                  [out, WmiSizeIs("ChunkLength")] uint8 Data[]);
+
+    [WmiMethodId(2), Implemented, Description("Enable or disable per-I/O telemetry updates at run time; the block stays allocated and GetChunk keeps working, showing counters frozen while disabled")]
+    void SetEnabled([in, Description("1 = enable, 0 = disable")] uint32 Enable);
+};
