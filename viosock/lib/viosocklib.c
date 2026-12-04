@@ -130,9 +130,31 @@ static BOOL VIOSockAcceptGiveBack(_In_ SOCKET s,
                                   _In_ VIRTIO_VSOCK_DEFER_ACTION Action,
                                   _Out_ LPINT lpErrno)
 {
-    VIRTIO_VSOCK_DEFER_ACCEPT Defer = {Sequence, Action};
+    VIRTIO_VSOCK_DEFER_ACCEPT Defer = {Sequence, Action, (ULONGLONG)(ULONG_PTR)s};
+    HANDLE hControl;
+    BOOL bRes;
 
-    if (VIOSockDeviceControl(s, IOCTL_SOCKET_DEFER_ACCEPT, &Defer, sizeof(Defer), NULL, 0, NULL, lpErrno))
+    // Not on s: another thread's pended WAIT_FOR_LISTEN holds a synchronous listener's file
+    hControl = VIOSockCreateFile(NULL, TRUE, lpErrno);
+    if (hControl == INVALID_HANDLE_VALUE)
+    {
+        return FALSE;
+    }
+
+    bRes = VIOSockDeviceControlEx((SOCKET)hControl,
+                                  TRUE,
+                                  IOCTL_SOCKET_DEFER_ACCEPT,
+                                  &Defer,
+                                  sizeof(Defer),
+                                  NULL,
+                                  0,
+                                  NULL,
+                                  NULL,
+                                  NULL,
+                                  0,
+                                  lpErrno);
+    CloseHandle(hControl);
+    if (bRes)
     {
         return TRUE;
     }
