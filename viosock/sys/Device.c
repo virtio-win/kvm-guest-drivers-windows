@@ -984,8 +984,8 @@ static NTSTATUS VIOSockDeviceGetAf(IN WDFREQUEST Request, OUT size_t *pLength)
 
 static NTSTATUS VIOSockDeviceGetSocketInfo(IN WDFREQUEST Request, IN size_t InputBufferLength, OUT size_t *pLength)
 {
-    PSOCKET_CONTEXT pSocket = GetSocketContextFromRequest(Request); // NULL for a control file
-    WDFFILEOBJECT File = WDF_NO_HANDLE;
+    PSOCKET_CONTEXT pSocket;
+    ULONGLONG uSocket = 0;
     PVIRTIO_VSOCK_SOCKET_INFO pInfo;
     NTSTATUS status;
 
@@ -1003,18 +1003,14 @@ static NTSTATUS VIOSockDeviceGetSocketInfo(IN WDFREQUEST Request, IN size_t Inpu
             TraceEvents(TRACE_LEVEL_ERROR, DBG_IOCTLS, "WdfRequestRetrieveInputBuffer failed 0x%x\n", status);
             return status;
         }
+        uSocket = *puSocket;
+    }
 
-        // Only a handle-table lookup in the caller's context: no I/O reaches the handle.
-        // Every failure reads as foreign, so the lib never mistakes it for a device error.
-        File = VIOSockGetFileFromHandle(GetDeviceContextFromRequest(Request),
-                                        *puSocket,
-                                        WdfRequestIsFrom32BitProcess(Request),
-                                        WdfRequestGetRequestorMode(Request));
-        if (File == WDF_NO_HANDLE)
-        {
-            return STATUS_INVALID_HANDLE;
-        }
-        pSocket = GetSocketContextFromFile(File);
+    // Every failure reads as foreign, so the lib never mistakes it for a device error
+    status = VIOSockGetRequestSocket(Request, uSocket, &pSocket);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
     }
 
     // retrieved after the input is consumed: both share the METHOD_BUFFERED system buffer
@@ -1029,10 +1025,7 @@ static NTSTATUS VIOSockDeviceGetSocketInfo(IN WDFREQUEST Request, IN size_t Inpu
         TraceEvents(TRACE_LEVEL_ERROR, DBG_IOCTLS, "WdfRequestRetrieveOutputBuffer failed 0x%x\n", status);
     }
 
-    if (File != WDF_NO_HANDLE)
-    {
-        VIOSockDereferenceFileObject(pSocket);
-    }
+    VIOSockPutRequestSocket(pSocket, uSocket);
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_IOCTLS, "<-- %s, status: 0x%08x\n", __FUNCTION__, status);
     return status;
@@ -1067,6 +1060,10 @@ static VOID VIOSockEvtIoDeviceControl(IN WDFQUEUE Queue,
 
         case IOCTL_SOCKET_INFO:
             status = VIOSockDeviceGetSocketInfo(Request, InputBufferLength, &Length);
+            break;
+
+        case IOCTL_SOCKET_DEFER_ACCEPT:
+            status = VIOSockDeferAccept(Request);
             break;
 
         default:
