@@ -43,6 +43,9 @@
 // Accepted on any viosock file. Input: an optional ULONGLONG socket handle to
 // describe instead of the target file; a foreign one fails with STATUS_INVALID_HANDLE.
 #define IOCTL_SOCKET_INFO             DEFINE_DEVICE_IOCTL(4)
+// Reject or put back a connection handed out by IOCTL_SOCKET_WAIT_FOR_LISTEN. Accepted on any
+// viosock file: a pended wait holds a synchronous listener's file, so the lib names it by handle.
+#define IOCTL_SOCKET_DEFER_ACCEPT     DEFINE_DEVICE_IOCTL(5)
 
 // socket ioctls
 #define IOCTL_SOCKET_BIND             DEFINE_SOCKET_IOCTL(1)
@@ -72,8 +75,6 @@
 // waiting for one on a blocking socket. The create that names its sequence accepts it;
 // it and IOCTL_SOCKET_DEFER_ACCEPT fail with STATUS_CONNECTION_ABORTED once the connection is gone.
 #define IOCTL_SOCKET_WAIT_FOR_LISTEN  DEFINE_SOCKET_IOCTL(16)
-// Reject or put back a connection handed out by IOCTL_SOCKET_WAIT_FOR_LISTEN
-#define IOCTL_SOCKET_DEFER_ACCEPT     DEFINE_SOCKET_IOCTL(17)
 
 /*VSOCK address family value*/
 #ifndef AF_VSOCK
@@ -118,6 +119,7 @@ typedef struct _VIRTIO_VSOCK_DEFER_ACCEPT
 {
     ULONG32 Sequence;
     VIRTIO_VSOCK_DEFER_ACTION Action;
+    ULONGLONG Socket; // listen socket handle, 0 = the target file
 } VIRTIO_VSOCK_DEFER_ACCEPT, *PVIRTIO_VSOCK_DEFER_ACCEPT;
 
 typedef struct _VIRTIO_VSOCK_SOCKET_INFO

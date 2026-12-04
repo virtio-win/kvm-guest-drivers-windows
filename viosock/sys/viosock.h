@@ -462,11 +462,26 @@ VIOSockCreate(IN WDFDEVICE WdfDevice, IN WDFREQUEST Request);
 NTSTATUS
 VIOSockDeviceControl(IN WDFREQUEST Request, IN ULONG IoControlCode, IN OUT size_t *pLength);
 
+NTSTATUS
+VIOSockDeferAccept(IN WDFREQUEST Request);
+
 WDFFILEOBJECT
 VIOSockGetFileFromHandle(IN PDEVICE_CONTEXT pContext,
                          IN ULONGLONG uSocket,
                          IN BOOLEAN bIs32BitProcess,
                          IN KPROCESSOR_MODE AccessMode);
+
+NTSTATUS
+VIOSockGetRequestSocket(IN WDFREQUEST Request, IN ULONGLONG uSocket, OUT PSOCKET_CONTEXT *ppSocket);
+
+// Releases what VIOSockGetRequestSocket took for the same uSocket
+__inline VOID VIOSockPutRequestSocket(IN PSOCKET_CONTEXT pSocket, IN ULONGLONG uSocket)
+{
+    if (uSocket)
+    {
+        VIOSockDereferenceFileObject(pSocket);
+    }
+}
 
 VOID VIOSockHandleTransportReset(IN PDEVICE_CONTEXT pContext);
 

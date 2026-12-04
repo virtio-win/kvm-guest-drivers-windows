@@ -98,6 +98,7 @@ EVT_WDF_TIMER VIOSockPendedTimerFunc;
 #pragma alloc_text(PAGE, VIOSockCreate)
 
 #pragma alloc_text(PAGE, VIOSockDeviceControl)
+#pragma alloc_text(PAGE, VIOSockDeferAccept)
 #endif
 
 //////////////////////////////////////////////////////////////////////////
@@ -1144,20 +1145,9 @@ static NTSTATUS VIOSockWaitForListen(IN WDFREQUEST Request)
     return STATUS_PENDING;
 }
 
-static NTSTATUS VIOSockDeferAccept(IN WDFREQUEST Request)
+static NTSTATUS VIOSockAcceptGiveBack(IN PSOCKET_CONTEXT pListenSocket, IN PVIRTIO_VSOCK_DEFER_ACCEPT pDefer)
 {
-    PSOCKET_CONTEXT pListenSocket = GetSocketContextFromRequest(Request);
-    PVIRTIO_VSOCK_DEFER_ACCEPT pDefer;
     PSOCKET_CONTEXT pChild;
-    NTSTATUS status;
-
-    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_SOCKET, "--> %s\n", __FUNCTION__);
-
-    status = WdfRequestRetrieveInputBuffer(Request, sizeof(*pDefer), &pDefer, NULL);
-    if (!NT_SUCCESS(status))
-    {
-        return status;
-    }
 
     if (VIOSockStateGet(pListenSocket) != VIOSOCK_STATE_LISTEN || pDefer->Action > VIRTIO_VSOCK_DEFER_REJECT)
     {
@@ -1203,6 +1193,41 @@ static NTSTATUS VIOSockDeferAccept(IN WDFREQUEST Request)
     VIOSockAcceptProcessQueue(pListenSocket);
 
     return STATUS_SUCCESS;
+}
+
+NTSTATUS
+VIOSockDeferAccept(IN WDFREQUEST Request)
+{
+    PSOCKET_CONTEXT pListenSocket;
+    PVIRTIO_VSOCK_DEFER_ACCEPT pDefer;
+    NTSTATUS status;
+
+    PAGED_CODE();
+
+    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_SOCKET, "--> %s\n", __FUNCTION__);
+
+    status = WdfRequestRetrieveInputBuffer(Request, sizeof(*pDefer), &pDefer, NULL);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+
+    status = VIOSockGetRequestSocket(Request, pDefer->Socket, &pListenSocket);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+
+    if (!pListenSocket)
+    {
+        return STATUS_NOT_SOCKET;
+    }
+
+    status = VIOSockAcceptGiveBack(pListenSocket, pDefer);
+    VIOSockPutRequestSocket(pListenSocket, pDefer->Socket);
+
+    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_SOCKET, "<-- %s, status: 0x%08x\n", __FUNCTION__, status);
+    return status;
 }
 
 _Requires_lock_not_held_(pListenSocket->RxLock) static VOID VIOSockAcceptCleanup(IN PSOCKET_CONTEXT pListenSocket)
@@ -3263,9 +3288,6 @@ VIOSockDeviceControl(IN WDFREQUEST Request, IN ULONG IoControlCode, IN OUT size_
         case IOCTL_SOCKET_WAIT_FOR_LISTEN:
             status = VIOSockWaitForListen(Request);
             break;
-        case IOCTL_SOCKET_DEFER_ACCEPT:
-            status = VIOSockDeferAccept(Request);
-            break;
         case IOCTL_SOCKET_SHUTDOWN:
             status = VIOSockShutdown(Request);
             break;
@@ -3415,6 +3437,32 @@ VIOSockGetFileFromHandle(IN PDEVICE_CONTEXT pContext,
     }
 
     return WDF_NO_HANDLE;
+}
+
+// The socket named by uSocket, a handle in the caller's process (only a handle-table lookup:
+// no I/O reaches it), else the request's own (NULL for a control file)
+NTSTATUS
+VIOSockGetRequestSocket(IN WDFREQUEST Request, IN ULONGLONG uSocket, OUT PSOCKET_CONTEXT *ppSocket)
+{
+    WDFFILEOBJECT File;
+
+    if (!uSocket)
+    {
+        *ppSocket = GetSocketContextFromRequest(Request);
+        return STATUS_SUCCESS;
+    }
+
+    File = VIOSockGetFileFromHandle(GetDeviceContextFromRequest(Request),
+                                    uSocket,
+                                    WdfRequestIsFrom32BitProcess(Request),
+                                    WdfRequestGetRequestorMode(Request));
+    if (File == WDF_NO_HANDLE)
+    {
+        return STATUS_INVALID_HANDLE;
+    }
+
+    *ppSocket = GetSocketContextFromFile(File);
+    return STATUS_SUCCESS;
 }
 
 // Drop a listener's stale wire pends on a transport reset (OP_REQUEST predates
