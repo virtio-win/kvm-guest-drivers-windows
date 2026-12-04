@@ -399,7 +399,11 @@ __inline NTSTATUS VIOSockConnectedAdd(IN PSOCKET_CONTEXT pSocket)
     else
     {
         status = WdfCollectionAdd(pContext->ConnectedList, pSocket->ThisSocket);
-        pSocket->InConnectedList = NT_SUCCESS(status);
+        if (NT_SUCCESS(status))
+        {
+            pSocket->InConnectedList = TRUE;
+            VIOSockSetFlag(pSocket, SOCK_PEER_KNOWN);
+        }
     }
     WdfSpinLockRelease(pContext->ConnectedLock);
     return status;
@@ -1833,6 +1837,9 @@ static NTSTATUS VIOSockConnect(IN WDFREQUEST Request)
 
     VIOSockEventClearBitLocked(pSocket, FD_CONNECT_BIT);
 
+    // A new peer: getpeername fails until this connect succeeds
+    VIOSockResetFlag(pSocket, SOCK_PEER_KNOWN);
+
     // Local dst stored as VMADDR_CID_LOCAL: survives Config.guest_cid mutation on migration.
     pSocket->dst_cid = VIOSockIsLocalCid(pAddr->svm_cid, pContext->Config.guest_cid) ? VMADDR_CID_LOCAL
                                                                                      : pAddr->svm_cid;
@@ -2446,9 +2453,8 @@ static NTSTATUS VIOSockGetPeerName(IN WDFREQUEST Request, OUT size_t *pLength)
             // Keep answering after the connection went down: WSPAccept
             // fetches the peer name right after accepting, and the peer may
             // legally have closed/reset by then (deterministically so on
-            // loopback). A never-connected socket keeps
-            // dst_port == VMADDR_PORT_ANY and still fails below.
-            if (pSocket->dst_port != VMADDR_PORT_ANY)
+            // loopback).
+            if (VIOSockIsFlag(pSocket, SOCK_PEER_KNOWN) && pSocket->dst_port != VMADDR_PORT_ANY)
             {
                 RtlZeroBytes(pAddr, sizeof(*pAddr));
                 pAddr->svm_family = AF_VSOCK;
@@ -2460,7 +2466,7 @@ static NTSTATUS VIOSockGetPeerName(IN WDFREQUEST Request, OUT size_t *pLength)
             }
             __fallthrough;
         default:
-            status = STATUS_INVALID_DEVICE_STATE;
+            status = STATUS_INVALID_CONNECTION; // WSAENOTCONN
     }
 
     return status;

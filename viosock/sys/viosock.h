@@ -232,6 +232,7 @@ typedef enum _VIOSOCK_STATE
 #define SOCK_RESET              0x100 // abortive reset (peer OP_RST or transport reset) — recv/send report WSAECONNRESET
 #define SOCK_CONDITIONAL_ACCEPT 0x200 // SO_CONDITIONAL_ACCEPT: a child answers OP_RESPONSE only once accepted
 #define SOCK_ACCEPT_OFFERED     0x400 // queued child handed out by WAIT_FOR_LISTEN, invisible to other waiters
+#define SOCK_PEER_KNOWN         0x800 // dst is a real peer, the connection was set up; getpeername answers only when set
 // clang-format on
 
 //
