@@ -182,7 +182,7 @@ _Must_inspect_result_ static NTSTATUS _VioSocketAccept(_In_ PWSK_CLIENT Client,
 {
     NTSTATUS Status = STATUS_UNSUCCESSFUL;
     VIRTIO_VSOCK_LISTEN_RESPONSE Connection = {0};
-    VIRTIO_VSOCK_DEFER_ACCEPT Defer;
+    VIRTIO_VSOCK_DEFER_ACCEPT Defer = {0}; // Socket 0: the listener the request goes to
     ULONG_PTR Information = 0;
 
     PAGED_CODE();
