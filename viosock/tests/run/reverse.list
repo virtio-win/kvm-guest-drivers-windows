@@ -20,9 +20,10 @@
 # — see per-row notes for which of the 10 SEQPACKET ids have shared
 # bodies ready in vsock_test.c vs. need upstream copy — or Linux-only),
 # duplicative sequential-accept coverage already handled by test 22
-# (see 18), or acceptor-side symptoms that pre-date and are orthogonal
-# to the accept refactor (30 acceptor-RST-on-retry, 32 SO_LINGER not
-# honoured on unread close).
+# (see 18), or Linux-connector-side symptoms of the host kernel that no
+# acceptor change can fix (30 connect()-retry sticky error, 32 pre-6.16
+# SO_LINGER semantics) — both reproduce Linux<->Linux over vsock_loopback
+# on the same host.
 #
 # --- Variant coverage ---
 #
@@ -128,11 +129,11 @@
 27   overlapped SOCK_STREAM select() under WSAEventSelect, half-close (Linux: MSG_ZEROCOPY leak MSG_ERRQUEUE)
 # 28 posix  SOCK_STREAM MSG_ZEROCOPY leak completion skb    — disabled: run_client/run_server = NULL (no MSG_ERRQUEUE + kmemleak)
 # 29 posix  SOCK_STREAM transport release use-after-free  — disabled: run_client/run_server = NULL (Linux-only)
-# 30 posix  SOCK_STREAM retry failed connect()  — disabled: "connect() #2: Connection reset by peer" — acceptor still sends RST on the client's second connect() attempt; symptom pre-dates and survives the accept refactor + WSAEINVAL fix (vhi-8.1 73790a30).
+# 30 posix  SOCK_STREAM retry failed connect()  — disabled: "connect() #2: Connection reset by peer" — Linux-connector-side: the host kernel (6.12) lacks "vsock: Allow retrying on connect() failure" (aa388c72113b, v6.14), so connect() #2 returns the stale sk_err before the acceptor's OP_RESPONSE arrives and the connector then RSTs the accepted child; reproduces Linux<->Linux over vsock_loopback on the same host. Enable once the host kernel carries the fix.
 31   posix  SOCK_STREAM SO_LINGER null-ptr-deref
 31   wsa    SOCK_STREAM SO_LINGER null-ptr-deref
 31   overlapped SOCK_STREAM SO_LINGER null-ptr-deref
-# 32 posix  SOCK_STREAM SO_LINGER close() on unread  — disabled: "Unexpected lingering" — acceptor does not honour SO_LINGER timeout when the client closes with unread data; symptom pre-dates and survives the accept refactor + WSAEINVAL fix (vhi-8.1 73790a30).
+# 32 posix  SOCK_STREAM SO_LINGER close() on unread  — disabled: "Unexpected lingering" — Linux-connector-side: the host kernel lacks "vsock/virtio: Linger on unsent data" (v6.16), so a lingering close() waits for the peer's close instead of for unsent bytes == 0; reproduces Linux<->Linux over vsock_loopback on the same host. Enable once the host kernel carries the fix.
 # 33 posix  SOCK_STREAM transport change null-ptr-deref, lockdep warn — disabled: environmental, DANGEROUS on this host. The Windows server body is in place and passed 3/3, but the stock Linux client is the very reproducer this upstream test was written for: on a 6.12 host kernel (no upstream "vsock/virtio: Discard packets if the transport changes" fix) a 4th run hit WARN_ON(!t) in virtio_transport_send_pkt_info (virtio_transport_common.c:34, from virtio_transport_close_timeout) and with kernel.panic_on_warn=1 the HOST panicked. Re-enable only on hosts with the fixed kernel.
 # 34 posix  SOCK_STREAM ioctl(SIOCINQ) functionality  — disabled: reverse client-side runs on the Linux host (dev008 kernel 6.12 vz10), whose vsock does not implement ioctl(SIOCINQ); the upstream test then gracefully prints "Test skipped, SIOCINQ not supported." and exits, which the harness scores as a fail.  Windows client-side runs (forward, loopback) do exercise SIOCINQ end-to-end.
 # 35 posix  SOCK_SEQPACKET ioctl(SIOCINQ) functionality     — disabled: shared body ready via test_unread_bytes_*(int type); needs seqpacket wrapper + wiring + driver SEQPACKET
