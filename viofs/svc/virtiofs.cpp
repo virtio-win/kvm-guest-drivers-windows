@@ -3395,6 +3395,14 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
         }
     }
 
+    // WinFsp 1.9 introduced the notification APIs used by polling.
+    UINT32 WinFspVersion = 0;
+    if (RefreshEnabled && (!NT_SUCCESS(FspVersion(&WinFspVersion)) || WinFspVersion < 0x00010009))
+    {
+        DBG("WinFsp 1.9 or later is required for polling; ignoring the polling option.");
+        RefreshEnabled = false;
+    }
+
     try
     {
         VirtFs = new VIRTFS(DebugFlags,
