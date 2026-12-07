@@ -75,6 +75,7 @@ typedef struct DEVICE_CONTEXT
     FWCfgDmaAccess *dma_access;
     LONGLONG dma_access_pa;
     PUCHAR kdbg;
+    WDFCOMMONBUFFER userBuffer;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
 ULONG NTAPI KeCapturePersistentThreadState(PCONTEXT Context,
@@ -101,3 +102,5 @@ NTSTATUS VMCoreInfoFill(PDEVICE_CONTEXT ctx);
 NTSTATUS VMCoreInfoSend(PDEVICE_CONTEXT ctx);
 
 NTSTATUS GetKdbg(PDEVICE_CONTEXT ctx);
+NTSTATUS FwCfgQueueInitialize(WDFDEVICE device);
+EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL FwCfgEvtIoDeviceControl;

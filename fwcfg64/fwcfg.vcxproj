@@ -190,11 +190,13 @@
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="queue.c" />
     <ClCompile Include="fwcfg.c" />
     <ClCompile Include="power.c" />
     <ClCompile Include="driver.c" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="public.h" />
     <ClInclude Include="fwcfg.h" />
     <ClInclude Include="trace.h" />
     <ClInclude Include="driver.h" />
