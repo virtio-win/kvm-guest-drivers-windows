@@ -93,7 +93,7 @@ UINT32 FWCfgGetEntriesNum(PVOID ioBase)
     return num;
 }
 
-NTSTATUS FWCfgFindEntry(PVOID ioBase, const char *name, PUSHORT index, ULONG size)
+NTSTATUS FWCfgFindEntry(PVOID ioBase, ULONG ordinal, const char *name, FWCfgFile *file)
 {
     UINT32 i;
     UINT32 total = FWCfgGetEntriesNum(ioBase);
@@ -103,23 +103,26 @@ NTSTATUS FWCfgFindEntry(PVOID ioBase, const char *name, PUSHORT index, ULONG siz
     {
         return STATUS_BAD_DATA;
     }
-
+    if (name == NULL && ordinal >= total)
+    {
+        return STATUS_NO_MORE_ENTRIES;
+    }
     for (i = 0; i < total; i++)
     {
         READ_PORT_BUFFER_UCHAR(FW_CFG_DAT(ioBase), (PUCHAR)&f, sizeof(f));
-        TraceEvents(TRACE_LEVEL_VERBOSE, DBG_ALL, "[%.56s]", f.name);
-        if (!strncmp(f.name, name, FW_CFG_MAX_FILE_PATH))
+        if (memchr(f.name, 0, sizeof(f.name)) == NULL || f.name[0] == 0)
         {
-            if (RtlUlongByteSwap(f.size) == size)
-            {
-                *index = RtlUshortByteSwap(f.select);
-                return STATUS_SUCCESS;
-            }
             return STATUS_BAD_DATA;
         }
+        if ((name != NULL && !strcmp(f.name, name)) || (name == NULL && i == ordinal))
+        {
+            *file = f;
+            file->size = RtlUlongByteSwap(f.size);
+            file->select = RtlUshortByteSwap(f.select);
+            return STATUS_SUCCESS;
+        }
     }
-
-    return STATUS_BAD_DATA;
+    return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
 NTSTATUS FWCfgDmaSend(PVOID ioBase,
