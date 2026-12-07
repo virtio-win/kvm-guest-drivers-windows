@@ -78,12 +78,6 @@ NTSTATUS PrepareVMCoreInfo(PDEVICE_CONTEXT ctx)
     NTSTATUS status;
     FWCfgFile file;
 
-    if (FWCfgCheckSig(ctx->ioBase) || FWCfgCheckFeatures(ctx->ioBase, FW_CFG_VERSION_DMA) || FWCfgCheckDma(ctx->ioBase))
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, DBG_PNP, "FwCfg device is not suitable for VMCoreInfo");
-        return STATUS_UNSUCCESSFUL;
-    }
-
     status = FWCfgFindEntry(ctx->ioBase, 0, ENTRY_NAME, &file);
     if (!NT_SUCCESS(status))
     {
@@ -146,12 +140,20 @@ NTSTATUS FwCfgEvtDevicePrepareHardware(IN WDFDEVICE Device,
         return status;
     }
 
+    /* The vmcoreinfo write and the user-mode transfers both use DMA, so a device
+     * without it cannot serve any request. */
+    if (FWCfgCheckSig(ctx->ioBase) || FWCfgCheckFeatures(ctx->ioBase, FW_CFG_VERSION_DMA) || FWCfgCheckDma(ctx->ioBase))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_PNP, "FwCfg device does not support DMA");
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
     status = PrepareVMCoreInfo(ctx);
     if (!NT_SUCCESS(status))
     {
         /*
-         * Don't fail here, because the driver is not only for vmcoreinfo,
-         * but for the whole fw_cfg device. But the driver will be useless.
+         * vmcoreinfo is optional; user-mode entry access remains available
+         * when this host does not provide it.
          */
         TraceEvents(TRACE_LEVEL_ERROR, DBG_PNP, "VMCoreInfo will not work");
     }

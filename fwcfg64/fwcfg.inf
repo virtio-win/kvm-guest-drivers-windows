@@ -49,6 +49,12 @@ fwcfg.sys  = 1,,
 [FwCfg_Device.NT]
 CopyFiles=Drivers_Dir
 
+[FwCfg_Device.NT.HW]
+AddReg=FwCfg.Access
+
+[FwCfg.Access]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
 [Drivers_Dir]
 fwcfg.sys
 
