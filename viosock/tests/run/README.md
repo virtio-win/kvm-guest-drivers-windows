@@ -720,3 +720,16 @@ asserted.
 | `MIGR_RAMP_SECS`    | `3`     | Seconds of transfer before the save.                |
 | `MIGR_STOP_TIMEOUT` | `120`   | Cap on stopping the load service after the restore. |
 | `MIGR_CHANGE_CID` / `MIGR_NEW_CID` | `1` / unset | As for `run-migration.sh`.         |
+
+## Notes
+
+* Guest processes that must outlive a `virsh save`/`restore` (for
+  example the `vsock_perf --addrlist-watch` CID monitor in
+  `run-migration.sh`) are started as a SYSTEM scheduled task
+  (`schtasks /ru SYSTEM`). A process started over ssh dies with the
+  ssh session when the restore resets the guest's connections.
+* `vsock_test/posix_validate.c` holds the peer-free LSP smoke checks
+  that have no counterpart in upstream `vsock_test`. They run before
+  the test under the `posix-validate` variant, are not numbered tests,
+  and do not change `--pick`. Checks that need a peer or a particular
+  socket state go into scenario tests.
