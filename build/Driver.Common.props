@@ -69,6 +69,14 @@ Common property definitions used by all drivers:
       <ReplaceWith>13</ReplaceWith>
     </Substitution>
 
+    <!-- Legacy targets include systems that predate running from the Driver Store. -->
+    <Substitution Include="INX_PLATFORM_SERVICE_DIR" Condition="'$(Configuration)'=='Win10 Release' OR '$(Configuration)'=='Win10 Debug'">
+      <ReplaceWith>11</ReplaceWith>
+    </Substitution>
+    <Substitution Include="INX_PLATFORM_SERVICE_DIR" Condition="'$(Configuration)'=='Win11 Release' OR '$(Configuration)'=='Win11 Debug'">
+      <ReplaceWith>13</ReplaceWith>
+    </Substitution>
+
     <Substitution Include="INX_BASE_ON_SYSTEM_ROOT_DRIVER_DIR" Condition="'$(Configuration)'=='Win10 Release' OR '$(Configuration)'=='Win10 Debug'">
       <ReplaceWith>%25%25SystemRoot%25%25\System32\drivers</ReplaceWith>
     </Substitution>
