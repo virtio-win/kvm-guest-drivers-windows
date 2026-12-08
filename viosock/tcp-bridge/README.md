@@ -43,9 +43,13 @@ Replace:
 
 ## 🛠️ Installation
 
-1. Download `vstbridge.exe` and place it in a suitable location, such as `C:\Program Files\vstbridge\`.
-2. (Optional) Register it as a Windows service to start automatically.
-3. Ensure your firewall allows traffic on the required ports, typically TCP 22.
+Install the VirtIO Socket driver package. Windows installs `vstbridge.exe`
+and registers `VsockTcpBridge` as an automatic-start service. To check the
+service in PowerShell, run `Get-Service VsockTcpBridge`.
+
+For a driver package that predates this integration, place `vstbridge.exe` in
+a permanent location and run `vstbridge.exe -i` from an elevated prompt to
+register and start the service.
 
 ---
 
