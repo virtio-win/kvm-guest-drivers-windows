@@ -54,7 +54,7 @@ NTSTATUS VMCoreInfoSend(PDEVICE_CONTEXT ctx)
 
     status = FWCfgDmaSend(ctx->ioBase,
                           ctx->vmci_data.vmci_pa,
-                          ctx->index,
+                          ((UINT32)ctx->index << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_WRITE,
                           sizeof(VMCOREINFO),
                           ctx->dma_access,
                           ctx->dma_access_pa);
