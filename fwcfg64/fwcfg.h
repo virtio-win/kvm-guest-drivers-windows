@@ -59,4 +59,4 @@ VOID FWCfgWriteDmaReg(PVOID ioBase, UINT64 val);
 NTSTATUS FWCfgCheckDma(PVOID ioBase);
 UINT32 FWCfgGetEntriesNum(PVOID ioBase);
 NTSTATUS FWCfgFindEntry(PVOID ioBase, ULONG ordinal, const char *name, FWCfgFile *file);
-NTSTATUS FWCfgDmaSend(PVOID ioBase, LONGLONG data_pa, USHORT index, UINT32 size, FWCfgDmaAccess *da, LONGLONG da_pa);
+NTSTATUS FWCfgDmaSend(PVOID ioBase, LONGLONG data_pa, UINT32 control, UINT32 size, FWCfgDmaAccess *da, LONGLONG da_pa);
