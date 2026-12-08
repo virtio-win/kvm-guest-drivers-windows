@@ -15,4 +15,13 @@ Enabling and customizing virtio build features
     <PackOne_DestinationPrefix>..\</PackOne_DestinationPrefix>
     <CopyrightStrings>VioSocketCopyrightStrings</CopyrightStrings>
   </PropertyGroup>
+  <ItemGroup>
+    <!-- Legacy targets include systems that predate running from the Driver Store. -->
+    <Substitution Include="INX_VSTBRIDGE_DIR" Condition="'$(Configuration)'=='Win10 Release' OR '$(Configuration)'=='Win10 Debug'">
+      <ReplaceWith>11</ReplaceWith>
+    </Substitution>
+    <Substitution Include="INX_VSTBRIDGE_DIR" Condition="'$(Configuration)'=='Win11 Release' OR '$(Configuration)'=='Win11 Debug'">
+      <ReplaceWith>13</ReplaceWith>
+    </Substitution>
+  </ItemGroup>
 </Project>
