@@ -53,8 +53,26 @@
 #define VIOSCSI_MS_ADAPTER_INFORM_GUID_INDEX 1
 #define VIOSCSI_MS_PORT_INFORM_GUID_INDEX    2
 #define VIOSCSI_DIAG_GUID_INDEX              3
+#define VIOSCSI_TELEMETRY_GUID_INDEX         4
+
+// Method ids for VIOSCSI_TELEMETRY_GUID_INDEX.
+#define VIOSCSI_TELEMETRY_METHOD_GETCHUNK    1
+#define VIOSCSI_TELEMETRY_METHOD_SETENABLED  2
 
 BOOLEAN IsCrashDumpMode;
+// Statically initialized so it sits in the image's .data with the magic already in place.
+// clang-format off
+VIOSCSI_TELEMETRY_DIRECTORY VioScsiTelemetryDirectory =
+{
+    VIOSCSI_TELEMETRY_DIRECTORY_MAGIC,          // Magic
+    VIOSCSI_TELEMETRY_DIRECTORY_VERSION,        // Version
+    sizeof(PVOID),                              // PointerSize
+    VIOSCSI_MAX_TELEMETRY_ADAPTERS,             // MaxAdapters
+    FIELD_OFFSET(ADAPTER_EXTENSION, Telemetry), // TelemetryOffset
+    0,                                          // Reserved
+    { NULL },                                   // Adapters
+};
+// clang-format on
 
 sp_DRIVER_INITIALIZE DriverEntry;
 HW_INITIALIZE VioScsiHwInitialize;
@@ -168,6 +186,7 @@ GUID VioScsiWmiExtendedInfoGuid = VioScsiWmi_ExtendedInfo_Guid;
 GUID VioScsiWmiAdapterInformationQueryGuid = MS_SM_AdapterInformationQueryGuid;
 GUID VioScsiWmiPortInformationMethodsGuid = MS_SM_PortInformationMethodsGuid;
 GUID VioScsiWmiDiagGuid = VioScsiWmi_Diag_Guid;
+GUID VioScsiWmiTelemetryGuid = VioScsiWmi_Telemetry_Guid;
 
 // clang-format off
 SCSIWMIGUIDREGINFO VioScsiGuidList[] =
@@ -176,6 +195,7 @@ SCSIWMIGUIDREGINFO VioScsiGuidList[] =
    { &VioScsiWmiAdapterInformationQueryGuid, 1, 0 },
    { &VioScsiWmiPortInformationMethodsGuid,  1, 0 },
    { &VioScsiWmiDiagGuid,                    1, 0 },
+   { &VioScsiWmiTelemetryGuid,               1, 0 },
 };
 // clang-format on
 
@@ -352,6 +372,8 @@ VioScsiFindAdapter(IN PVOID DeviceExtension,
     ULONG num_cpus;
     ULONG max_cpus;
     ULONG max_queues;
+    ULONG maxTargets;
+    ULONG budgetTargets;
     UCHAR max_channels;
 
     UNREFERENCED_PARAMETER(HwContext);
@@ -479,6 +501,12 @@ VioScsiFindAdapter(IN PVOID DeviceExtension,
                                  REGISTRY_ACTION_ON_RESET,
                                  FIELD_OFFSET(ADAPTER_EXTENSION, action_on_reset));
 
+    // Boot default; the WMI SetEnabled method can flip telemetry_live at run time.
+    adaptExt->telemetry_live = 1;
+    VioScsiReadRegistryParameter(DeviceExtension,
+                                 REGISTRY_TELEMETRY_ENABLED,
+                                 FIELD_OFFSET(ADAPTER_EXTENSION, telemetry_live));
+
     adaptExt->resp_time = 0;
     VioScsiReadRegistryParameter(DeviceExtension, REGISTRY_RESP_TIME_LIMIT, FIELD_OFFSET(ADAPTER_EXTENSION, resp_time));
 
@@ -536,6 +564,22 @@ VioScsiFindAdapter(IN PVOID DeviceExtension,
         adaptExt->poolAllocationSize += ROUND_TO_CACHE_LINES(sizeof(SRB_EXTENSION));
         adaptExt->poolAllocationSize += ROUND_TO_CACHE_LINES(sizeof(VirtIOSCSIEventNode) * 8);
         adaptExt->poolAllocationSize += ROUND_TO_CACHE_LINES(sizeof(STOR_DPC) * max_queues);
+        // Carved last in VioScsiHwInitialize, once. Only the normal instance gets telemetry, the
+        // crash dump one has no use for it. The block is always allocated so SetEnabled can turn
+        // per-I/O updates on and off at run time without a reload.
+        // Shard per-target counters for the device's real target IDs, within both the
+        // QueueTargetsMax count limit and the total byte budget over all queue slots. IDs at
+        // or above the resulting count keep the live shared accounting; target 0 is always sharded.
+        maxTargets = min((ULONG)adaptExt->scsi_config.max_target + 1, (ULONG)STOR_TELEMETRY_MAX_TARGETS);
+        budgetTargets = (max_queues != 0) ? (STOR_TELEMETRY_QUEUE_TARGET_BUDGET /
+                                             (max_queues * (ULONG)sizeof(TARGET_TELEMETRY)))
+                                          : 1;
+        adaptExt->telemetry_queue_target_count =
+            min(maxTargets, min((ULONG)STOR_TELEMETRY_QUEUE_TARGETS_MAX, max(1u, budgetTargets)));
+        adaptExt->telemetry_queue_capacity = max_queues;
+        adaptExt->poolAllocationSize +=
+            ROUND_TO_CACHE_LINES(STOR_TELEMETRY_SIZE(max_queues, adaptExt->telemetry_queue_target_count));
+        adaptExt->poolAllocationSize += ROUND_TO_CACHE_LINES(sizeof(TELEMETRY_SCAN_SCRATCH));
     }
     if (max_queues + VIRTIO_SCSI_REQUEST_QUEUE_0 > MAX_QUEUES_PER_DEVICE_DEFAULT)
     {
@@ -664,6 +708,127 @@ VioScsiPoolAlloc(IN PVOID DeviceExtension, IN SIZE_T size)
     return NULL;
 }
 
+// clang-format off
+const UCHAR StorTelemetryStatusCodes[STOR_TELEMETRY_STATUS_SLOTS] = {
+    SRB_STATUS_SUCCESS,
+    SRB_STATUS_PENDING,
+    SRB_STATUS_ABORTED,
+    SRB_STATUS_ERROR,
+    SRB_STATUS_BUSY,
+    SRB_STATUS_INVALID_REQUEST,
+    SRB_STATUS_NO_DEVICE,
+    SRB_STATUS_TIMEOUT,
+    SRB_STATUS_SELECTION_TIMEOUT,
+    SRB_STATUS_COMMAND_TIMEOUT,
+    SRB_STATUS_BUS_RESET,
+    SRB_STATUS_DATA_OVERRUN,
+    SRB_STATUS_BAD_SRB_BLOCK_LENGTH,
+    SRB_STATUS_INVALID_LUN,
+    SRB_STATUS_INVALID_TARGET_ID,
+    STOR_TELEMETRY_STATUS_OTHER,
+};
+// clang-format on
+C_ASSERT(RTL_NUMBER_OF(StorTelemetryStatusCodes) == STOR_TELEMETRY_STATUS_SLOTS);
+
+// Carves and initializes the telemetry block from the adapter's pool. Call once, after the
+// other one-time carves (see VioScsiHwInitialize). Leaves Telemetry NULL if there is no room.
+static VOID TelemetryInit(IN PADAPTER_EXTENSION adaptExt)
+{
+    PSTOR_TELEMETRY telemetry;
+    ULONG capacity = adaptExt->telemetry_queue_capacity;
+    ULONG queueTargetCount = adaptExt->telemetry_queue_target_count;
+    ULONG index;
+
+    // The scan scratch first: without it a read could not refresh the per-target view, so a
+    // failure here leaves telemetry off entirely rather than half working.
+    adaptExt->TelemetryScanScratch = (PTELEMETRY_SCAN_SCRATCH)VioScsiPoolAlloc(adaptExt,
+                                                                               sizeof(TELEMETRY_SCAN_SCRATCH));
+    if (adaptExt->TelemetryScanScratch == NULL)
+    {
+        RhelDbgPrint(TRACE_LEVEL_ERROR,
+                     " Telemetry unavailable, cannot allocate %lu bytes of scan scratch\n",
+                     (ULONG)sizeof(TELEMETRY_SCAN_SCRATCH));
+        return;
+    }
+
+    telemetry = (PSTOR_TELEMETRY)VioScsiPoolAlloc(adaptExt, STOR_TELEMETRY_SIZE(capacity, queueTargetCount));
+    if (telemetry == NULL)
+    {
+        RhelDbgPrint(TRACE_LEVEL_ERROR,
+                     " Telemetry unavailable, cannot allocate %lu bytes\n",
+                     STOR_TELEMETRY_SIZE(capacity, queueTargetCount));
+        return;
+    }
+
+    // VioScsiPoolAlloc zeroed the block.
+    telemetry->Magic = STOR_TELEMETRY_MAGIC;
+    telemetry->Version = STOR_TELEMETRY_VERSION;
+    telemetry->HeaderSize = (ULONG)FIELD_OFFSET(STOR_TELEMETRY, Queues);
+    telemetry->QueueSize = (ULONG)sizeof(QUEUE_TELEMETRY);
+    telemetry->QueueCapacity = capacity;
+    telemetry->TargetSize = (ULONG)sizeof(TARGET_TELEMETRY);
+    telemetry->TargetCount = STOR_TELEMETRY_MAX_TARGETS;
+    telemetry->TargetsOffset = STOR_TELEMETRY_TARGETS_OFFSET(capacity, queueTargetCount);
+    telemetry->LatencyBuckets = STOR_TELEMETRY_HISTOGRAM_BUCKETS;
+    telemetry->StatusSlots = STOR_TELEMETRY_STATUS_SLOTS;
+    telemetry->QueueTargetSize = (ULONG)sizeof(QUEUE_TARGET_TELEMETRY);
+    telemetry->QueueTargetCount = queueTargetCount;
+    telemetry->QueueTargetsOffset = STOR_TELEMETRY_QUEUE_TARGETS_OFFSET(capacity);
+    telemetry->Reserved2 = 0;
+    RtlCopyMemory(telemetry->StatusCodes, StorTelemetryStatusCodes, sizeof(telemetry->StatusCodes));
+    ASSERT(telemetry->TargetsOffset % sizeof(ULONG64) == 0);
+    ASSERT(telemetry->QueueTargetsOffset % sizeof(ULONG64) == 0);
+    for (index = 0; index < STOR_TELEMETRY_MAX_TARGETS; ++index)
+    {
+        StorPerfTarget(telemetry, index)->TargetId = index;
+    }
+    // Each entry's TargetId is its index within the queue's shard, so a dump reader can identify
+    // entries without knowing the table geometry.
+    for (index = 0; index < capacity * queueTargetCount; ++index)
+    {
+        ((PQUEUE_TARGET_TELEMETRY)((PUCHAR)telemetry + telemetry->QueueTargetsOffset))[index].TargetId =
+            index % queueTargetCount;
+    }
+    adaptExt->Telemetry = telemetry;
+}
+
+static VOID TelemetryRegisterAdapter(IN PADAPTER_EXTENSION adaptExt)
+{
+    ULONG i;
+
+    if (adaptExt->dump_mode || adaptExt->Telemetry == NULL)
+    {
+        return;
+    }
+    for (i = 0; i < VIOSCSI_MAX_TELEMETRY_ADAPTERS; ++i)
+    {
+        if (VioScsiTelemetryDirectory.Adapters[i] == adaptExt)
+        {
+            return;
+        }
+    }
+    for (i = 0; i < VIOSCSI_MAX_TELEMETRY_ADAPTERS; ++i)
+    {
+        if (InterlockedCompareExchangePointer((PVOID volatile *)&VioScsiTelemetryDirectory.Adapters[i],
+                                              adaptExt,
+                                              NULL) == NULL)
+        {
+            return;
+        }
+    }
+    RhelDbgPrint(TRACE_LEVEL_WARNING, " No free telemetry slot for adapter 0x%p\n", adaptExt);
+}
+
+static VOID TelemetryDeregisterAdapter(IN PADAPTER_EXTENSION adaptExt)
+{
+    ULONG i;
+
+    for (i = 0; i < VIOSCSI_MAX_TELEMETRY_ADAPTERS; ++i)
+    {
+        InterlockedCompareExchangePointer((PVOID volatile *)&VioScsiTelemetryDirectory.Adapters[i], NULL, adaptExt);
+    }
+}
+
 BOOLEAN
 VioScsiHwInitialize(IN PVOID DeviceExtension)
 {
@@ -746,6 +911,43 @@ VioScsiHwInitialize(IN PVOID DeviceExtension)
             adaptExt->tmf_cmd.SrbExtension = (PSRB_EXTENSION)VioScsiPoolAlloc(DeviceExtension, sizeof(SRB_EXTENSION));
             adaptExt->events = (PVirtIOSCSIEventNode)VioScsiPoolAlloc(DeviceExtension, sizeof(VirtIOSCSIEventNode) * 8);
             adaptExt->dpc = (PSTOR_DPC)VioScsiPoolAlloc(DeviceExtension, sizeof(STOR_DPC) * adaptExt->num_queues);
+            // Carved after everything above and only here: the virtqueue heaps are re-carved from
+            // poolOffset 0 on every HwInitialize, so this block must sit past them, and being
+            // allocated once its counters survive ScsiRestartAdapter.
+            TelemetryInit(adaptExt);
+        }
+    }
+
+    // num_queues is final here (FindAdapter's value may have been adjusted to the granted MSI-X
+    // vectors above), and HwInitialize also runs on restart, so publish it to telemetry now.
+    // The table may hold fewer queues than num_queues, hence the min().
+    if (adaptExt->Telemetry != NULL)
+    {
+        adaptExt->Telemetry->QueueCount = min((ULONG)adaptExt->num_queues, adaptExt->Telemetry->QueueCapacity);
+        for (index = 0; index < adaptExt->Telemetry->QueueCount; ++index)
+        {
+            StorPerfSyncInFlight(StorPerfQueue(adaptExt->Telemetry, index), &adaptExt->processing_srbs[index]);
+        }
+        // The lists were just emptied, so no request is in flight for any target either.
+        for (index = 0; index < STOR_TELEMETRY_MAX_TARGETS; ++index)
+        {
+            PTARGET_TELEMETRY target = StorPerfTarget(adaptExt->Telemetry, index);
+
+            target->InFlightCount = 0;
+            target->OldestInFlightTime = 0;
+        }
+        // Same for the per-queue shards. Only the in-flight state is cleared: the cumulative
+        // counters survive an adapter restart by design.
+        {
+            PQUEUE_TARGET_TELEMETRY queueTargets =
+                (PQUEUE_TARGET_TELEMETRY)((PUCHAR)adaptExt->Telemetry + adaptExt->Telemetry->QueueTargetsOffset);
+            ULONG queueTargetEntries =
+                adaptExt->Telemetry->QueueCapacity * adaptExt->Telemetry->QueueTargetCount;
+
+            for (index = 0; index < queueTargetEntries; ++index)
+            {
+                queueTargets[index].InFlightCount = 0;
+            }
         }
     }
 
@@ -839,6 +1041,11 @@ VioScsiHwInitialize(IN PVOID DeviceExtension)
             return FALSE;
         }
     }
+
+    // Registered here rather than in FindAdapter: HwInitialize runs on both initial start
+    // and ScsiRestartAdapter, and only after FindAdapter succeeded, so a failed FindAdapter
+    // never leaves a dangling entry. ScsiStopAdapter removes it again.
+    TelemetryRegisterAdapter(adaptExt);
 
     virtio_device_ready(&adaptExt->vdev);
     EXIT_FN();
@@ -1224,6 +1431,7 @@ VioScsiAdapterControl(IN PVOID DeviceExtension, IN SCSI_ADAPTER_CONTROL_TYPE Con
         case ScsiStopAdapter:
             {
                 RhelDbgPrint(TRACE_LEVEL_VERBOSE, " ScsiStopAdapter\n");
+                TelemetryDeregisterAdapter(adaptExt);
                 ShutDown(DeviceExtension);
                 if (adaptExt->pmsg_affinity != NULL)
                 {
@@ -1271,6 +1479,7 @@ VioScsiUnitControl(IN PVOID DeviceExtension, IN SCSI_UNIT_CONTROL_TYPE ControlTy
     PADAPTER_EXTENSION adaptExt;
     SCSI_UNIT_CONTROL_STATUS Status = ScsiUnitControlUnsuccessful;
     BOOLEAN SupportedControlTypes[ScsiUnitControlMax] = {FALSE};
+    BOOLEAN telemetryActive;
 
     ENTER_FN();
     adaptExt = (PADAPTER_EXTENSION)DeviceExtension;
@@ -1308,6 +1517,8 @@ VioScsiUnitControl(IN PVOID DeviceExtension, IN SCSI_UNIT_CONTROL_TYPE ControlTy
                 QueuNum = index + VIRTIO_SCSI_REQUEST_QUEUE_0;
                 MsgId = QUEUE_TO_MESSAGE(QueuNum);
                 VioScsiVQLock(DeviceExtension, MsgId, &LockHandle, FALSE);
+                // Snapshot under the queue lock so this matches TelemetryResyncInFlight.
+                telemetryActive = TelemetryActive(adaptExt);
                 if (!IsListEmpty(&element->srb_list))
                 {
                     PLIST_ENTRY entry = element->srb_list.Flink;
@@ -1321,6 +1532,10 @@ VioScsiUnitControl(IN PVOID DeviceExtension, IN SCSI_UNIT_CONTROL_TYPE ControlTy
                         {
                             SRB_SET_SRB_STATUS(currSrb, SRB_STATUS_NO_DEVICE);
                             SRB_SET_DATA_TRANSFER_LENGTH(currSrb, 0);
+                            currSrbExt->SubmitTime = 0; // not a device completion, keep it out of latency stats
+                            StorPerfTargetRemoved(adaptExt->Telemetry,
+                                                  currSrbExt->QueueIndex,
+                                                  currSrbExt); // before the SRB is handed back
                             CompleteRequest(DeviceExtension, (PSRB_TYPE)currSrb);
                             RhelDbgPrint(TRACE_LEVEL_INFORMATION,
                                          " Complete pending I/Os on Path %d Target %d Lun %d \n",
@@ -1329,6 +1544,10 @@ VioScsiUnitControl(IN PVOID DeviceExtension, IN SCSI_UNIT_CONTROL_TYPE ControlTy
                                          SRB_LUN(currSrb));
                             RemoveEntryList(entry);
                             element->srb_cnt--;
+                            if (telemetryActive)
+                            {
+                                StorPerfSyncInFlight(StorPerfQueue(adaptExt->Telemetry, index), element);
+                            }
                         }
                         entry = next;
                     }
@@ -1361,11 +1580,14 @@ VioScsiBuildIo(IN PVOID DeviceExtension, IN PSCSI_REQUEST_BLOCK Srb)
     UCHAR Channel;
     UCHAR Target;
     UCHAR Lun;
+    BOOLEAN telemetryActive;
 
     ENTER_FN_SRB();
     cdb = SRB_CDB(Srb);
     srbExt = SRB_EXTENSION(Srb);
     adaptExt = (PADAPTER_EXTENSION)DeviceExtension;
+    // Not under a queue lock: a concurrent SetEnabled is inherently approximate for this SRB.
+    telemetryActive = TelemetryActive(adaptExt);
     Channel = SRB_PATH_ID(Srb);
     Target = SRB_TARGET_ID(Srb);
     Lun = SRB_LUN(Srb);
@@ -1387,6 +1609,28 @@ VioScsiBuildIo(IN PVOID DeviceExtension, IN PSCSI_REQUEST_BLOCK Srb)
                          Target,
                          Lun);
         }
+
+        // These never reach the SRB extension or CompleteRequest, so count them here (only I/O:
+        // other SRB functions don't address a target). A target ID the device doesn't have goes in
+        // an adapter-wide counter since it isn't a real target; anything else is a refusal for a
+        // target that exists.
+        if (SRB_FUNCTION(Srb) == SRB_FUNCTION_EXECUTE_SCSI && telemetryActive)
+        {
+            if (Target > adaptExt->scsi_config.max_target)
+            {
+                InterlockedIncrement64((PLONG64)&adaptExt->Telemetry->OutOfRangeTargetCount);
+            }
+            else
+            {
+                // No queue is assigned yet at BuildIo time, so shard this on queue 0.
+                PTARGET_TELEMETRY target = StorPerfTargetForIo(adaptExt->Telemetry, 0, Target);
+
+                if (target != NULL)
+                {
+                    InterlockedIncrement64((PLONG64)&target->NoDeviceCount);
+                }
+            }
+        }
         SRB_SET_SRB_STATUS(Srb, SRB_STATUS_NO_DEVICE);
         SRB_SET_DATA_TRANSFER_LENGTH(Srb, 0);
         StorPortNotification(RequestComplete, DeviceExtension, Srb);
@@ -1397,6 +1641,7 @@ VioScsiBuildIo(IN PVOID DeviceExtension, IN PSCSI_REQUEST_BLOCK Srb)
 
     RtlZeroMemory(srbExt, sizeof(*srbExt));
     srbExt->Srb = Srb;
+    srbExt->TargetId = Target;
     srbExt->psgl = srbExt->vio_sg;
     srbExt->pdesc = srbExt->desc_alias;
 
@@ -1456,7 +1701,17 @@ VioScsiBuildIo(IN PVOID DeviceExtension, IN PSCSI_REQUEST_BLOCK Srb)
     }
     srbExt->in = sgElement - srbExt->out;
 
-    if (adaptExt->resp_time)
+    // The SRB extension is reused: clear what a previous request left so a request that never
+    // reaches the virtqueue isn't treated as submitted (see RecordIoCompletionStats).
+    srbExt->time = 0;
+    srbExt->SubmitTime = 0;
+    // Only stamped when someone uses it, to keep the QPC call off the path while telemetry is off.
+    // So a request built while telemetry is off and resp_time is unset completes without
+    // RecordIoCompletionStats even if SetEnabled(1) ran in between (no read/write or status counts
+    // for it), and one built while telemetry is on is not counted if it completes after
+    // SetEnabled(0). In-flight accounting is still repaired by TelemetryResyncInFlight. The gap is
+    // limited to requests straddling an enable or disable.
+    if (telemetryActive || adaptExt->resp_time)
     {
         LARGE_INTEGER counter = {0};
         ULONG status = STOR_STATUS_SUCCESS;
@@ -1508,6 +1763,7 @@ VOID ProcessQueue(IN PVOID DeviceExtension, IN ULONG MessageID, IN BOOLEAN isr)
     STOR_LOCK_HANDLE queueLock = {0};
     struct virtqueue *vq;
     PSRB_EXTENSION srbExt = NULL;
+    BOOLEAN telemetryActive;
 
     ENTER_FN();
 
@@ -1520,6 +1776,9 @@ VOID ProcessQueue(IN PVOID DeviceExtension, IN ULONG MessageID, IN BOOLEAN isr)
     vq = adaptExt->vq[index];
 
     VioScsiVQLock(DeviceExtension, MessageID, &queueLock, isr);
+
+    // Snapshot under the queue lock so this matches the state TelemetryResyncInFlight sees.
+    telemetryActive = TelemetryActive(adaptExt);
 
     do
     {
@@ -1537,6 +1796,12 @@ VOID ProcessQueue(IN PVOID DeviceExtension, IN ULONG MessageID, IN BOOLEAN isr)
                     RemoveEntryList(le);
                     bFound = TRUE;
                     element->srb_cnt--;
+                    if (telemetryActive)
+                    {
+                        StorPerfSyncInFlight(StorPerfQueue(adaptExt->Telemetry, index - VIRTIO_SCSI_REQUEST_QUEUE_0),
+                                             element);
+                    }
+                    StorPerfTargetRemoved(adaptExt->Telemetry, srbExt->QueueIndex, srbExt);
                     break;
                 }
             }
@@ -1575,6 +1840,7 @@ VOID CompletePendingRequestsOnReset(IN PVOID DeviceExtension)
     PADAPTER_EXTENSION adaptExt;
     ULONG QueueNum;
     ULONG MsgId;
+    BOOLEAN telemetryActive;
 
     adaptExt = (PADAPTER_EXTENSION)DeviceExtension;
 
@@ -1593,6 +1859,8 @@ VOID CompletePendingRequestsOnReset(IN PVOID DeviceExtension)
             QueueNum = index + VIRTIO_SCSI_REQUEST_QUEUE_0;
             MsgId = QUEUE_TO_MESSAGE(QueueNum);
             VioScsiVQLock(DeviceExtension, MsgId, &LockHandle, FALSE);
+            // Snapshot under the queue lock so this matches TelemetryResyncInFlight.
+            telemetryActive = TelemetryActive(adaptExt);
             while (!IsListEmpty(&element->srb_list))
             {
                 PLIST_ENTRY entry = RemoveHeadList(&element->srb_list);
@@ -1600,10 +1868,12 @@ VOID CompletePendingRequestsOnReset(IN PVOID DeviceExtension)
                 {
                     PSRB_EXTENSION currSrbExt = CONTAINING_RECORD(entry, SRB_EXTENSION, list_entry);
                     PSCSI_REQUEST_BLOCK currSrb = currSrbExt->Srb;
+                    StorPerfTargetRemoved(adaptExt->Telemetry, currSrbExt->QueueIndex, currSrbExt);
                     if (currSrb)
                     {
                         SRB_SET_SRB_STATUS(currSrb, SRB_STATUS_BUS_RESET);
                         SRB_SET_DATA_TRANSFER_LENGTH(currSrb, 0);
+                        currSrbExt->SubmitTime = 0; // not a device completion, keep it out of latency stats
                         CompleteRequest(DeviceExtension, (PSRB_TYPE)currSrb);
                         element->srb_cnt--;
                         InterlockedIncrement64(&adaptExt->diagCounters.srbs_completed_on_reset);
@@ -1613,6 +1883,10 @@ VOID CompletePendingRequestsOnReset(IN PVOID DeviceExtension)
             if (element->srb_cnt)
             {
                 element->srb_cnt = 0;
+            }
+            if (telemetryActive)
+            {
+                StorPerfSyncInFlight(StorPerfQueue(adaptExt->Telemetry, index), element);
             }
             VioScsiVQUnlock(DeviceExtension, MsgId, &LockHandle, FALSE);
         }
@@ -1690,14 +1964,30 @@ VioScsiProcessPnP(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
     return SrbStatus;
 }
 
+// Attributes a device/LUN reset to the target it was addressed to. Bus resets have no target.
+static VOID RecordTargetReset(IN PADAPTER_EXTENSION adaptExt, IN PSRB_TYPE Srb, IN BOOLEAN LogicalUnit)
+{
+    PTARGET_TELEMETRY target = StorPerfTarget(adaptExt->Telemetry, SRB_TARGET_ID(Srb));
+
+    if (target == NULL)
+    {
+        return;
+    }
+    InterlockedIncrement64((PLONG64)(LogicalUnit ? &target->LogicalUnitResetCount : &target->DeviceResetCount));
+    InterlockedExchange64((PLONG64)&target->LastResetTime, (LONG64)StorPerfInterruptTime(adaptExt));
+}
+
 BOOLEAN
 FORCEINLINE
 PreProcessRequest(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
 {
     PADAPTER_EXTENSION adaptExt;
+    BOOLEAN telemetryActive;
 
     ENTER_FN_SRB();
     adaptExt = (PADAPTER_EXTENSION)DeviceExtension;
+    // Not under a queue lock: a concurrent SetEnabled is inherently approximate here.
+    telemetryActive = TelemetryActive(adaptExt);
 
     switch (SRB_FUNCTION(Srb))
     {
@@ -1718,13 +2008,70 @@ PreProcessRequest(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
                          SRB_TARGET_ID(Srb),
                          SRB_LUN(Srb),
                          Srb);
+
+            if (telemetryActive)
+            {
+                switch (SRB_FUNCTION(Srb))
+                {
+                    case SRB_FUNCTION_RESET_BUS:
+                        InterlockedIncrement64((PLONG64)&adaptExt->Telemetry->BusResetCount);
+                        break;
+                    case SRB_FUNCTION_RESET_DEVICE:
+                        InterlockedIncrement64((PLONG64)&adaptExt->Telemetry->DeviceResetCount);
+                        RecordTargetReset(adaptExt, Srb, FALSE);
+                        break;
+                    case SRB_FUNCTION_RESET_LOGICAL_UNIT:
+                        InterlockedIncrement64((PLONG64)&adaptExt->Telemetry->LogicalUnitResetCount);
+                        RecordTargetReset(adaptExt, Srb, TRUE);
+                        break;
+                }
+                InterlockedExchange64((PLONG64)&adaptExt->Telemetry->LastResetTime,
+                                      (LONG64)StorPerfInterruptTime(adaptExt));
+            }
+
             switch (adaptExt->action_on_reset)
             {
                 case VioscsiResetCompleteRequests:
+                {
+                    LARGE_INTEGER resetStart = {0};
+                    LARGE_INTEGER resetEnd = {0};
+                    LARGE_INTEGER freq = {0};
+                    ULONG qpcStatus;
+                    ULONG qpcEndStatus;
+
                     RhelDbgPrint(TRACE_LEVEL_INFORMATION, " Completing all pending SRBs\n");
+                    qpcStatus = StorPortQueryPerformanceCounter(DeviceExtension, &freq, &resetStart);
+                    if (qpcStatus != STOR_STATUS_SUCCESS)
+                    {
+                        RhelDbgPrint(TRACE_LEVEL_ERROR,
+                                     "StorPortQueryPerformanceCounter failed with status 0x%lx, reset duration will not be recorded\n",
+                                     qpcStatus);
+                    }
                     CompletePendingRequestsOnReset(DeviceExtension);
+                    if (qpcStatus == STOR_STATUS_SUCCESS && freq.QuadPart != 0)
+                    {
+                        qpcEndStatus = StorPortQueryPerformanceCounter(DeviceExtension, NULL, &resetEnd);
+                        if (qpcEndStatus == STOR_STATUS_SUCCESS)
+                        {
+                            ULONG64 durationUs =
+                                (ULONG64)(((resetEnd.QuadPart - resetStart.QuadPart) * 1000000) / freq.QuadPart);
+                            if (telemetryActive)
+                            {
+                                adaptExt->Telemetry->LastResetDurationUs = durationUs;
+                                StorPerfUpdateMax(&adaptExt->Telemetry->MaxResetDurationUs, durationUs);
+                            }
+                        }
+                        else
+                        {
+                            RhelDbgPrint(TRACE_LEVEL_ERROR,
+                                         "StorPortQueryPerformanceCounter failed with status 0x%lx, reset duration will not "
+                                         "be recorded\n",
+                                         qpcEndStatus);
+                        }
+                    }
                     SRB_SET_SRB_STATUS(Srb, SRB_STATUS_SUCCESS);
                     return TRUE;
+                }
                 case VioscsiResetDoNothing:
                     RhelDbgPrint(TRACE_LEVEL_INFORMATION, " Doing nothing with all pending SRBs\n");
                     SRB_SET_SRB_STATUS(Srb, SRB_STATUS_SUCCESS);
@@ -1795,6 +2142,210 @@ VOID PostProcessRequest(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
     EXIT_FN_SRB();
 }
 
+// Per-target counterpart of the queue accounting in RecordIoCompletionStats, which calls it once
+// the SRB is known to be an I/O request. The same SubmitTime rule applies: only requests that
+// were actually queued to the device feed latency, slow-request and last-completion state.
+static VOID RecordTargetCompletionStats(IN PADAPTER_EXTENSION adaptExt,
+                                        IN PSRB_TYPE Srb,
+                                        IN PSRB_EXTENSION srbExt,
+                                        IN UCHAR SrbStatus,
+                                        IN ULONGLONG ElapsedUs)
+{
+    PTARGET_TELEMETRY target =
+        StorPerfTargetForIo(adaptExt->Telemetry, srbExt->QueueIndex, srbExt->TargetId);
+    PCDB cdb;
+    ULONG dataLen;
+
+    if (target == NULL)
+    {
+        return;
+    }
+
+    if (srbExt->SubmitTime != 0)
+    {
+        ULONGLONG now = StorPerfInterruptTime(adaptExt);
+
+        InterlockedIncrement64((PLONG64)&target->LatencyCount);
+        InterlockedExchangeAdd64((PLONG64)&target->LatencySumUs, (LONG64)ElapsedUs);
+        if (StorPerfUpdateMax(&target->MaxLatencyUs, ElapsedUs))
+        {
+            InterlockedExchange64((PLONG64)&target->MaxLatencyTime, (LONG64)now);
+        }
+        InterlockedExchange64((PLONG64)&target->LastCompletionTime, (LONG64)now);
+        if (ElapsedUs > STOR_TELEMETRY_SLOW_1S_US)
+        {
+            InterlockedIncrement64((PLONG64)&target->Slow1sCount);
+            if (ElapsedUs > STOR_TELEMETRY_SLOW_5S_US)
+            {
+                InterlockedIncrement64((PLONG64)&target->Slow5sCount);
+                if (ElapsedUs > STOR_TELEMETRY_SLOW_30S_US)
+                {
+                    InterlockedIncrement64((PLONG64)&target->Slow30sCount);
+                }
+            }
+        }
+    }
+
+    switch (SrbStatus)
+    {
+        case SRB_STATUS_BUSY:
+            InterlockedIncrement64((PLONG64)&target->BusyCount);
+            break;
+        case SRB_STATUS_ABORTED:
+        case SRB_STATUS_BUS_RESET:
+            InterlockedIncrement64((PLONG64)&target->AbortedCount);
+            break;
+        case SRB_STATUS_NO_DEVICE:
+            InterlockedIncrement64((PLONG64)&target->NoDeviceCount);
+            break;
+        case SRB_STATUS_INVALID_TARGET_ID:
+            InterlockedIncrement64((PLONG64)&target->InvalidTargetCount);
+            break;
+        case SRB_STATUS_ERROR:
+            InterlockedIncrement64((PLONG64)&target->ErrorCount);
+            break;
+        default:
+            break;
+    }
+
+    dataLen = SRB_DATA_TRANSFER_LENGTH(Srb);
+    cdb = SRB_CDB(Srb);
+    if (!cdb)
+    {
+        InterlockedIncrement64((PLONG64)&target->OtherCount);
+        return;
+    }
+
+    switch (cdb->CDB6GENERIC.OperationCode)
+    {
+        case SCSIOP_READ6:
+        case SCSIOP_READ:
+        case SCSIOP_READ12:
+        case SCSIOP_READ16:
+            InterlockedIncrement64((PLONG64)&target->ReadCount);
+            InterlockedExchangeAdd64((PLONG64)&target->ReadBytes, dataLen);
+            break;
+        case SCSIOP_WRITE6:
+        case SCSIOP_WRITE:
+        case SCSIOP_WRITE12:
+        case SCSIOP_WRITE16:
+        case SCSIOP_WRITE_VERIFY:
+        case SCSIOP_WRITE_VERIFY12:
+        case SCSIOP_WRITE_VERIFY16:
+            InterlockedIncrement64((PLONG64)&target->WriteCount);
+            InterlockedExchangeAdd64((PLONG64)&target->WriteBytes, dataLen);
+            break;
+        default:
+            InterlockedIncrement64((PLONG64)&target->OtherCount);
+            break;
+    }
+}
+
+VOID
+FORCEINLINE
+RecordIoCompletionStats(IN PADAPTER_EXTENSION adaptExt, IN PSRB_TYPE Srb, IN PSRB_EXTENSION srbExt, IN ULONGLONG ElapsedUs)
+{
+    PQUEUE_TELEMETRY queueStats;
+    PCDB cdb;
+    ULONG dataLen;
+    UCHAR maskedStatus;
+    ULONG bucket;
+    ULONGLONG now;
+
+    if (SRB_FUNCTION(Srb) != SRB_FUNCTION_EXECUTE_SCSI || srbExt->QueueIndex >= adaptExt->num_queues)
+    {
+        return;
+    }
+
+    maskedStatus = SrbGetSrbStatus(Srb) & ~(SRB_STATUS_QUEUE_FROZEN | SRB_STATUS_AUTOSENSE_VALID);
+    queueStats = StorPerfQueue(adaptExt->Telemetry, srbExt->QueueIndex);
+    if (queueStats == NULL)
+    {
+        // A queue past QueueCapacity has no row, but an unsharded target's shared entry still
+        // takes the completion (RecordTargetCompletionStats skips sharded IDs here).
+        RecordTargetCompletionStats(adaptExt, Srb, srbExt, maskedStatus, ElapsedUs);
+        return;
+    }
+    dataLen = SRB_DATA_TRANSFER_LENGTH(Srb);
+
+    // Latency, slow-request and last-completion state describe the device, so only requests that
+    // were actually queued to the virtqueue (SubmitTime set by SendSRB) feed them. Completions
+    // made without the device (queue full -> BUSY, bRemoved, reset, surprise removal) would
+    // otherwise refresh LastCompletionTime and hide a real stall. The read/write counters and
+    // status histogram below still count every completion: they record what the initiator was
+    // told, and the BUSY/BUS_RESET/NO_DEVICE slots are useful there.
+    // The latency clock (srbExt->time, stamped in BuildIo) starts earlier than SubmitTime
+    // (stamped after virtqueue_add_buf), so an oldest-in-flight age can be slightly smaller
+    // than the latency of a slow request.
+    if (srbExt->SubmitTime != 0)
+    {
+        bucket = StorPerfLatencyBucket(ElapsedUs);
+        InterlockedIncrement64((PLONG64)&queueStats->Latency.Buckets[bucket]);
+        InterlockedIncrement64((PLONG64)&queueStats->Latency.Count);
+        InterlockedExchangeAdd64((PLONG64)&queueStats->Latency.SumUs, (LONG64)ElapsedUs);
+        StorPerfUpdateMin(&queueStats->Latency.MinUs, ElapsedUs);
+        now = StorPerfInterruptTime(adaptExt);
+        if (StorPerfUpdateMax(&queueStats->Latency.MaxUs, ElapsedUs))
+        {
+            InterlockedExchange64((PLONG64)&queueStats->MaxLatencyTime, (LONG64)now);
+        }
+        InterlockedExchange64((PLONG64)&queueStats->LastCompletionTime, (LONG64)now);
+        if (ElapsedUs > STOR_TELEMETRY_SLOW_1S_US)
+        {
+            InterlockedIncrement64((PLONG64)&queueStats->Slow1sCount);
+            if (ElapsedUs > STOR_TELEMETRY_SLOW_5S_US)
+            {
+                InterlockedIncrement64((PLONG64)&queueStats->Slow5sCount);
+                if (ElapsedUs > STOR_TELEMETRY_SLOW_30S_US)
+                {
+                    InterlockedIncrement64((PLONG64)&queueStats->Slow30sCount);
+                }
+            }
+        }
+    }
+
+    InterlockedIncrement64((PLONG64)&queueStats->StatusHistogram[StorPerfStatusSlot(maskedStatus)]);
+    RecordTargetCompletionStats(adaptExt, Srb, srbExt, maskedStatus, ElapsedUs);
+
+    cdb = SRB_CDB(Srb);
+    if (!cdb)
+    {
+        InterlockedIncrement64((PLONG64)&queueStats->OtherCount);
+        return;
+    }
+
+    switch (cdb->CDB6GENERIC.OperationCode)
+    {
+        case SCSIOP_READ6:
+        case SCSIOP_READ:
+        case SCSIOP_READ12:
+        case SCSIOP_READ16:
+            InterlockedIncrement64((PLONG64)&queueStats->ReadCount);
+            InterlockedExchangeAdd64((PLONG64)&queueStats->ReadBytes, dataLen);
+            break;
+        case SCSIOP_WRITE6:
+        case SCSIOP_WRITE:
+        case SCSIOP_WRITE12:
+        case SCSIOP_WRITE16:
+        case SCSIOP_WRITE_VERIFY:
+        case SCSIOP_WRITE_VERIFY12:
+        case SCSIOP_WRITE_VERIFY16:
+            InterlockedIncrement64((PLONG64)&queueStats->WriteCount);
+            InterlockedExchangeAdd64((PLONG64)&queueStats->WriteBytes, dataLen);
+            break;
+        case SCSIOP_SYNCHRONIZE_CACHE:
+        case SCSIOP_SYNCHRONIZE_CACHE16:
+            InterlockedIncrement64((PLONG64)&queueStats->FlushCount);
+            break;
+        case SCSIOP_UNMAP:
+            InterlockedIncrement64((PLONG64)&queueStats->UnmapCount);
+            break;
+        default:
+            InterlockedIncrement64((PLONG64)&queueStats->OtherCount);
+            break;
+    }
+}
+
 VOID CompleteRequest(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
 {
     PADAPTER_EXTENSION adaptExt = NULL;
@@ -1804,18 +2355,25 @@ VOID CompleteRequest(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
     adaptExt = (PADAPTER_EXTENSION)DeviceExtension;
     PostProcessRequest(DeviceExtension, Srb);
 
-    if (adaptExt->resp_time)
+    srbExt = SRB_EXTENSION(Srb);
+    if (srbExt->time != 0)
     {
-        srbExt = SRB_EXTENSION(Srb);
-        if (srbExt->time != 0)
-        {
-            LARGE_INTEGER counter = {0};
-            LARGE_INTEGER freq = {0};
-            ULONG status = StorPortQueryPerformanceCounter(DeviceExtension, &freq, &counter);
+        LARGE_INTEGER counter = {0};
+        LARGE_INTEGER freq = {0};
+        ULONG status = StorPortQueryPerformanceCounter(DeviceExtension, &freq, &counter);
 
-            if (status == STOR_STATUS_SUCCESS)
+        if (status == STOR_STATUS_SUCCESS && freq.QuadPart != 0)
+        {
+            ULONGLONG elapsed_us = ((counter.QuadPart - srbExt->time) * 1000000) / freq.QuadPart;
+            ULONGLONG time_msec = elapsed_us / 1000;
+
+            if (TelemetryActive(adaptExt))
             {
-                ULONGLONG time_msec = ((counter.QuadPart - srbExt->time) * 1000) / freq.QuadPart;
+                RecordIoCompletionStats(adaptExt, Srb, srbExt, elapsed_us);
+            }
+
+            if (adaptExt->resp_time)
+            {
                 RhelDbgPrint(TRACE_LEVEL_INFORMATION,
                              "time_msec %I64d Start %llu End %llu Freq %llu\n",
                              time_msec,
@@ -1847,13 +2405,13 @@ VOID CompleteRequest(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
                     }
                 }
             }
-            else
-            {
-                RhelDbgPrint(TRACE_LEVEL_ERROR,
-                             "SRB 0x%p StorPortQueryPerformanceCounter failed with status  0x%lx\n",
-                             Srb,
-                             status);
-            }
+        }
+        else
+        {
+            RhelDbgPrint(TRACE_LEVEL_ERROR,
+                         "SRB 0x%p StorPortQueryPerformanceCounter failed with status  0x%lx\n",
+                         Srb,
+                         status);
         }
     }
     StorPortNotification(RequestComplete, DeviceExtension, Srb);
@@ -1977,6 +2535,262 @@ VOID VioScsiWmiSrb(IN PVOID DeviceExtension, IN OUT PSRB_TYPE Srb)
     }
 
     EXIT_FN_SRB();
+}
+
+// Rebuilds the in-flight counters after SetEnabled turns per-I/O telemetry back on. Requests
+// submitted while it was off were not counted, yet their removal must pair with a count
+// (TelemetryCounted), so recount from the request lists. Each queue is recounted under its own
+// lock, the one the I/O path holds when it changes the list, so the counts are exact and
+// concurrent resyncs serialize per queue. Cumulative counters are not touched.
+//
+// Unsharded target IDs have no per-queue row to reset, so their shared live count is only topped
+// up with requests not counted yet (TelemetryCounted == 0).
+static VOID TelemetryResyncInFlight(IN PADAPTER_EXTENSION adaptExt)
+{
+    PSTOR_TELEMETRY telemetry = adaptExt->Telemetry;
+    ULONG queueCount;
+    ULONG queueTargetCount;
+    ULONG index;
+    ULONG target;
+
+    if (telemetry == NULL)
+    {
+        return;
+    }
+    queueCount = min((ULONG)adaptExt->num_queues, telemetry->QueueCapacity);
+    queueTargetCount = telemetry->QueueTargetCount;
+
+    // Retired queue rows: no I/O can touch these, so they need no lock.
+    for (index = queueCount; index < telemetry->QueueCapacity; index++)
+    {
+        PQUEUE_TARGET_TELEMETRY queueTargets =
+            (PQUEUE_TARGET_TELEMETRY)((PUCHAR)telemetry + telemetry->QueueTargetsOffset) +
+            index * queueTargetCount;
+
+        for (target = 0; target < queueTargetCount; target++)
+        {
+            queueTargets[target].InFlightCount = 0;
+        }
+    }
+
+    for (index = 0; index < adaptExt->num_queues; index++)
+    {
+        PREQUEST_LIST element = &adaptExt->processing_srbs[index];
+        STOR_LOCK_HANDLE lockHandle = {0};
+        ULONG msgId = QUEUE_TO_MESSAGE(index + VIRTIO_SCSI_REQUEST_QUEUE_0);
+        PLIST_ENTRY entry;
+
+        VioScsiVQLock(adaptExt, msgId, &lockHandle, FALSE);
+
+        for (target = 0; target < queueTargetCount; target++)
+        {
+            PQUEUE_TARGET_TELEMETRY queueTarget = StorPerfQueueTarget(telemetry, index, target);
+
+            if (queueTarget != NULL)
+            {
+                queueTarget->InFlightCount = 0;
+            }
+        }
+        for (entry = element->srb_list.Flink; entry != &element->srb_list; entry = entry->Flink)
+        {
+            PSRB_EXTENSION srbExt = CONTAINING_RECORD(entry, SRB_EXTENSION, list_entry);
+
+            if (srbExt->TargetId < queueTargetCount)
+            {
+                PQUEUE_TARGET_TELEMETRY queueTarget = StorPerfQueueTarget(telemetry, index, srbExt->TargetId);
+
+                if (queueTarget != NULL)
+                {
+                    srbExt->TelemetryCounted = 1;
+                    InterlockedIncrement((PLONG)&queueTarget->InFlightCount);
+                }
+            }
+            else if (srbExt->TelemetryCounted == 0)
+            {
+                PTARGET_TELEMETRY sharedTarget = StorPerfTarget(telemetry, srbExt->TargetId);
+
+                if (sharedTarget != NULL)
+                {
+                    srbExt->TelemetryCounted = 1;
+                    InterlockedIncrement((PLONG)&sharedTarget->InFlightCount);
+                }
+            }
+        }
+        StorPerfSyncInFlight(StorPerfQueue(telemetry, index), element);
+        VioScsiVQUnlock(adaptExt, msgId, &lockHandle, FALSE);
+    }
+}
+
+// Refreshes the per-target view at the start of a telemetry read (the WMI GetChunk method with
+// Offset 0).
+//
+// A target's requests are spread over all queues, so its oldest request and exact in-flight count
+// need a cross-queue view that the I/O path cannot keep without a lock shared by all queues. They
+// are computed here instead, walking each queue's list under that queue's lock. Results are
+// gathered in scratch and published at the end: accumulating in place would need a reset first,
+// and a concurrent reader could then see 0 in flight for a target that has requests.
+//
+// Sharded counters are summed from the per-queue rows without their locks, so the sums are an
+// approximate snapshot, which is fine for cumulative statistics; the list-walk values are exact as
+// of the walk. TargetScanTime is written last, so it marks a complete refresh.
+static VOID TelemetryScanTargets(IN PADAPTER_EXTENSION adaptExt)
+{
+    PSTOR_TELEMETRY telemetry = adaptExt->Telemetry;
+    PTELEMETRY_SCAN_SCRATCH scratch = adaptExt->TelemetryScanScratch;
+    ULONGLONG *oldest;
+    ULONG *inFlight;
+    ULONG queueTargetCount;
+    ULONG queueIndex;
+    ULONG index;
+
+    if (telemetry == NULL || scratch == NULL)
+    {
+        return;
+    }
+    // A concurrent read (concurrent channels) waits rather than skips, so every read starts from a
+    // fresh scan. Spinning is safe because the only caller runs at DISPATCH_LEVEL (HwStartIo), so
+    // the owner cannot be preempted on this CPU, and a waiter holds no queue lock the owner needs.
+    while (InterlockedCompareExchange(&adaptExt->telemetry_scan_busy, 1, 0) != 0)
+    {
+        YieldProcessor();
+    }
+    RtlZeroMemory(scratch, sizeof(*scratch));
+    oldest = scratch->Oldest;
+    inFlight = scratch->InFlight;
+    queueTargetCount = telemetry->QueueTargetCount;
+
+    // Every active queue, including any past QueueCapacity (see StorPerfQueue): those have no
+    // telemetry rows, but a request stuck on one must still show in the per-target values.
+    for (index = 0; index < adaptExt->num_queues; index++)
+    {
+        PREQUEST_LIST element = &adaptExt->processing_srbs[index];
+        STOR_LOCK_HANDLE lockHandle = {0};
+        ULONG msgId = QUEUE_TO_MESSAGE(index + VIRTIO_SCSI_REQUEST_QUEUE_0);
+        PLIST_ENTRY entry;
+
+        VioScsiVQLock(adaptExt, msgId, &lockHandle, FALSE);
+        for (entry = element->srb_list.Flink; entry != &element->srb_list; entry = entry->Flink)
+        {
+            PSRB_EXTENSION srbExt = CONTAINING_RECORD(entry, SRB_EXTENSION, list_entry);
+
+            if (srbExt->TargetId < STOR_TELEMETRY_MAX_TARGETS)
+            {
+                inFlight[srbExt->TargetId]++;
+                if (srbExt->SubmitTime != 0 &&
+                    (oldest[srbExt->TargetId] == 0 || srbExt->SubmitTime < oldest[srbExt->TargetId]))
+                {
+                    oldest[srbExt->TargetId] = srbExt->SubmitTime;
+                }
+            }
+        }
+        // Republish this queue's in-flight state from the list while still holding its lock. A
+        // read must keep working (and stay exact) while per-I/O updates are disabled.
+        StorPerfSyncInFlight(StorPerfQueue(telemetry, index), element);
+        VioScsiVQUnlock(adaptExt, msgId, &lockHandle, FALSE);
+    }
+
+    // Aggregate the per-queue target shards into the shared table.
+    for (index = 0; index < queueTargetCount && index < STOR_TELEMETRY_MAX_TARGETS; index++)
+    {
+        PTARGET_TELEMETRY target = StorPerfTarget(telemetry, index);
+        ULONG64 readCount = 0;
+        ULONG64 writeCount = 0;
+        ULONG64 otherCount = 0;
+        ULONG64 readBytes = 0;
+        ULONG64 writeBytes = 0;
+        ULONG64 latencyCount = 0;
+        ULONG64 latencySumUs = 0;
+        ULONG64 maxLatencyUs = 0;
+        ULONG64 maxLatencyTime = 0;
+        ULONG64 lastCompletionTime = 0;
+        ULONG64 slow1sCount = 0;
+        ULONG64 slow5sCount = 0;
+        ULONG64 slow30sCount = 0;
+        ULONG64 busyCount = 0;
+        ULONG64 abortedCount = 0;
+        ULONG64 noDeviceCount = 0;
+        ULONG64 errorCount = 0;
+        ULONG64 invalidTargetCount = 0;
+
+        if (target == NULL)
+        {
+            continue;
+        }
+        // All QueueCapacity rows, not just the active queues: a restart that lowers num_queues
+        // leaves the cumulative counters of the retired queues in memory, and they must stay in
+        // the published view. Rows that never carried I/O are zero.
+        for (queueIndex = 0; queueIndex < telemetry->QueueCapacity; queueIndex++)
+        {
+            PQUEUE_TARGET_TELEMETRY queueTarget = StorPerfQueueTarget(telemetry, queueIndex, index);
+
+            if (queueTarget == NULL)
+            {
+                continue;
+            }
+            readCount += queueTarget->ReadCount;
+            writeCount += queueTarget->WriteCount;
+            otherCount += queueTarget->OtherCount;
+            readBytes += queueTarget->ReadBytes;
+            writeBytes += queueTarget->WriteBytes;
+            latencyCount += queueTarget->LatencyCount;
+            latencySumUs += queueTarget->LatencySumUs;
+            slow1sCount += queueTarget->Slow1sCount;
+            slow5sCount += queueTarget->Slow5sCount;
+            slow30sCount += queueTarget->Slow30sCount;
+            busyCount += queueTarget->BusyCount;
+            abortedCount += queueTarget->AbortedCount;
+            noDeviceCount += queueTarget->NoDeviceCount;
+            errorCount += queueTarget->ErrorCount;
+            invalidTargetCount += queueTarget->InvalidTargetCount;
+            if (queueTarget->LastCompletionTime > lastCompletionTime)
+            {
+                lastCompletionTime = queueTarget->LastCompletionTime;
+            }
+            // The max latency time belongs to the queue shard holding the overall max.
+            if (queueTarget->MaxLatencyUs > maxLatencyUs)
+            {
+                maxLatencyUs = queueTarget->MaxLatencyUs;
+                maxLatencyTime = queueTarget->MaxLatencyTime;
+            }
+        }
+
+        InterlockedExchange64((PLONG64)&target->ReadCount, (LONG64)readCount);
+        InterlockedExchange64((PLONG64)&target->WriteCount, (LONG64)writeCount);
+        InterlockedExchange64((PLONG64)&target->OtherCount, (LONG64)otherCount);
+        InterlockedExchange64((PLONG64)&target->ReadBytes, (LONG64)readBytes);
+        InterlockedExchange64((PLONG64)&target->WriteBytes, (LONG64)writeBytes);
+        InterlockedExchange64((PLONG64)&target->LastCompletionTime, (LONG64)lastCompletionTime);
+        InterlockedExchange64((PLONG64)&target->LatencyCount, (LONG64)latencyCount);
+        InterlockedExchange64((PLONG64)&target->LatencySumUs, (LONG64)latencySumUs);
+        InterlockedExchange64((PLONG64)&target->MaxLatencyUs, (LONG64)maxLatencyUs);
+        InterlockedExchange64((PLONG64)&target->MaxLatencyTime, (LONG64)maxLatencyTime);
+        InterlockedExchange64((PLONG64)&target->Slow1sCount, (LONG64)slow1sCount);
+        InterlockedExchange64((PLONG64)&target->Slow5sCount, (LONG64)slow5sCount);
+        InterlockedExchange64((PLONG64)&target->Slow30sCount, (LONG64)slow30sCount);
+        InterlockedExchange64((PLONG64)&target->BusyCount, (LONG64)busyCount);
+        InterlockedExchange64((PLONG64)&target->AbortedCount, (LONG64)abortedCount);
+        InterlockedExchange64((PLONG64)&target->NoDeviceCount, (LONG64)noDeviceCount);
+        InterlockedExchange64((PLONG64)&target->ErrorCount, (LONG64)errorCount);
+        InterlockedExchange64((PLONG64)&target->InvalidTargetCount, (LONG64)invalidTargetCount);
+    }
+
+    // OldestInFlightTime comes from the list walk for every ID, sharded or not. InFlightCount is
+    // only published for sharded IDs, whose shared entry is not touched by the I/O path. For an
+    // unsharded ID the shared InFlightCount is the live counter itself: the walk above dropped each
+    // queue's lock before this point, so overwriting it would lose any submission or removal made
+    // in between, and a later removal could then wrap it below zero.
+    for (index = 0; index < STOR_TELEMETRY_MAX_TARGETS; index++)
+    {
+        PTARGET_TELEMETRY target = StorPerfTarget(telemetry, index);
+
+        InterlockedExchange64((PLONG64)&target->OldestInFlightTime, (LONG64)oldest[index]);
+        if (index < queueTargetCount)
+        {
+            InterlockedExchange((PLONG)&target->InFlightCount, (LONG)inFlight[index]);
+        }
+    }
+    InterlockedExchange64((PLONG64)&telemetry->TargetScanTime, (LONG64)StorPerfInterruptTime(adaptExt));
+    InterlockedExchange(&adaptExt->telemetry_scan_busy, 0);
 }
 
 VOID VioScsiIoControl(IN PVOID DeviceExtension, IN OUT PSRB_TYPE Srb)
@@ -2435,6 +3249,16 @@ VioScsiQueryWmiDataBlock(IN PVOID Context,
                 status = SRB_STATUS_SUCCESS;
             }
             break;
+        case VIOSCSI_TELEMETRY_GUID_INDEX:
+            {
+                // Method-only class: the data block carries nothing beyond the InstanceName/Active
+                // keys the WMI infrastructure itself provides, but WMI still queries it to
+                // enumerate the instances (Get-CimInstance) that GetChunk is then invoked on.
+                size = 0;
+                *InstanceLengthArray = size;
+                status = SRB_STATUS_SUCCESS;
+            }
+            break;
         default:
             {
                 status = SRB_STATUS_ERROR;
@@ -2677,6 +3501,111 @@ VioScsiExecuteWmiMethod(IN PVOID Context,
                     default:
                         status = SRB_STATUS_INVALID_REQUEST;
                         RhelDbgPrint(TRACE_LEVEL_ERROR, " --> ERROR Unknown MethodId = %lu\n", MethodId);
+                        break;
+                }
+            }
+            break;
+        case VIOSCSI_TELEMETRY_GUID_INDEX:
+            {
+                switch (MethodId)
+                {
+                    case VIOSCSI_TELEMETRY_METHOD_GETCHUNK:
+                        {
+                            PVioScsiTelemetryChunk_IN pInBfr = (PVioScsiTelemetryChunk_IN)Buffer;
+                            PVioScsiTelemetryChunk_OUT pOutBfr = (PVioScsiTelemetryChunk_OUT)Buffer;
+                            ULONG totalSize;
+                            ULONG offset;
+                            ULONG length;
+
+                            RhelDbgPrint(TRACE_LEVEL_INFORMATION, " --> VioScsiTelemetry GetChunk\n");
+                            if (adaptExt->Telemetry == NULL)
+                            {
+                                status = SRB_STATUS_ERROR;
+                                break;
+                            }
+                            totalSize =
+                                STOR_TELEMETRY_SIZE(adaptExt->Telemetry->QueueCapacity,
+                                                    adaptExt->Telemetry->QueueTargetCount);
+                            if (InBufferSize < VioScsiTelemetryChunk_IN_SIZE)
+                            {
+                                status = SRB_STATUS_ERROR;
+                                break;
+                            }
+                            // The IN and OUT structs share one buffer: TotalSize overlaps Offset and
+                            // ChunkLength overlaps Length, so capture both inputs before writing any
+                            // output.
+                            offset = pInBfr->Offset;
+                            length = (offset >= totalSize) ? 0 : pInBfr->Length;
+                            length = min(length, VIOSCSI_TELEMETRY_MAX_CHUNK);
+                            length = min(length, totalSize - offset);
+
+                            // OutBufferSize must cover everything written, not just the fixed
+                            // header: Data can carry up to VIOSCSI_TELEMETRY_MAX_CHUNK bytes.
+                            // The MOF sizes Data[] with WmiSizeIs only (no Max), so WMI may
+                            // first offer less than one maximum-size chunk. Reporting the exact
+                            // required size with DATA_OVERRUN is what lets it retry, per
+                            // ScsiPortWmiPostProcess; a short final chunk then succeeds with
+                            // BufferUsed = the bytes actually written.
+                            size = VioScsiTelemetryChunk_OUT_SIZE(length);
+                            if (OutBufferSize < size)
+                            {
+                                status = SRB_STATUS_DATA_OVERRUN;
+                                break;
+                            }
+
+                            // A read starts at Offset 0: scan the request lists and aggregate the
+                            // per-queue target shards, then refresh SnapshotTime, so a chunked
+                            // read starts from freshly scanned state (and a dump taken during it
+                            // keeps the SnapshotTime semantics).
+                            if (offset == 0)
+                            {
+                                TelemetryScanTargets(adaptExt);
+                                InterlockedExchange64((PLONG64)&adaptExt->Telemetry->SnapshotTime,
+                                                      (LONG64)StorPerfInterruptTime(adaptExt));
+                            }
+
+                            pOutBfr->TotalSize = totalSize;
+                            pOutBfr->ChunkLength = length;
+
+                            // No lock for the counters: they are updated with interlocked
+                            // operations, so a chunked read is not a consistent point-in-time view
+                            // across fields (and on 32-bit builds an individual 64-bit counter can
+                            // tear), which is fine for statistics. QueueCount and the layout only
+                            // change at HwInitialize time (an adapter restart), so the header a
+                            // chunk carries stays valid for the whole read.
+                            if (length != 0)
+                            {
+                                RtlCopyMemory(pOutBfr->Data, (PUCHAR)adaptExt->Telemetry + offset, length);
+                            }
+                        }
+                        break;
+                    case VIOSCSI_TELEMETRY_METHOD_SETENABLED:
+                        {
+                            ULONG enable;
+
+                            RhelDbgPrint(TRACE_LEVEL_INFORMATION, " --> VioScsiTelemetry SetEnabled\n");
+                            if (adaptExt->Telemetry == NULL || InBufferSize < sizeof(ULONG))
+                            {
+                                status = SRB_STATUS_ERROR;
+                                break;
+                            }
+                            enable = *(PULONG)Buffer;
+                            // A 32-bit interlocked write; the I/O path reads it with TelemetryActive.
+                            InterlockedExchange(&adaptExt->telemetry_live, enable ? 1 : 0);
+                            // On disable the cumulative counters simply stop changing. On enable,
+                            // recount the request lists so in-flight counts stay paired with the
+                            // removals of requests that were queued while telemetry was off.
+                            if (enable)
+                            {
+                                TelemetryResyncInFlight(adaptExt);
+                            }
+                            size = 0;
+                            status = SRB_STATUS_SUCCESS;
+                        }
+                        break;
+                    default:
+                        status = SRB_STATUS_INVALID_REQUEST;
+                        RhelDbgPrint(TRACE_LEVEL_ERROR, " --> ERROR Unknown Telemetry MethodId = %lu\n", MethodId);
                         break;
                 }
             }
