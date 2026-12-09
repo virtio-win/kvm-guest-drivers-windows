@@ -16,7 +16,7 @@ extern "C"
 
     /*
      * Open a zero-based device interface index; index 0 selects the first device.
-     * The handle is opened for read access.
+     * The handle is opened for read and write access.
      * The device ACL requires an elevated administrator or SYSTEM token.
      * Returns INVALID_HANDLE_VALUE on failure. The caller owns the handle and must
      * close it after all synchronous operations finish. No global handle is retained.
@@ -35,6 +35,17 @@ extern "C"
      * at EOF: offset == entry size succeeds with zero bytes, while offset > size is invalid.
      */
     BOOL WINAPI FwCfgRead(HANDLE device, const char *name, DWORD offset, void *buffer, DWORD length, DWORD *bytesRead);
+    /*
+     * Sends exactly length bytes, without padding, and rejects
+     * out-of-range writes and lengths above FWCFG_MAX_TRANSFER. buffer may be NULL only
+     * if length is zero. The name must begin with opt/, the namespace the fw_cfg
+     * specification reserves for users. Nonempty writes require DMA and a host-writable
+     * entry; names outside opt/ are rejected with ERROR_ACCESS_DENIED and host rejection
+     * is reported as a Win32 error.
+     * Zero-length operations still validate the request; they do not probe writability.
+     * A failed write need not be atomic: the host may already have consumed part of it.
+     */
+    BOOL WINAPI FwCfgWrite(HANDLE device, const char *name, DWORD offset, const void *buffer, DWORD length);
 
     /*
      * The driver serializes individual IOCTLs, but a sequence of calls is not atomic;

@@ -9,9 +9,14 @@ static void Usage(void)
     puts("Usage:\n"
          "  fwcfgctl list\n"
          "  fwcfgctl info <name>\n"
-         "  fwcfgctl read <name> <new-output-file>\n\n"
+         "  fwcfgctl read <name> <new-output-file>\n"
+         "  fwcfgctl write <name> <input-file>\n\n"
          "Run elevated with the fwcfg driver installed. Uses device index 0.\n"
          "Read creates a new binary file; existing files are never overwritten.\n"
+         "Write sends one complete entry (at most 64 KiB). The input size must\n"
+         "match the entry size. Host support and a writable entry are required.\n"
+         "Writing an entry can change host device state. No writes occur unless\n"
+         "the write command is explicitly selected.\n"
          "Exit codes: 0 success, 1 operation failed, 2 invalid command line.");
 }
 
@@ -99,12 +104,60 @@ static DWORD ReadEntry(HANDLE device, const char *name, const char *path, DWORD 
     return error;
 }
 
+static DWORD WriteEntry(HANDLE device, const char *name, const char *path, DWORD size)
+{
+    BYTE buffer[FWCFG_MAX_TRANSFER];
+    LARGE_INTEGER fileSize;
+    DWORD received = 0, error = ERROR_SUCCESS;
+    HANDLE file;
+
+    /* Submit one complete payload for host consumers that do not accept chunked updates. */
+    if (size > FWCFG_MAX_TRANSFER)
+    {
+        fprintf(stderr, "Entry exceeds the single-write limit of %lu bytes.\n", FWCFG_MAX_TRANSFER);
+        return ERROR_NOT_SUPPORTED;
+    }
+    file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+    {
+        return GetLastError();
+    }
+    if (!GetFileSizeEx(file, &fileSize))
+    {
+        error = GetLastError();
+    }
+    else if (fileSize.QuadPart != size)
+    {
+        fprintf(stderr, "Input size must equal the entry size (%lu bytes).\n", size);
+        error = ERROR_BAD_LENGTH;
+    }
+    else if (!ReadFile(file, buffer, size, &received, NULL))
+    {
+        error = GetLastError();
+    }
+    else if (received != size)
+    {
+        error = ERROR_HANDLE_EOF;
+    }
+    CloseHandle(file);
+    if (error != ERROR_SUCCESS)
+    {
+        return error;
+    }
+    if (!FwCfgWrite(device, name, 0, buffer, size))
+    {
+        return GetLastError();
+    }
+    printf("Wrote %lu bytes to %s\n", size, name);
+    return ERROR_SUCCESS;
+}
+
 int main(int argc, char **argv)
 {
     HANDLE device;
     FWCFG_ENTRY_INFO info;
     DWORD error;
-    BOOL list, query, read;
+    BOOL list, query, read, write;
 
     if (argc == 2 && strcmp(argv[1], "--help") == 0)
     {
@@ -119,7 +172,8 @@ int main(int argc, char **argv)
     list = strcmp(argv[1], "list") == 0 && argc == 2;
     query = strcmp(argv[1], "info") == 0 && argc == 3;
     read = strcmp(argv[1], "read") == 0 && argc == 4;
-    if (!list && !query && !read)
+    write = strcmp(argv[1], "write") == 0 && argc == 4;
+    if (!list && !query && !read && !write)
     {
         Usage();
         return 2;
@@ -147,9 +201,13 @@ int main(int argc, char **argv)
         printf("Name: %s\nSize: %lu bytes\n", info.Name, info.Size);
         error = ERROR_SUCCESS;
     }
-    else
+    else if (read)
     {
         error = ReadEntry(device, argv[2], argv[3], info.Size);
+    }
+    else
+    {
+        error = WriteEntry(device, argv[2], argv[3], info.Size);
     }
     if (!FwCfgClose(device) && error == ERROR_SUCCESS)
     {

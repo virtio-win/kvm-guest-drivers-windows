@@ -30,6 +30,7 @@ DEFINE_GUID(GUID_DEVINTERFACE_FWCFG, 0x7e5b36aa, 0x3b28, 0x4b78, 0x9f, 0x47, 0x4
  * ENUM:  ULONG directory index -> FWCFG_ENTRY_INFO; returns sizeof(FWCFG_ENTRY_INFO).
  * QUERY: FWCFG_NAME_REQUEST -> FWCFG_ENTRY_INFO; returns sizeof(FWCFG_ENTRY_INFO).
  * READ:  FWCFG_IO_REQUEST -> raw bytes; returns the actual number of bytes read.
+ * WRITE: FWCFG_IO_REQUEST followed by Length bytes -> no output; returns zero bytes.
  *
  * Enumeration starts at zero and ends with STATUS_NO_MORE_ENTRIES. A missing name
  * returns STATUS_OBJECT_NAME_NOT_FOUND. Names are case-sensitive byte strings,
@@ -37,12 +38,15 @@ DEFINE_GUID(GUID_DEVINTERFACE_FWCFG, 0x7e5b36aa, 0x3b28, 0x4b78, 0x9f, 0x47, 0x4
  * return STATUS_INVALID_PARAMETER.
  *
  * READ is clipped at the entry end; Offset == Size succeeds with zero bytes.
- * Offset > Size and oversized transfers are rejected.
- * Zero-length transfers still validate the header, name and range.
+ * Offset > Size, oversized transfers and writes beyond the entry end are rejected.
+ * Zero-length transfers still validate the header, name, range and access rights.
+ * Writes are limited to names under opt/, the namespace the fw_cfg specification reserves
+ * for users; whether such an entry accepts writes is decided by the host.
  */
 #define IOCTL_FWCFG_ENUM_ENTRY  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define IOCTL_FWCFG_QUERY_ENTRY CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define IOCTL_FWCFG_READ_ENTRY  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define IOCTL_FWCFG_WRITE_ENTRY CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
 typedef struct _FWCFG_NAME_REQUEST
 {
@@ -60,5 +64,5 @@ typedef struct _FWCFG_IO_REQUEST
     FWCFG_NAME_REQUEST Entry;
     ULONG Offset;
     ULONG Length; /* At most FWCFG_MAX_TRANSFER bytes; zero still requires a valid request. */
-    /* READ returns data without a response header. */
+    /* WRITE appends Length input bytes; READ returns data without a response header. */
 } FWCFG_IO_REQUEST;
