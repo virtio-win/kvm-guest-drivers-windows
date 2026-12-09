@@ -93,7 +93,7 @@ UINT32 FWCfgGetEntriesNum(PVOID ioBase)
     return num;
 }
 
-NTSTATUS FWCfgFindEntry(PVOID ioBase, const char *name, PUSHORT index, ULONG size)
+NTSTATUS FWCfgFindEntry(PVOID ioBase, ULONG ordinal, const char *name, FWCfgFile *file)
 {
     UINT32 i;
     UINT32 total = FWCfgGetEntriesNum(ioBase);
@@ -103,52 +103,63 @@ NTSTATUS FWCfgFindEntry(PVOID ioBase, const char *name, PUSHORT index, ULONG siz
     {
         return STATUS_BAD_DATA;
     }
-
+    if (name == NULL && ordinal >= total)
+    {
+        return STATUS_NO_MORE_ENTRIES;
+    }
     for (i = 0; i < total; i++)
     {
         READ_PORT_BUFFER_UCHAR(FW_CFG_DAT(ioBase), (PUCHAR)&f, sizeof(f));
-        TraceEvents(TRACE_LEVEL_VERBOSE, DBG_ALL, "[%.56s]", f.name);
-        if (!strncmp(f.name, name, FW_CFG_MAX_FILE_PATH))
+        if (memchr(f.name, 0, sizeof(f.name)) == NULL || f.name[0] == 0)
         {
-            if (RtlUlongByteSwap(f.size) == size)
-            {
-                *index = RtlUshortByteSwap(f.select);
-                return STATUS_SUCCESS;
-            }
             return STATUS_BAD_DATA;
         }
+        if ((name != NULL && !strcmp(f.name, name)) || (name == NULL && i == ordinal))
+        {
+            *file = f;
+            file->size = RtlUlongByteSwap(f.size);
+            file->select = RtlUshortByteSwap(f.select);
+            return STATUS_SUCCESS;
+        }
     }
-
-    return STATUS_BAD_DATA;
+    return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
 NTSTATUS FWCfgDmaSend(PVOID ioBase,
                       LONGLONG data_pa,
-                      USHORT index,
+                      UINT32 control,
                       UINT32 size,
-                      FWCfgDmaAccess *pDmaAccess,
-                      LONGLONG dmaAccess_pa)
+                      FWCfgDmaAccess *access,
+                      LONGLONG access_pa)
 {
-    UINT16 ctrl = FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_WRITE;
-    NTSTATUS status;
+    ULONG i;
+    volatile UINT32 *completion = &access->control;
 
-    pDmaAccess->control = RtlUlongByteSwap(((UINT32)index << 16UL) | ctrl);
-    pDmaAccess->length = RtlUlongByteSwap(size);
-    pDmaAccess->address = RtlUlonglongByteSwap(data_pa);
+    access->length = RtlUlongByteSwap(size);
+    access->address = RtlUlonglongByteSwap(data_pa);
+    *completion = RtlUlongByteSwap(control);
+    KeMemoryBarrier();
+    FWCfgWriteDmaReg(ioBase, (UINT64)access_pa);
 
-    FWCfgWriteDmaReg(ioBase, (UINT64)dmaAccess_pa);
-
-    ctrl = RtlUlongByteSwap(pDmaAccess->control) & MAXUINT16;
-    if (!ctrl)
+    /* QEMU normally completes synchronously. Bound polling to 1000 iterations of 10 us,
+     * a nominal 10 ms per descriptor. */
+    for (i = 0; i < 1000; i++)
     {
-        TraceEvents(TRACE_LEVEL_VERBOSE, DBG_ALL, "Transfer succeed");
-        status = STATUS_SUCCESS;
-    }
-    else
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, DBG_ALL, "Transfer failed, 0x%x", ctrl);
-        status = STATUS_IO_DEVICE_ERROR;
+        UINT32 pending = RtlUlongByteSwap(*completion);
+        if (pending == 0)
+        {
+            KeMemoryBarrier();
+            TraceEvents(TRACE_LEVEL_VERBOSE, DBG_ALL, "Transfer succeed");
+            return STATUS_SUCCESS;
+        }
+        if (pending & FW_CFG_DMA_CTL_ERROR)
+        {
+            TraceEvents(TRACE_LEVEL_ERROR, DBG_ALL, "Transfer failed, 0x%x", pending);
+            return STATUS_IO_DEVICE_ERROR;
+        }
+        KeStallExecutionProcessor(10);
     }
 
-    return status;
+    TraceEvents(TRACE_LEVEL_ERROR, DBG_ALL, "Transfer timed out");
+    return STATUS_IO_TIMEOUT;
 }

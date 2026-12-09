@@ -5,6 +5,10 @@ VisualStudioVersion = 16.0.31702.278
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "fwcfg", "fwcfg.vcxproj", "{D9EF1144-4779-444C-ADD6-F733B749A862}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "libfwcfg", "lib\libfwcfg.vcxproj", "{E4510B71-C47D-4B13-B176-A8A694113A3D}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "fwcfgctl", "fwcfgctl\fwcfgctl.vcxproj", "{C802ED63-F89A-4A93-9479-E4B178E88669}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Win10 Release|ARM64 = Win10 Release|ARM64
@@ -15,6 +19,30 @@ Global
 		Win11 Release|x86 = Win11 Release|x86
 	EndGlobalSection
 	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{C802ED63-F89A-4A93-9479-E4B178E88669}.Win10 Release|ARM64.ActiveCfg = Win10 Release|ARM64
+		{C802ED63-F89A-4A93-9479-E4B178E88669}.Win10 Release|ARM64.Build.0 = Win10 Release|ARM64
+		{C802ED63-F89A-4A93-9479-E4B178E88669}.Win10 Release|x64.ActiveCfg = Win10 Release|x64
+		{C802ED63-F89A-4A93-9479-E4B178E88669}.Win10 Release|x64.Build.0 = Win10 Release|x64
+		{C802ED63-F89A-4A93-9479-E4B178E88669}.Win10 Release|x86.ActiveCfg = Win10 Release|Win32
+		{C802ED63-F89A-4A93-9479-E4B178E88669}.Win10 Release|x86.Build.0 = Win10 Release|Win32
+		{C802ED63-F89A-4A93-9479-E4B178E88669}.Win11 Release|ARM64.ActiveCfg = Win11 Release|ARM64
+		{C802ED63-F89A-4A93-9479-E4B178E88669}.Win11 Release|ARM64.Build.0 = Win11 Release|ARM64
+		{C802ED63-F89A-4A93-9479-E4B178E88669}.Win11 Release|x64.ActiveCfg = Win11 Release|x64
+		{C802ED63-F89A-4A93-9479-E4B178E88669}.Win11 Release|x64.Build.0 = Win11 Release|x64
+		{C802ED63-F89A-4A93-9479-E4B178E88669}.Win11 Release|x86.ActiveCfg = Win11 Release|Win32
+		{C802ED63-F89A-4A93-9479-E4B178E88669}.Win11 Release|x86.Build.0 = Win11 Release|Win32
+		{E4510B71-C47D-4B13-B176-A8A694113A3D}.Win10 Release|ARM64.ActiveCfg = Win10 Release|ARM64
+		{E4510B71-C47D-4B13-B176-A8A694113A3D}.Win10 Release|ARM64.Build.0 = Win10 Release|ARM64
+		{E4510B71-C47D-4B13-B176-A8A694113A3D}.Win10 Release|x64.ActiveCfg = Win10 Release|x64
+		{E4510B71-C47D-4B13-B176-A8A694113A3D}.Win10 Release|x64.Build.0 = Win10 Release|x64
+		{E4510B71-C47D-4B13-B176-A8A694113A3D}.Win10 Release|x86.ActiveCfg = Win10 Release|Win32
+		{E4510B71-C47D-4B13-B176-A8A694113A3D}.Win10 Release|x86.Build.0 = Win10 Release|Win32
+		{E4510B71-C47D-4B13-B176-A8A694113A3D}.Win11 Release|ARM64.ActiveCfg = Win11 Release|ARM64
+		{E4510B71-C47D-4B13-B176-A8A694113A3D}.Win11 Release|ARM64.Build.0 = Win11 Release|ARM64
+		{E4510B71-C47D-4B13-B176-A8A694113A3D}.Win11 Release|x64.ActiveCfg = Win11 Release|x64
+		{E4510B71-C47D-4B13-B176-A8A694113A3D}.Win11 Release|x64.Build.0 = Win11 Release|x64
+		{E4510B71-C47D-4B13-B176-A8A694113A3D}.Win11 Release|x86.ActiveCfg = Win11 Release|Win32
+		{E4510B71-C47D-4B13-B176-A8A694113A3D}.Win11 Release|x86.Build.0 = Win11 Release|Win32
 		{D9EF1144-4779-444C-ADD6-F733B749A862}.Win10 Release|ARM64.ActiveCfg = Win10 Release|ARM64
 		{D9EF1144-4779-444C-ADD6-F733B749A862}.Win10 Release|ARM64.Build.0 = Win10 Release|ARM64
 		{D9EF1144-4779-444C-ADD6-F733B749A862}.Win10 Release|x64.ActiveCfg = Win10 Release|x64

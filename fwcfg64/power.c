@@ -76,19 +76,20 @@ NTSTATUS FwCfgEvtDeviceD0Entry(IN WDFDEVICE Device, IN WDF_POWER_DEVICE_STATE Pr
 NTSTATUS PrepareVMCoreInfo(PDEVICE_CONTEXT ctx)
 {
     NTSTATUS status;
+    FWCfgFile file;
 
-    if (FWCfgCheckSig(ctx->ioBase) || FWCfgCheckFeatures(ctx->ioBase, FW_CFG_VERSION_DMA) || FWCfgCheckDma(ctx->ioBase))
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, DBG_PNP, "FwCfg device is not suitable for VMCoreInfo");
-        return STATUS_UNSUCCESSFUL;
-    }
-
-    status = FWCfgFindEntry(ctx->ioBase, ENTRY_NAME, &ctx->index, sizeof(VMCOREINFO));
+    status = FWCfgFindEntry(ctx->ioBase, 0, ENTRY_NAME, &file);
     if (!NT_SUCCESS(status))
     {
         TraceEvents(TRACE_LEVEL_ERROR, DBG_PNP, "VMCoreInfo entry is not found");
         return status;
     }
+    if (file.size != sizeof(VMCOREINFO))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_PNP, "VMCoreInfo entry has unexpected size 0x%lx", file.size);
+        return STATUS_BAD_DATA;
+    }
+    ctx->index = file.select;
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_PNP, "VMCoreInfo entry index is 0x%x", ctx->index);
 
@@ -139,12 +140,20 @@ NTSTATUS FwCfgEvtDevicePrepareHardware(IN WDFDEVICE Device,
         return status;
     }
 
+    /* The vmcoreinfo write and the user-mode transfers both use DMA, so a device
+     * without it cannot serve any request. */
+    if (FWCfgCheckSig(ctx->ioBase) || FWCfgCheckFeatures(ctx->ioBase, FW_CFG_VERSION_DMA) || FWCfgCheckDma(ctx->ioBase))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_PNP, "FwCfg device does not support DMA");
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
     status = PrepareVMCoreInfo(ctx);
     if (!NT_SUCCESS(status))
     {
         /*
-         * Don't fail here, because the driver is not only for vmcoreinfo,
-         * but for the whole fw_cfg device. But the driver will be useless.
+         * vmcoreinfo is optional; user-mode entry access remains available
+         * when this host does not provide it.
          */
         TraceEvents(TRACE_LEVEL_ERROR, DBG_PNP, "VMCoreInfo will not work");
     }

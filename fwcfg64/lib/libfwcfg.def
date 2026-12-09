@@ -1,0 +1,8 @@
+LIBRARY libfwcfg
+EXPORTS
+    FwCfgOpen
+    FwCfgClose
+    FwCfgEnumerate
+    FwCfgQuery
+    FwCfgRead
+    FwCfgWrite

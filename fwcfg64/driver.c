@@ -8,6 +8,8 @@
 #include "fwcfg.h"
 #include "trace.h"
 #include "driver.tmh"
+#include <initguid.h>
+#include "public.h"
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(INIT, DriverEntry)
@@ -54,7 +56,7 @@ NTSTATUS VMCoreInfoSend(PDEVICE_CONTEXT ctx)
 
     status = FWCfgDmaSend(ctx->ioBase,
                           ctx->vmci_data.vmci_pa,
-                          ctx->index,
+                          ((UINT32)ctx->index << 16) | FW_CFG_DMA_CTL_SELECT | FW_CFG_DMA_CTL_WRITE,
                           sizeof(VMCOREINFO),
                           ctx->dma_access,
                           ctx->dma_access_pa);
@@ -195,6 +197,26 @@ NTSTATUS FwCfgEvtDeviceAdd(IN WDFDRIVER Driver, IN PWDFDEVICE_INIT DeviceInit)
     }
 
     FwCfgContextInit(ctx);
+
+    /* Transfer area for user-mode requests, followed by the DMA descriptor of this buffer. */
+    status = WdfCommonBufferCreate(ctx->dmaEnabler,
+                                   FWCFG_MAX_TRANSFER + sizeof(FWCfgDmaAccess),
+                                   WDF_NO_OBJECT_ATTRIBUTES,
+                                   &ctx->userBuffer);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+    status = FwCfgQueueInitialize(device);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+    status = WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_FWCFG, NULL);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
 
     WDF_DEVICE_STATE_INIT(&devState);
     devState.NotDisableable = WdfFalse;
