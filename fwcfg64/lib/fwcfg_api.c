@@ -50,7 +50,7 @@ HANDLE WINAPI FwCfgOpen(DWORD deviceIndex)
     if (SetupDiGetDeviceInterfaceDetailW(devices, &interfaceData, detail, size, NULL, NULL))
     {
         handle = CreateFileW(detail->DevicePath,
-                             GENERIC_READ,
+                             GENERIC_READ | GENERIC_WRITE,
                              FILE_SHARE_READ | FILE_SHARE_WRITE,
                              NULL,
                              OPEN_EXISTING,
@@ -124,4 +124,39 @@ BOOL WINAPI FwCfgRead(HANDLE device, const char *name, DWORD offset, void *buffe
     request.Offset = offset;
     request.Length = length;
     return DeviceIoControl(device, IOCTL_FWCFG_READ_ENTRY, &request, sizeof(request), buffer, length, bytesRead, NULL);
+}
+
+BOOL WINAPI FwCfgWrite(HANDLE device, const char *name, DWORD offset, const void *buffer, DWORD length)
+{
+    FWCFG_IO_REQUEST header;
+    FWCFG_IO_REQUEST *request;
+    DWORD returned = 0, error;
+    BOOL ok;
+    if ((length != 0 && buffer == NULL) || length > FWCFG_MAX_TRANSFER)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!MakeName(&header.Entry, name))
+    {
+        return FALSE;
+    }
+    header.Offset = offset;
+    header.Length = length;
+    request = HeapAlloc(GetProcessHeap(), 0, sizeof(header) + length);
+    if (request == NULL)
+    {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    memcpy(request, &header, sizeof(header));
+    if (length != 0)
+    {
+        memcpy(request + 1, buffer, length);
+    }
+    ok = DeviceIoControl(device, IOCTL_FWCFG_WRITE_ENTRY, request, sizeof(header) + length, NULL, 0, &returned, NULL);
+    error = GetLastError();
+    HeapFree(GetProcessHeap(), 0, request);
+    SetLastError(error);
+    return ok;
 }

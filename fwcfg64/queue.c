@@ -17,7 +17,7 @@ static BOOLEAN FwCfgValidName(const FWCFG_NAME_REQUEST *request)
     return request->Name[0] != 0 && memchr(request->Name, 0, sizeof(request->Name)) != NULL;
 }
 
-static NTSTATUS FwCfgTransfer(PDEVICE_CONTEXT ctx, USHORT selector, ULONG offset, ULONG length)
+static NTSTATUS FwCfgTransfer(PDEVICE_CONTEXT ctx, USHORT selector, ULONG offset, ULONG length, BOOLEAN write)
 {
     NTSTATUS status;
     /* The selector occupies the upper 16 bits of the control word. */
@@ -41,7 +41,12 @@ static NTSTATUS FwCfgTransfer(PDEVICE_CONTEXT ctx, USHORT selector, ULONG offset
         }
         control = 0;
     }
-    return FWCfgDmaSend(ctx->ioBase, address, control | FW_CFG_DMA_CTL_READ, length, access, descriptor);
+    return FWCfgDmaSend(ctx->ioBase,
+                        address,
+                        control | (write ? FW_CFG_DMA_CTL_WRITE : FW_CFG_DMA_CTL_READ),
+                        length,
+                        access,
+                        descriptor);
 }
 
 VOID FwCfgEvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t outputLength, size_t inputLength, ULONG code)
@@ -53,6 +58,7 @@ VOID FwCfgEvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t outputLe
     FWCfgFile file;
     FWCFG_IO_REQUEST io;
     size_t required;
+    BOOLEAN write = (code == IOCTL_FWCFG_WRITE_ENTRY);
 
     PAGED_CODE();
     switch (code)
@@ -64,6 +70,7 @@ VOID FwCfgEvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t outputLe
             required = sizeof(FWCFG_NAME_REQUEST);
             break;
         case IOCTL_FWCFG_READ_ENTRY:
+        case IOCTL_FWCFG_WRITE_ENTRY:
             required = sizeof(FWCFG_IO_REQUEST);
             break;
         default:
@@ -123,7 +130,8 @@ VOID FwCfgEvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t outputLe
 
     /* Preserve the header before writing the shared METHOD_BUFFERED output buffer. */
     io = *(FWCFG_IO_REQUEST *)input;
-    if (!FwCfgValidName(&io.Entry) || io.Length > FWCFG_MAX_TRANSFER || inputLength != sizeof(io))
+    if (!FwCfgValidName(&io.Entry) || io.Length > FWCFG_MAX_TRANSFER ||
+        inputLength != sizeof(io) + (write ? io.Length : 0))
     {
         TraceEvents(TRACE_LEVEL_ERROR,
                     DBG_ALL,
@@ -133,12 +141,20 @@ VOID FwCfgEvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t outputLe
         status = STATUS_INVALID_PARAMETER;
         goto complete;
     }
+    /* The fw_cfg specification reserves opt/ for user entries; the host's own entries are
+     * maintained by the kernel or the firmware, not by user mode. */
+    if (write && strncmp(io.Entry.Name, "opt/", sizeof("opt/") - 1) != 0)
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_ALL, "Write to %s rejected: only opt/ entries are writable", io.Entry.Name);
+        status = STATUS_ACCESS_DENIED;
+        goto complete;
+    }
     status = FWCfgFindEntry(ctx->ioBase, 0, io.Entry.Name, &file);
     if (!NT_SUCCESS(status))
     {
         goto complete;
     }
-    if (io.Offset > file.size)
+    if (io.Offset > file.size || (write && io.Length > file.size - io.Offset))
     {
         TraceEvents(TRACE_LEVEL_ERROR,
                     DBG_ALL,
@@ -150,26 +166,33 @@ VOID FwCfgEvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t outputLe
         status = STATUS_INVALID_PARAMETER;
         goto complete;
     }
-    io.Length = min(io.Length, file.size - io.Offset);
-    if (outputLength < io.Length)
+    if (!write)
     {
-        status = STATUS_BUFFER_TOO_SMALL;
-        goto complete;
-    }
-    if (io.Length != 0)
-    {
-        status = WdfRequestRetrieveOutputBuffer(request, io.Length, &output, NULL);
-        if (!NT_SUCCESS(status))
+        io.Length = min(io.Length, file.size - io.Offset);
+        if (outputLength < io.Length)
         {
+            status = STATUS_BUFFER_TOO_SMALL;
             goto complete;
         }
+        if (io.Length != 0)
+        {
+            status = WdfRequestRetrieveOutputBuffer(request, io.Length, &output, NULL);
+            if (!NT_SUCCESS(status))
+            {
+                goto complete;
+            }
+        }
     }
-    status = FwCfgTransfer(ctx, file.select, io.Offset, io.Length);
+    if (write && io.Length != 0)
+    {
+        memcpy(WdfCommonBufferGetAlignedVirtualAddress(ctx->userBuffer), (PUCHAR)input + sizeof(io), io.Length);
+    }
+    status = FwCfgTransfer(ctx, file.select, io.Offset, io.Length, write);
     if (!NT_SUCCESS(status))
     {
         TraceEvents(TRACE_LEVEL_ERROR, DBG_ALL, "Transfer of %s failed: %!STATUS!", io.Entry.Name, status);
     }
-    if (NT_SUCCESS(status) && io.Length != 0)
+    if (NT_SUCCESS(status) && !write && io.Length != 0)
     {
         memcpy(output, WdfCommonBufferGetAlignedVirtualAddress(ctx->userBuffer), io.Length);
         returned = io.Length;
