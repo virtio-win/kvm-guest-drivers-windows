@@ -793,6 +793,7 @@ static NTSTATUS VIOSockEvtDevicePrepareHardware(IN WDFDEVICE Device,
         TraceEvents(TRACE_LEVEL_ERROR, DBG_HW_ACCESS, "VirtIOWdfSetDriverFeatures failed: 0x%x\n", status);
         VirtIOWdfSetDriverFailed(&pContext->VDevice);
     }
+    pContext->IndirectDesc = virtio_is_feature_enabled(u64GuestFeatures, VIRTIO_RING_F_INDIRECT_DESC);
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_HW_ACCESS, "<-- %s\n", __FUNCTION__);
     return status;

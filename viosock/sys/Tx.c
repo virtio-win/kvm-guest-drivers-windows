@@ -276,7 +276,7 @@ _Requires_lock_held_(pContext->TxLock) static BOOLEAN VIOSockTxPktInsert(IN PDEV
         uElements += pTxEntry->SgCount;
     }
 
-    if (uElements > 1)
+    if (uElements > 1 && pContext->IndirectDesc)
     {
         va_indirect = &pPkt->IndirectDescs;
         phys_indirect = pPkt->PhysAddr.QuadPart + FIELD_OFFSET(VIOSOCK_TX_PKT, IndirectDescs);
@@ -299,10 +299,11 @@ _Requires_lock_held_(pContext->TxLock) static BOOLEAN VIOSockTxPktInsert(IN PDEV
 
     ret = virtqueue_add_buf(pContext->TxVq, sg, uElements, 0, pPkt, va_indirect, phys_indirect);
 
-    ASSERT(ret >= 0);
+    // with indirect descriptors a packet takes one descriptor and TxPktNum bounds them
+    ASSERT(ret >= 0 || !pContext->IndirectDesc);
     if (ret < 0)
     {
-        TraceEvents(TRACE_LEVEL_ERROR, DBG_HW_ACCESS, "Error adding buffer to queue (ret = %d)\n", ret);
+        TraceEvents(TRACE_LEVEL_INFORMATION, DBG_HW_ACCESS, "Tx queue full (ret = %d)\n", ret);
         return FALSE;
     }
 
@@ -432,11 +433,9 @@ _Requires_lock_not_held_(pContext->TxLock) static VOID VIOSockTxDequeue(PDEVICE_
 
         bReply = pTxEntry->Reply;
 
+        // out of descriptors: retried when the host returns the packets in flight
         if (!VIOSockTxPktInsert(pContext, pPkt, pTxEntry))
         {
-            ASSERT(FALSE);
-            TraceEvents(TRACE_LEVEL_ERROR, DBG_HW_ACCESS, "VIOSockTxPktInsert failed\n");
-
             InsertHeadList(&pContext->TxList, &pTxEntry->ListEntry);
 
             VIOSockTxPktFree(pContext, pPkt);

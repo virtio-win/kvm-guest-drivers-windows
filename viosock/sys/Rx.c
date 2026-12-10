@@ -318,7 +318,7 @@ _Requires_lock_held_(pContext->RxLock) static BOOLEAN VIOSockRxPktInsert(IN PDEV
                             0,
                             2,
                             pPkt,
-                            &pPkt->IndirectDescs,
+                            pContext->IndirectDesc ? &pPkt->IndirectDescs : NULL,
                             pPKtPA.QuadPart + FIELD_OFFSET(VIOSOCK_RX_PKT, IndirectDescs));
 
     ASSERT(ret >= 0);
@@ -452,6 +452,11 @@ VIOSockRxVqInit(IN PDEVICE_CONTEXT pContext)
     pContext->RxPktList.Next = NULL;
 
     uNumEntries = (USHORT)virtio_get_queue_size(pContext->RxVq);
+    // without indirect descriptors each packet takes a descriptor per sg element
+    if (!pContext->IndirectDesc)
+    {
+        uNumEntries /= (1 + VIOSOCK_DMA_RX_PAGES);
+    }
 
     pContext->RxPktNum = uNumEntries;
 
