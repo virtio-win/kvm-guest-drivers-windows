@@ -2554,6 +2554,33 @@ struct timeval
 
 #define USEC_PER_SEC 1000000L
 
+// SO_VM_SOCKETS_* live at level AF_VSOCK (as in Linux), all other options at SOL_SOCKET.
+// Winsock: an unknown level is WSAEINVAL, an option its level lacks WSAENOPROTOOPT.
+static NTSTATUS VIOSockSockOptLevelCheck(IN int Level, IN int OptName)
+{
+    BOOLEAN bVsockOpt;
+
+    if (Level != SOL_SOCKET && Level != AF_VSOCK)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    switch (OptName)
+    {
+        case SO_VM_SOCKETS_BUFFER_SIZE:
+        case SO_VM_SOCKETS_BUFFER_MAX_SIZE:
+        case SO_VM_SOCKETS_BUFFER_MIN_SIZE:
+        case SO_VM_SOCKETS_CONNECT_TIMEOUT:
+            bVsockOpt = TRUE;
+            break;
+        default:
+            bVsockOpt = FALSE;
+            break;
+    }
+
+    return (Level == AF_VSOCK) == bVsockOpt ? STATUS_SUCCESS : STATUS_NOT_IMPLEMENTED;
+}
+
 // SoError read-and-clear under StateLock, kept out of the paged getsockopt
 // handler so the spinlock is not taken in pageable code (SDV C28150).
 static NTSTATUS VIOSockReadClearSoError(IN PSOCKET_CONTEXT pSocket)
@@ -2600,10 +2627,17 @@ static NTSTATUS VIOSockGetSockOpt(IN WDFREQUEST Request, OUT size_t *pLength)
     // minimum length guaranteed by WdfRequestRetrieveInputBuffer above
     _Analysis_assume_(stOptLen >= sizeof(*pOpt));
 
+    status = VIOSockSockOptLevelCheck(pOpt->level, pOpt->optname);
+    if (!NT_SUCCESS(status))
+    {
+        TraceEvents(TRACE_LEVEL_WARNING, DBG_IOCTLS, "Option 0x%04x at level 0x%x\n", pOpt->optname, pOpt->level);
+        return status;
+    }
+
     if (!pOpt->optlen || !pOpt->optval)
     {
         TraceEvents(TRACE_LEVEL_WARNING, DBG_IOCTLS, "Invalid *optval\n");
-        return STATUS_INVALID_PARAMETER;
+        return pOpt->optval ? STATUS_BUFFER_TOO_SMALL : STATUS_ACCESS_VIOLATION;
     }
 
 #ifdef _WIN64
@@ -2640,7 +2674,7 @@ static NTSTATUS VIOSockGetSockOpt(IN WDFREQUEST Request, OUT size_t *pLength)
         case SO_ACCEPTCONN:
             if (pOpt->optlen < sizeof(ULONG))
             {
-                status = STATUS_INVALID_PARAMETER;
+                status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
 
@@ -2662,7 +2696,7 @@ static NTSTATUS VIOSockGetSockOpt(IN WDFREQUEST Request, OUT size_t *pLength)
         case SO_TYPE:
             if (pOpt->optlen < sizeof(ULONG))
             {
-                status = STATUS_INVALID_PARAMETER;
+                status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
 
@@ -2673,7 +2707,7 @@ static NTSTATUS VIOSockGetSockOpt(IN WDFREQUEST Request, OUT size_t *pLength)
         case SO_ERROR:
             if (pOpt->optlen < sizeof(ULONG))
             {
-                status = STATUS_INVALID_PARAMETER;
+                status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
 
@@ -2686,7 +2720,7 @@ static NTSTATUS VIOSockGetSockOpt(IN WDFREQUEST Request, OUT size_t *pLength)
         case SO_LINGER:
             if (pOpt->optlen < sizeof(LINGER))
             {
-                status = STATUS_INVALID_PARAMETER;
+                status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
 
@@ -2699,7 +2733,7 @@ static NTSTATUS VIOSockGetSockOpt(IN WDFREQUEST Request, OUT size_t *pLength)
         case SO_SNDTIMEO:
             if (pOpt->optlen < sizeof(ULONG))
             {
-                status = STATUS_INVALID_PARAMETER;
+                status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
 
@@ -2711,7 +2745,7 @@ static NTSTATUS VIOSockGetSockOpt(IN WDFREQUEST Request, OUT size_t *pLength)
         case SO_RCVTIMEO:
             if (pOpt->optlen < sizeof(ULONG))
             {
-                status = STATUS_INVALID_PARAMETER;
+                status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
 
@@ -2723,7 +2757,7 @@ static NTSTATUS VIOSockGetSockOpt(IN WDFREQUEST Request, OUT size_t *pLength)
         case SO_RCVLOWAT:
             if (pOpt->optlen < sizeof(ULONG))
             {
-                status = STATUS_INVALID_PARAMETER;
+                status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
 
@@ -2734,7 +2768,7 @@ static NTSTATUS VIOSockGetSockOpt(IN WDFREQUEST Request, OUT size_t *pLength)
         case SO_VM_SOCKETS_BUFFER_SIZE:
             if (pOpt->optlen < sizeof(ULONGLONG))
             {
-                status = STATUS_INVALID_PARAMETER;
+                status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
 
@@ -2745,7 +2779,7 @@ static NTSTATUS VIOSockGetSockOpt(IN WDFREQUEST Request, OUT size_t *pLength)
         case SO_VM_SOCKETS_BUFFER_MAX_SIZE:
             if (pOpt->optlen < sizeof(ULONGLONG))
             {
-                status = STATUS_INVALID_PARAMETER;
+                status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
 
@@ -2756,7 +2790,7 @@ static NTSTATUS VIOSockGetSockOpt(IN WDFREQUEST Request, OUT size_t *pLength)
         case SO_VM_SOCKETS_BUFFER_MIN_SIZE:
             if (pOpt->optlen < sizeof(ULONGLONG))
             {
-                status = STATUS_INVALID_PARAMETER;
+                status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
 
@@ -2767,7 +2801,7 @@ static NTSTATUS VIOSockGetSockOpt(IN WDFREQUEST Request, OUT size_t *pLength)
         case SO_VM_SOCKETS_CONNECT_TIMEOUT:
             if (pOpt->optlen < sizeof(struct timeval))
             {
-                status = STATUS_INVALID_PARAMETER;
+                status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
             else
@@ -2890,10 +2924,17 @@ static NTSTATUS VIOSockSetSockOpt(IN WDFREQUEST Request)
     // minimum length guaranteed by WdfRequestRetrieveInputBuffer above
     _Analysis_assume_(stOptLen >= sizeof(*pOpt));
 
+    status = VIOSockSockOptLevelCheck(pOpt->level, pOpt->optname);
+    if (!NT_SUCCESS(status))
+    {
+        TraceEvents(TRACE_LEVEL_WARNING, DBG_IOCTLS, "Option 0x%04x at level 0x%x\n", pOpt->optname, pOpt->level);
+        return status;
+    }
+
     if (!pOpt->optlen || !pOpt->optval)
     {
         TraceEvents(TRACE_LEVEL_WARNING, DBG_IOCTLS, "Invalid *optval\n");
-        return STATUS_INVALID_PARAMETER;
+        return pOpt->optval ? STATUS_BUFFER_TOO_SMALL : STATUS_ACCESS_VIOLATION;
     }
 
 #ifdef _WIN64
@@ -2930,7 +2971,7 @@ static NTSTATUS VIOSockSetSockOpt(IN WDFREQUEST Request)
         case SO_LINGER:
             if (pOpt->optlen < sizeof(LINGER))
             {
-                status = STATUS_INVALID_PARAMETER;
+                status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
 
@@ -2964,7 +3005,7 @@ static NTSTATUS VIOSockSetSockOpt(IN WDFREQUEST Request)
         case SO_SNDTIMEO:
             if (pOpt->optlen < sizeof(ULONG))
             {
-                status = STATUS_INVALID_PARAMETER;
+                status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
 
@@ -2974,7 +3015,7 @@ static NTSTATUS VIOSockSetSockOpt(IN WDFREQUEST Request)
         case SO_RCVTIMEO:
             if (pOpt->optlen < sizeof(ULONG))
             {
-                status = STATUS_INVALID_PARAMETER;
+                status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
 
@@ -2987,7 +3028,7 @@ static NTSTATUS VIOSockSetSockOpt(IN WDFREQUEST Request)
 
                 if (pOpt->optlen < sizeof(ULONG))
                 {
-                    status = STATUS_INVALID_PARAMETER;
+                    status = STATUS_BUFFER_TOO_SMALL;
                     break;
                 }
 
@@ -3008,7 +3049,7 @@ static NTSTATUS VIOSockSetSockOpt(IN WDFREQUEST Request)
         case SO_VM_SOCKETS_BUFFER_SIZE:
             if (pOpt->optlen < sizeof(ULONGLONG))
             {
-                status = STATUS_INVALID_PARAMETER;
+                status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
 
@@ -3026,7 +3067,7 @@ static NTSTATUS VIOSockSetSockOpt(IN WDFREQUEST Request)
         case SO_VM_SOCKETS_BUFFER_MAX_SIZE:
             if (pOpt->optlen < sizeof(ULONGLONG))
             {
-                status = STATUS_INVALID_PARAMETER;
+                status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
 
@@ -3043,7 +3084,7 @@ static NTSTATUS VIOSockSetSockOpt(IN WDFREQUEST Request)
         case SO_VM_SOCKETS_BUFFER_MIN_SIZE:
             if (pOpt->optlen < sizeof(ULONGLONG))
             {
-                status = STATUS_INVALID_PARAMETER;
+                status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
 
@@ -3060,7 +3101,7 @@ static NTSTATUS VIOSockSetSockOpt(IN WDFREQUEST Request)
         case SO_VM_SOCKETS_CONNECT_TIMEOUT:
             if (pOpt->optlen < sizeof(struct timeval))
             {
-                status = STATUS_INVALID_PARAMETER;
+                status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
             else
