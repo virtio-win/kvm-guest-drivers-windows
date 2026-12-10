@@ -206,6 +206,7 @@ typedef struct _DEVICE_CONTEXT
     _Interlocked_ volatile LONG SocketId; // for debug
 
     VIRTIO_VSOCK_CONFIG Config;
+    BOOLEAN IndirectDesc; // VIRTIO_RING_F_INDIRECT_DESC negotiated
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetDeviceContext);
