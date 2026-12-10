@@ -595,6 +595,7 @@ BOOL VIOSockIsVsockSocket(_In_ SOCKET s)
 
     Select.Fdss[FDSET_EXCPT].fd_count = 1;
     Select.Fdss[FDSET_EXCPT].fd_array[0] = (ULONGLONG)(ULONG_PTR)s;
+    Select.Timeout = MSEC_TO_NANO(100);
 
     hFile = VIOSockCreateFile(NULL, TRUE, &iErrno);
     if (hFile == INVALID_HANDLE_VALUE)
