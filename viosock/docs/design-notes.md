@@ -21,7 +21,9 @@ viosocklib.dll) or the kernel WSK library (`wsk`). Where MSDN and Linux
 | larger, more than one WSABUF, or `MSG_ZEROCOPY` | `IOCTL_SOCKET_RECV_EX` / `SEND_EX`, locked MDL chain |
 | `ReadFile` / `WriteFile` (`_open_osfhandle`) | `IRP_MJ_READ` / `IRP_MJ_WRITE`, Direct I/O; never used by recv/send |
 
-- The lib routes by request shape only, never by flags. The thresholds
+- The lib routes by request shape (buffer count and size); the only flag that
+  matters is `MSG_ZEROCOPY`, which forces `SEND_EX` because only its parameter
+  block can carry the flag. The thresholds
   (`VIOSOCK_SMALL_RECV/SEND_THRESHOLD`, measured with vsock_perf) exist only in
   `lib/viosocklib.h`.
 - In `_EX` the WSABUF array is inline in the input block, in a fixed wire
@@ -144,9 +146,10 @@ viosocklib.dll) or the kernel WSK library (`wsk`). Where MSDN and Linux
   and the lib builds the SOCKET_ADDRESS_LIST. A METHOD_BUFFERED reply cannot
   carry the user-mode `lpSockaddr`.
 - `SIO_ADDRESS_LIST_CHANGE` pends on `AddrChangeQueue` and completes when
-  `guest_cid` changes, on a transport reset or across a power transition. The
-  queue has no `EvtIoCanceledOnQueue`: KMDF completes a request canceled in a
-  queue by itself.
+  `guest_cid` changes. The driver rereads the CID on a transport reset event
+  and on D0 entry; a reset or resume that keeps the CID does not complete it.
+  The queue has no `EvtIoCanceledOnQueue`: KMDF completes a request canceled
+  in a queue by itself.
 
 ## CID rules
 
