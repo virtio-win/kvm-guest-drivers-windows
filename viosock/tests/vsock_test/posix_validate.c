@@ -229,7 +229,8 @@ static void validate_select_timeout(void)
 /*
  * getsockopt(SO_ERROR) on a fresh, never-failed socket must succeed and
  * report 0.  A buffer smaller than the option value is rejected with
- * WSAEINVAL rather than silently truncated.
+ * WSAEFAULT (the docs' "optlen parameter is too small") rather than
+ * silently truncated.
  */
 static void validate_so_error_fresh(void)
 {
@@ -257,12 +258,12 @@ static void validate_so_error_fresh(void)
     closesocket(s);
     if (rc != SOCKET_ERROR)
     {
-        fprintf(stderr, "posix-validate: SO_ERROR(short buffer): expected SOCKET_ERROR + WSAEINVAL, got success\n");
+        fprintf(stderr, "posix-validate: SO_ERROR(short buffer): expected SOCKET_ERROR + WSAEFAULT, got success\n");
         exit(EXIT_FAILURE);
     }
-    if (got != WSAEINVAL)
+    if (got != WSAEFAULT)
     {
-        fprintf(stderr, "posix-validate: SO_ERROR(short buffer): expected WSAEINVAL, got WSA %d\n", got);
+        fprintf(stderr, "posix-validate: SO_ERROR(short buffer): expected WSAEFAULT, got WSA %d\n", got);
         exit(EXIT_FAILURE);
     }
 }
@@ -307,6 +308,77 @@ static void validate_unknown_sockopt(void)
         fprintf(stderr, "posix-validate: setsockopt(unknown): expected WSAENOPROTOOPT, got WSA %d\n", got);
         exit(EXIT_FAILURE);
     }
+}
+
+static void expect_sockopt_error(SOCKET s, const char *what, int rc, int expected)
+{
+    int got = (rc == SOCKET_ERROR) ? WSAGetLastError() : 0;
+
+    if (got != expected)
+    {
+        fprintf(stderr, "posix-validate: %s: expected WSA %d, got WSA %d\n", what, expected, got);
+        closesocket(s);
+        exit(EXIT_FAILURE);
+    }
+}
+
+/*
+ * A short optlen fails with WSAEFAULT, an unknown level with WSAEINVAL and an
+ * option its level does not have with WSAENOPROTOOPT, for getsockopt and
+ * setsockopt alike; SO_VM_SOCKETS_* live at level AF_VSOCK, the generic
+ * options at SOL_SOCKET.
+ */
+static void validate_sockopt_optlen_and_level(void)
+{
+    SOCKET s = fresh_vsock_socket("sockopt optlen/level");
+    unsigned long long ull = 0;
+    LINGER linger = {0};
+    DWORD dw = 0;
+    char tiny = 0;
+    int len;
+    int rc;
+
+    len = sizeof(tiny);
+    rc = getsockopt(s, SOL_SOCKET, SO_LINGER, &tiny, &len);
+    expect_sockopt_error(s, "getsockopt(SO_LINGER, short optlen)", rc, WSAEFAULT);
+
+    len = sizeof(dw);
+    rc = getsockopt(s, g_vsock_af, SO_VM_SOCKETS_BUFFER_SIZE, (char *)&ull, &len);
+    expect_sockopt_error(s, "getsockopt(SO_VM_SOCKETS_BUFFER_SIZE, short optlen)", rc, WSAEFAULT);
+
+    rc = setsockopt(s, g_vsock_af, SO_VM_SOCKETS_BUFFER_SIZE, (const char *)&ull, sizeof(dw));
+    expect_sockopt_error(s, "setsockopt(SO_VM_SOCKETS_BUFFER_SIZE, short optlen)", rc, WSAEFAULT);
+
+    rc = setsockopt(s, SOL_SOCKET, SO_LINGER, (const char *)&linger, sizeof(tiny));
+    expect_sockopt_error(s, "setsockopt(SO_LINGER, short optlen)", rc, WSAEFAULT);
+
+    len = sizeof(dw);
+    rc = getsockopt(s, IPPROTO_TCP, SO_TYPE, (char *)&dw, &len);
+    expect_sockopt_error(s, "getsockopt(IPPROTO_TCP, SO_TYPE)", rc, WSAEINVAL);
+
+    rc = setsockopt(s, 12345, SO_LINGER, (const char *)&linger, sizeof(linger));
+    expect_sockopt_error(s, "setsockopt(level 12345, SO_LINGER)", rc, WSAEINVAL);
+
+    len = sizeof(ull);
+    rc = getsockopt(s, SOL_SOCKET, SO_VM_SOCKETS_BUFFER_SIZE, (char *)&ull, &len);
+    expect_sockopt_error(s, "getsockopt(SOL_SOCKET, SO_VM_SOCKETS_BUFFER_SIZE)", rc, WSAENOPROTOOPT);
+
+    ull = 64 * 1024;
+    rc = setsockopt(s, SOL_SOCKET, SO_VM_SOCKETS_BUFFER_SIZE, (const char *)&ull, sizeof(ull));
+    expect_sockopt_error(s, "setsockopt(SOL_SOCKET, SO_VM_SOCKETS_BUFFER_SIZE)", rc, WSAENOPROTOOPT);
+
+    rc = setsockopt(s, g_vsock_af, SO_LINGER, (const char *)&linger, sizeof(linger));
+    expect_sockopt_error(s, "setsockopt(AF_VSOCK, SO_LINGER)", rc, WSAENOPROTOOPT);
+
+    len = sizeof(dw);
+    rc = getsockopt(s, SOL_SOCKET, SO_TYPE, (char *)&dw, &len);
+    expect_sockopt_error(s, "getsockopt(SOL_SOCKET, SO_TYPE)", rc, 0);
+
+    len = sizeof(ull);
+    rc = getsockopt(s, g_vsock_af, SO_VM_SOCKETS_BUFFER_SIZE, (char *)&ull, &len);
+    expect_sockopt_error(s, "getsockopt(AF_VSOCK, SO_VM_SOCKETS_BUFFER_SIZE)", rc, 0);
+
+    closesocket(s);
 }
 
 /*
@@ -505,6 +577,7 @@ void posix_validate_all(void)
     validate_so_protocol_info_short();
     validate_so_error_fresh();
     validate_unknown_sockopt();
+    validate_sockopt_optlen_and_level();
     validate_select_all_null();
     validate_select_timeout();
     validate_bind_close_race();
