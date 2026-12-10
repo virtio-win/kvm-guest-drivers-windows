@@ -207,6 +207,8 @@ static HANDLE VIOSockAcceptConnection(_In_ SOCKET s,
 {
     VIRTIO_VSOCK_PARAMS SocketParams = {0};
     HANDLE hFile = INVALID_HANDLE_VALUE;
+    // Queried before the wait: on a synchronous listener another thread's pended wait holds the file lock
+    BOOL bSyncIo = VIOSockIsSyncSocket(s);
 
     SocketParams.Socket = s;
 
@@ -233,7 +235,7 @@ static HANDLE VIOSockAcceptConnection(_In_ SOCKET s,
         }
 
         SocketParams.Sequence = pConnection->Sequence;
-        hFile = VIOSockCreateFile(&SocketParams, VIOSockIsSyncSocket(s), lpErrno);
+        hFile = VIOSockCreateFile(&SocketParams, bSyncIo, lpErrno);
     } while (hFile == INVALID_HANDLE_VALUE && *lpErrno == WSAECONNABORTED);
 
     // The connection is still offered to us: let another accept take it
@@ -774,7 +776,9 @@ int WSPAPI VIOSockGetSockOpt(_In_ SOCKET s,
         return WSP_ERROR(WSAEFAULT);
     }
 
-    if (VIOSockGetSocketInfo(s, &Info) == WSAENOTSOCK)
+    // ws2_32 binds an unknown handle to the provider that answers here: claim only a
+    // confirmed socket (a zero handle names the control file itself, of Type 0)
+    if (!s || VIOSockGetSocketInfo(s, &Info) != ERROR_SUCCESS || !Info.Type)
     {
         TraceEvents(TRACE_LEVEL_INFORMATION, DBG_SOCKET, "%s: not a vsock socket\n", __FUNCTION__);
         return WSP_ERROR(WSAENOTSOCK);
