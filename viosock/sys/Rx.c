@@ -351,9 +351,15 @@ _Requires_lock_held_(pContext->RxLock) __inline VOID VIOSockRxPktListProcess(IN 
 
 _Requires_lock_not_held_(pContext->RxLock) __inline VOID VIOSockRxPktListProcessLockedNotify(IN PDEVICE_CONTEXT pContext)
 {
+    bool bNotify = false;
+
     WdfSpinLockAcquire(pContext->RxLock);
-    VIOSockRxPktListProcess(pContext);
-    bool bNotify = virtqueue_kick_prepare(pContext->RxVq);
+    // D0 exit (suspend, surprise removal) tears the vq down while sockets may still close
+    if (pContext->RxVq)
+    {
+        VIOSockRxPktListProcess(pContext);
+        bNotify = virtqueue_kick_prepare(pContext->RxVq);
+    }
     WdfSpinLockRelease(pContext->RxLock);
 
     if (bNotify)
@@ -373,7 +379,7 @@ _Requires_lock_not_held_(pContext->RxLock) __inline VOID VIOSockRxPktInsertOrPos
         TraceEvents(TRACE_LEVEL_VERBOSE, DBG_READ, "Postpone packet\n");
         PushEntryList(&pContext->RxPktList, &pPkt->RxPktListEntry);
     }
-    else
+    else if (pContext->RxVq)
     {
         VIOSockRxPktListProcess(pContext);
         bNotify = virtqueue_kick_prepare(pContext->RxVq);
@@ -622,7 +628,12 @@ _Requires_lock_not_held_(pSocket->RxLock) static BOOLEAN VIOSockRxPktEnqueueCb(I
 
     // Merge buffers
     WdfSpinLockAcquire(pSocket->RxLock);
-    if (!IsListEmpty(&pSocket->RxCbList) && PktLen <= VIOSOCK_BYTES_TO_MERGE)
+    // The close drains RxCbList under this lock after setting the flag: nothing may be added later
+    if (VIOSockIsFlag(pSocket, SOCK_CLEANUP))
+    {
+        bCbEnqueued = FALSE;
+    }
+    else if (!IsListEmpty(&pSocket->RxCbList) && PktLen <= VIOSOCK_BYTES_TO_MERGE)
     {
         pCurrentCb = CONTAINING_RECORD(pSocket->RxCbList.Blink, VIOSOCK_RX_CB, ListEntry);
 
@@ -706,8 +717,12 @@ _Requires_lock_not_held_(pSocket->RxLock) BOOLEAN VIOSockRxEnqueueTxEntry(IN PSO
 
     WdfSpinLockAcquire(pSocket->RxLock);
 
-    // Enqueue buffer
-    if (VIOSockRxPktInc(pSocket, pCurrentCb->DataLen))
+    // Enqueue buffer; once the close has drained RxCbList, the entry stays with the caller
+    if (VIOSockIsFlag(pSocket, SOCK_CLEANUP))
+    {
+        bCbEnqueued = FALSE;
+    }
+    else if (VIOSockRxPktInc(pSocket, pCurrentCb->DataLen))
     {
         InsertTailList(&pSocket->RxCbList, &pCurrentCb->ListEntry);
         pSocket->RxBuffers++;
