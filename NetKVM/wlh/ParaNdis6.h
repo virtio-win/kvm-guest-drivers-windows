@@ -41,6 +41,9 @@ NDIS_STATUS ParaNdis6_GetRegistrationOffloadInfo(PARANDIS_ADAPTER *pContext,
 
 void ParaNdis6_ApplyOffloadPersistentConfiguration(PARANDIS_ADAPTER *pContext);
 
+/* Register interrupts before publishing the general/RSS capabilities. */
+NDIS_STATUS ParaNdis6_RegisterInterrupts(PARANDIS_ADAPTER *pContext);
+
 MINIPORT_OID_REQUEST ParaNdis6_OidRequest;
 NDIS_STATUS ParaNdis6_OidRequest(NDIS_HANDLE miniportAdapterContext, PNDIS_OID_REQUEST pNdisRequest);
 
