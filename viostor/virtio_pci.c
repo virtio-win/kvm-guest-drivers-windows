@@ -226,21 +226,21 @@ static u16 vdev_get_msix_vector(void *context, int queue)
     PADAPTER_EXTENSION adaptExt = (PADAPTER_EXTENSION)context;
     u16 vector = VIRTIO_MSI_NO_VECTOR;
 
-    if (queue >= 0)
+    if (adaptExt->msix_enabled)
     {
-        /* queue interrupt */
-        if (adaptExt->msix_enabled)
+        if (queue >= 0)
         {
+            /* queue interrupt */
             vector = adaptExt->msix_has_config_vector ? queue + 1 : queue;
         }
-    }
-    else
-    {
-        /*
-         * on-device-config-change interrupt
-         * If adaptExt->msix_has_config_vector is false, shared with a queue.
-         */
-        vector = VIRTIO_BLK_MSIX_CONFIG_VECTOR;
+        else
+        {
+            /*
+             * on-device-config-change interrupt
+             * If adaptExt->msix_has_config_vector is false, shared with a queue.
+             */
+            vector = VIRTIO_BLK_MSIX_CONFIG_VECTOR;
+        }
     }
 
     return vector;
