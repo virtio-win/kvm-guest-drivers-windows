@@ -240,7 +240,10 @@ static u16 vdev_get_msix_vector(void *context, int queue)
          * on-device-config-change interrupt
          * If adaptExt->msix_has_config_vector is false, shared with a queue.
          */
-        vector = VIRTIO_BLK_MSIX_CONFIG_VECTOR;
+        if (adaptExt->msix_enabled)
+        {
+            vector = VIRTIO_BLK_MSIX_CONFIG_VECTOR;
+        }
     }
 
     return vector;
