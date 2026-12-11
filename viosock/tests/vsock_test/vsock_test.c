@@ -210,7 +210,7 @@ static void test_stream_client_close_server(const struct test_opts *opts)
 {
     int fd;
 
-    fd = vsock_stream_accept(VMADDR_CID_ANY, opts->peer_port, NULL);
+    fd = vsock_stream_accept_conditional(VMADDR_CID_ANY, opts->peer_port, NULL);
     if (fd < 0)
     {
         perror("accept");
@@ -1416,7 +1416,7 @@ static void test_stream_shutwr_server(const struct test_opts *opts)
     ssize_t res;
     int fd;
 
-    fd = vsock_stream_accept(VMADDR_CID_ANY, opts->peer_port, NULL);
+    fd = vsock_stream_accept_deferred(VMADDR_CID_ANY, opts->peer_port, NULL);
     if (fd < 0)
     {
         perror("accept");

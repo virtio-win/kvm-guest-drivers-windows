@@ -110,29 +110,27 @@ typedef struct VirtIOBufferDescriptor VIOSOCK_SG_DESC, *PVIOSOCK_SG_DESC;
 
 #define LAST_RESERVED_PORT               1023
 #define MAX_PORT_RETRIES                 24
+
+// Each queued connection is a full socket
+#define VIOSOCK_BACKLOG_MAX              200
+#define VIOSOCK_BACKLOG_HINT_MAX         65535
 //////////////////////////////////////////////////////////////////////////
-#define VIOSOCK_TIMER_TOLERANCE          MSEC_TO_NANO(50)
-#define VIOSOCK_TIMER_TOLERANCE_TICKS    llTimerToleranceTicks
-#define VIOSOCK_TIMER_TIME_INCREMENT     ulTimeIncrement
-
-extern ULONG ulTimeIncrement;
-extern LONGLONG llTimerToleranceTicks;
-
 // All fields of VIOSOCK_TIMER must be read and written under the caller's lock
 // (e.g. WdfWaitLock or WdfSpinLock that guards the associated request list).
+// Deadlines are absolute KeQueryInterruptTime values (100 ns), MAXLONGLONG = none.
 typedef struct _VIOSOCK_TIMER
 {
     WDFTIMER Timer;
-    LONGLONG Deadline; // absolute tick count of expiry
+    LONGLONG Deadline; // armed expiry
     ULONG StartRefs;   // stop timer if refs = 0
 } VIOSOCK_TIMER, *PVIOSOCK_TIMER;
 
 // Per-request deadline tracking; must be accessed under the same lock as VIOSOCK_TIMER.
 // Deadline == MAXLONGLONG means no expiry. Always initialize with VIOSockTimerEntryInit
-// because WDF zero-initializes object contexts (Deadline=0 would look like tick 0 = expired).
+// because WDF zero-initializes object contexts (Deadline=0 would look expired).
 typedef struct _VIOSOCK_TIMER_ENTRY
 {
-    LONGLONG Deadline; // absolute tick count of expiry (MAXLONGLONG = no deadline, 0 = not initialized)
+    LONGLONG Deadline; // absolute interrupt time of expiry (MAXLONGLONG = no deadline)
 } VIOSOCK_TIMER_ENTRY, *PVIOSOCK_TIMER_ENTRY;
 
 #define VIOSOCK_DEVICE_NAME L"\\Device\\Viosock"
@@ -171,8 +169,6 @@ typedef struct _DEVICE_CONTEXT
     WDFLOOKASIDE TxSmallBufferMemoryList; // 2-page skb copy buffers (short sends, tail/credit-squeezed chunks)
     _Interlocked_ volatile LONG TxPktAllocated;
 
-    WDFLOOKASIDE AcceptMemoryList;
-
     // Events
     PVIOSOCK_VQ EvtVq;
     PVIRTIO_VSOCK_EVENT EvtVA;
@@ -199,7 +195,6 @@ typedef struct _DEVICE_CONTEXT
     _Guarded_by_(SelectLock) BOOLEAN PowerSuspended;
 
     WDFQUEUE IoCtlQueue;
-    WDFQUEUE CreateQueue;
     // Manual queue holding pended SIO_ADDRESS_LIST_CHANGE requests until the guest
     // CID changes on a transport reset (completed from VIOSockEvtVqProcess).
     WDFQUEUE AddrChangeQueue;
@@ -211,6 +206,7 @@ typedef struct _DEVICE_CONTEXT
     _Interlocked_ volatile LONG SocketId; // for debug
 
     VIRTIO_VSOCK_CONFIG Config;
+    BOOLEAN IndirectDesc; // VIRTIO_RING_F_INDIRECT_DESC negotiated
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetDeviceContext);
@@ -222,24 +218,30 @@ typedef enum _VIOSOCK_STATE
     VIOSOCK_STATE_CONNECTED = 2,
     VIOSOCK_STATE_CLOSING = 3,
     VIOSOCK_STATE_LISTEN = 4,
+    VIOSOCK_STATE_ACCEPTING = 5, // queued child of a conditional-accept listener, no RESPONSE sent yet
 } VIOSOCK_STATE;
 
-#define SOCK_CONTROL   0x01
-#define SOCK_BOUND     0x02
-#define SOCK_LINGER    0x04
-#define SOCK_NON_BLOCK 0x08
-#define SOCK_LOOPBACK  0x10
-#define SOCK_CLEANUP   0x20
-#define SOCK_CONNECT   0x40  // outbound: connect() was issued on this socket (distinguishes it from an accepted socket)
-#define SOCK_TX_WAIT   0x80  // a non-blocking send returned STATUS_CANT_WAIT; re-arm FD_WRITE when TX space reopens
-#define SOCK_RESET     0x100 // abortive reset (peer OP_RST or transport reset) — recv/send report WSAECONNRESET
+// clang-format off
+#define SOCK_DELETED            0x001 // the owner deleted the socket; only temporary references may still hold it
+#define SOCK_BOUND              0x002
+#define SOCK_LINGER             0x004
+#define SOCK_NON_BLOCK          0x008
+#define SOCK_LOOPBACK           0x010
+#define SOCK_CLEANUP            0x020
+#define SOCK_CONNECT            0x040 // outbound: connect() was issued on this socket (distinguishes it from an accepted socket)
+#define SOCK_TX_WAIT            0x080 // a non-blocking send returned STATUS_CANT_WAIT; re-arm FD_WRITE when TX space reopens
+#define SOCK_RESET              0x100 // abortive reset (peer OP_RST or transport reset) — recv/send report WSAECONNRESET
+#define SOCK_CONDITIONAL_ACCEPT 0x200 // SO_CONDITIONAL_ACCEPT: a child answers OP_RESPONSE only once accepted
+#define SOCK_ACCEPT_OFFERED     0x400 // queued child handed out by WAIT_FOR_LISTEN, invisible to other waiters
+#define SOCK_PEER_KNOWN         0x800 // dst is a real peer, the connection was set up; getpeername answers only when set
+// clang-format on
 
 //
 // WSAPoll entry point on the LSP path: ws2_32!WSAPoll packs the caller's
 // WSAPOLLFD array into a single WSAPOLLDATA and dispatches via WSPIoctl.
 // Kernel cannot include winsock2.h / mswsock.h, so mirror the layouts here.
 //
-#define SIO_EXT_POLL   _WSAIORW(IOC_WS2, 31)
+#define SIO_EXT_POLL _WSAIORW(IOC_WS2, 31)
 
 #ifndef POLLRDNORM
 #define POLLRDNORM 0x0100
@@ -304,25 +306,15 @@ C_ASSERT(FIELD_OFFSET(VIOSOCK_POLL_DATA, Result) == FIELD_OFFSET(VIOSOCK_POLL_DA
 C_ASSERT(FIELD_OFFSET(VIOSOCK_POLL_DATA, Fds) == FIELD_OFFSET(VIOSOCK_POLL_DATA32, Fds));
 C_ASSERT(FIELD_OFFSET(VIOSOCK_POLL_DATA, Timeout) == FIELD_OFFSET(VIOSOCK_POLL_DATA32, Timeout));
 
-typedef struct _VIOSOCK_ACCEPT_ENTRY
-{
-    LIST_ENTRY ListEntry;
-    WDFMEMORY Memory;
-    ULONG32 dst_cid;
-    ULONG32 dst_port;
-    ULONG32 peer_buf_alloc;
-    ULONG32 peer_fwd_cnt;
-    // Device ResetGeneration captured when this incoming connection (OP_REQUEST)
-    // was queued. A transport reset arriving before the accept completes bumps the
-    // generation, so VIOSockConnectedAdd rejects the accept instead of promoting a
-    // dead connection to CONNECTED.
-    ULONG Generation;
-} VIOSOCK_ACCEPT_ENTRY, *PVIOSOCK_ACCEPT_ENTRY;
+DECLARE_HANDLE(WDFSOCKET);
 
 typedef struct _SOCKET_CONTEXT
 {
 
-    WDFFILEOBJECT ThisSocket;
+    WDFSOCKET ThisSocket;
+    WDFDEVICE Device;
+    WDFFILEOBJECT File;     // owning file
+    volatile LONG RefCount; // the owner's reference plus temporary ones; the last one deletes the socket
 
     _Interlocked_ volatile LONG Flags;
     LONG SocketId; // for debug
@@ -384,11 +376,13 @@ typedef struct _SOCKET_CONTEXT
     _Guarded_by_(RxLock) WDFREQUEST PendedRequest;
     _Guarded_by_(RxLock) VIOSOCK_TIMER PendedTimer;
 
-    _Guarded_by_(RxLock) LIST_ENTRY AcceptList;
+    _Guarded_by_(RxLock) LIST_ENTRY AcceptList; // child sockets not accepted yet
     LONG Backlog;
-    _Interlocked_ volatile LONG AcceptPended;
+    _Interlocked_ volatile LONG AcceptCount; // queued children plus ones being created
+    _Interlocked_ volatile LONG AcceptReady; // queued children not offered to a waiter
+    LIST_ENTRY AcceptLink;                   // a child's entry in its listener's AcceptList
 
-    // Pending accept() requests (multiple), power-managed WDF queue on the listen
+    // Pending WAIT_FOR_LISTEN requests, power-managed WDF queue on the listen
     // socket. Framework-owned while parked, so it does not block the D0->Dx
     // transition. Matched against AcceptList by VIOSockAcceptProcessQueue.
     WDFQUEUE AcceptQueue;
@@ -410,31 +404,42 @@ typedef struct _SOCKET_CONTEXT
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SOCKET_CONTEXT, GetSocketContext);
 
+typedef struct _FILE_CONTEXT
+{
+    PSOCKET_CONTEXT Socket; // NULL for a control file
+} FILE_CONTEXT, *PFILE_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FILE_CONTEXT, GetFileContext);
+
 #define VIOSockIsFlag(s, f)            ((s)->Flags & (f))
 #define VIOSockSetFlag(s, f)           (InterlockedOr(&(s)->Flags, (f)) & (f))
 #define VIOSockResetFlag(s, f)         (InterlockedAnd(&(s)->Flags, ~(f)) & (f))
 
 #define VIOSockIsNonBlocking(s)        VIOSockIsFlag((s), SOCK_NON_BLOCK)
 
-#define GetSocketContextFromRequest(r) GetSocketContext(WdfRequestGetFileObject((r)))
+#define GetSocketContextFromFile(f)    (GetFileContext((f))->Socket)
+
+#define GetSocketContextFromRequest(r) GetSocketContextFromFile(WdfRequestGetFileObject((r)))
 
 #define GetDeviceContextFromRequest(r) GetDeviceContext(WdfFileObjectGetDevice(WdfRequestGetFileObject((r))))
 
-#define GetDeviceContextFromSocket(s)  GetDeviceContext(WdfFileObjectGetDevice((s)->ThisSocket))
+#define GetDeviceContextFromSocket(s)  GetDeviceContext((s)->Device)
 
-#define IsControlRequest(r)            VIOSockIsFlag(GetSocketContextFromRequest(r), SOCK_CONTROL)
+#define IsControlRequest(r)            (GetSocketContextFromRequest(r) == NULL)
 
 #define IsLoopbackSocket(s)            (VIOSockIsFlag(s, SOCK_LOOPBACK))
 
-__inline VOID VIOSockReferenceSocketObject(IN PSOCKET_CONTEXT pSocket)
+__inline VOID VIOSockDereferenceFileObject(IN PSOCKET_CONTEXT pSocket)
 {
-    ObReferenceObject(WdfFileObjectWdmGetFileObject(pSocket->ThisSocket));
+    ObDereferenceObject(WdfFileObjectWdmGetFileObject(pSocket->File));
 }
 
-__inline VOID VIOSockDereferenceSocketObject(IN PSOCKET_CONTEXT pSocket)
+_IRQL_requires_max_(DISPATCH_LEVEL) __inline VOID VIOSockSocketObjectReference(IN PSOCKET_CONTEXT pSocket)
 {
-    ObDereferenceObject(WdfFileObjectWdmGetFileObject(pSocket->ThisSocket));
+    InterlockedIncrement(&pSocket->RefCount);
 }
+
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID VIOSockSocketObjectDereference(IN PSOCKET_CONTEXT pSocket);
 
 //////////////////////////////////////////////////////////////////////////
 // Device functions
@@ -446,8 +451,12 @@ VIOSockInterruptInit(IN WDFDEVICE hDevice);
 
 //////////////////////////////////////////////////////////////////////////
 // Socket functions
-EVT_WDF_FILE_CLEANUP VIOSockCleanup;
-EVT_WDF_OBJECT_CONTEXT_CLEANUP VIOSockObjectCleanup;
+EVT_WDF_FILE_CLEANUP VIOSockEvtFileCleanup;
+EVT_WDF_OBJECT_CONTEXT_CLEANUP VIOSockFileObjectCleanup;
+
+_IRQL_requires_max_(DISPATCH_LEVEL) NTSTATUS VIOSockSocketObjectCreate(IN WDFDEVICE hDevice,
+                                                                       OUT PSOCKET_CONTEXT *ppSocket);
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID VIOSockSocketObjectDelete(IN PSOCKET_CONTEXT pSocket);
 
 NTSTATUS
 VIOSockCreate(IN WDFDEVICE WdfDevice, IN WDFREQUEST Request);
@@ -455,11 +464,26 @@ VIOSockCreate(IN WDFDEVICE WdfDevice, IN WDFREQUEST Request);
 NTSTATUS
 VIOSockDeviceControl(IN WDFREQUEST Request, IN ULONG IoControlCode, IN OUT size_t *pLength);
 
+NTSTATUS
+VIOSockDeferAccept(IN WDFREQUEST Request);
+
 WDFFILEOBJECT
-VIOSockGetSocketFromHandle(IN PDEVICE_CONTEXT pContext,
-                           IN ULONGLONG uSocket,
-                           IN BOOLEAN bIs32BitProcess,
-                           IN KPROCESSOR_MODE AccessMode);
+VIOSockGetFileFromHandle(IN PDEVICE_CONTEXT pContext,
+                         IN ULONGLONG uSocket,
+                         IN BOOLEAN bIs32BitProcess,
+                         IN KPROCESSOR_MODE AccessMode);
+
+NTSTATUS
+VIOSockGetRequestSocket(IN WDFREQUEST Request, IN ULONGLONG uSocket, OUT PSOCKET_CONTEXT *ppSocket);
+
+// Releases what VIOSockGetRequestSocket took for the same uSocket
+__inline VOID VIOSockPutRequestSocket(IN PSOCKET_CONTEXT pSocket, IN ULONGLONG uSocket)
+{
+    if (uSocket)
+    {
+        VIOSockDereferenceFileObject(pSocket);
+    }
+}
 
 VOID VIOSockHandleTransportReset(IN PDEVICE_CONTEXT pContext);
 
@@ -522,14 +546,16 @@ _Requires_lock_not_held_(pSocket->RxLock) __declspec(noinline) NTSTATUS VIOSockP
                                                                                                     IN PSOCKET_CONTEXT pSocket,
                                                                                                     OUT WDFREQUEST *Request);
 
-_Requires_lock_not_held_(pListenSocket->StateLock) NTSTATUS VIOSockAcceptInitSocket(PSOCKET_CONTEXT pAcceptSocket,
-                                                                                    PSOCKET_CONTEXT pListenSocket);
+_Requires_lock_not_held_(pListenSocket->RxLock) VOID VIOSockAcceptRequest(IN PSOCKET_CONTEXT pListenSocket,
+                                                                          IN PVIRTIO_VSOCK_HDR pPkt);
 
-_Requires_lock_not_held_(pListenSocket->RxLock) NTSTATUS VIOSockAcceptEnqueuePkt(IN PSOCKET_CONTEXT pListenSocket,
-                                                                                 IN PVIRTIO_VSOCK_HDR pPkt);
+_Requires_lock_not_held_(pListenSocket->RxLock) VOID VIOSockAcceptReset(IN PSOCKET_CONTEXT pListenSocket,
+                                                                        IN PVIRTIO_VSOCK_HDR pPkt);
 
-_Requires_lock_not_held_(pListenSocket->RxLock) VOID VIOSockAcceptRemovePkt(IN PSOCKET_CONTEXT pListenSocket,
-                                                                            IN PVIRTIO_VSOCK_HDR pPkt);
+__inline BOOLEAN VIOSockAcceptReady(IN PSOCKET_CONTEXT pListenSocket)
+{
+    return pListenSocket->AcceptReady > 0;
+}
 
 // Pair backlogged connections (AcceptList) with pending accept requests
 // (AcceptQueue). Safe to call from any context that just enqueued to
@@ -582,6 +608,12 @@ _Requires_lock_not_held_(pSocket->StateLock) VOID VIOSockEventSetBitLocked(IN PS
                                                                            IN ULONG uSetBit,
                                                                            IN NTSTATUS Status);
 
+_Requires_lock_held_(pSocket->StateLock) __inline VOID VIOSockEventClearBit(IN PSOCKET_CONTEXT pSocket,
+                                                                            IN ULONG uClearBit)
+{
+    pSocket->Events &= ~(1 << uClearBit);
+}
+
 _Requires_lock_not_held_(pSocket->StateLock) VOID VIOSockEventClearBitLocked(IN PSOCKET_CONTEXT pSocket,
                                                                              IN ULONG uClearBit);
 
@@ -627,7 +659,7 @@ typedef struct _VIOSOCK_TX_ENTRY
     LIST_ENTRY ListEntry;
     WDFMEMORY Memory;
     WDFREQUEST Request;
-    WDFFILEOBJECT Socket;
+    WDFSOCKET Socket;
     PVOID Buffer;           // skb copy buffer VA, NULL otherwise
     WDFMEMORY BufferMemory; // lookaside handle of Buffer, WDF_NO_HANDLE otherwise
 
@@ -699,56 +731,13 @@ __inline ULONG32 VIOSockTxHasSpace(IN PSOCKET_CONTEXT pSocket)
     return (llBytes > 0) ? (ULONG32)llBytes : 0;
 }
 
-_Requires_lock_not_held_(pSocket->StateLock) __inline ULONG32 VIOSockTxGetCredit(IN PSOCKET_CONTEXT pSocket,
-                                                                                 IN ULONG32 uCredit
-
-)
-{
-    ULONG32 uRet;
-
-    WdfSpinLockAcquire(pSocket->StateLock);
-    uRet = VIOSockTxHasSpace(pSocket);
-    if (uRet > uCredit)
-    {
-        uRet = uCredit;
-    }
-    pSocket->tx_cnt += uRet;
-    WdfSpinLockRelease(pSocket->StateLock);
-
-    return uRet;
-}
-
-_Requires_lock_not_held_(pSocket->StateLock) __inline VOID VIOSockTxPutCredit(IN PSOCKET_CONTEXT pSocket,
-                                                                              IN ULONG32 uCredit
-
-)
-{
-    WdfSpinLockAcquire(pSocket->StateLock);
-    pSocket->tx_cnt -= uCredit;
-    WdfSpinLockRelease(pSocket->StateLock);
-}
-
-_Requires_lock_not_held_(pSocket->StateLock) __inline ULONG32 VIOSockTxSpaceUpdate(IN PSOCKET_CONTEXT pSocket,
-                                                                                   IN PVIRTIO_VSOCK_HDR pPkt)
-{
-    ULONG32 uSpace;
-
-    WdfSpinLockAcquire(pSocket->StateLock);
-    pSocket->peer_buf_alloc = pPkt->buf_alloc;
-    pSocket->peer_fwd_cnt = pPkt->fwd_cnt;
-    uSpace = VIOSockTxHasSpace(pSocket);
-    WdfSpinLockRelease(pSocket->StateLock);
-
-    return uSpace;
-}
-
 __inline BOOLEAN VIOSockTxMoreReplies(IN PDEVICE_CONTEXT pContext)
 {
     return pContext->TxQueuedReply < (LONG)pContext->RxPktNum;
 }
 
 _Requires_lock_not_held_(pContext->TxLock) VOID VIOSockTxCleanup(PDEVICE_CONTEXT pContext,
-                                                                 WDFFILEOBJECT Socket,
+                                                                 WDFSOCKET Socket,
                                                                  NTSTATUS Status);
 
 VOID VIOSockWriteIoSuspend(IN PDEVICE_CONTEXT pContext);
@@ -814,12 +803,6 @@ _Requires_lock_not_held_(pSocket->StateLock) __inline VOID VIOSockEventSetReadBi
     }
 }
 
-_Requires_lock_not_held_(pSocket->StateLock) VOID VIOSockRxPktHandleConnecting(IN PSOCKET_CONTEXT pSocket,
-                                                                               IN PVIRTIO_VSOCK_HDR pPkt,
-                                                                               IN BOOLEAN bTxHasSpace);
-
-VOID VIOSockRxPktHandleDisconnecting(IN PSOCKET_CONTEXT pSocket, IN PVIRTIO_VSOCK_HDR pPkt);
-
 NTSTATUS
 VIOSockReadQueueInit(IN WDFDEVICE hDevice);
 
@@ -881,51 +864,23 @@ _IRQL_requires_max_(PASSIVE_LEVEL) VOID VIOSockEvtVqCleanup(IN PDEVICE_CONTEXT p
 _IRQL_requires_max_(DISPATCH_LEVEL) VOID VIOSockEvtVqProcess(IN PDEVICE_CONTEXT pContext);
 
 //////////////////////////////////////////////////////////////////////////
-__inline LONGLONG VIOSockTimerTimeoutToTicks(IN LONGLONG Timeout)
+__inline LONGLONG VIOSockTimerDeadlineRemaining(IN LONGLONG Deadline)
 {
-    // round up, so a timeout shorter than a tick does not expire at once
-    return (Timeout + VIOSOCK_TIMER_TIME_INCREMENT - 1) / VIOSOCK_TIMER_TIME_INCREMENT;
-}
+    LONGLONG llRemaining = Deadline - (LONGLONG)KeQueryInterruptTime();
 
-__inline LONGLONG VIOSockTimerTicksToTimeout(IN LONGLONG Ticks)
-{
-    return Ticks * VIOSOCK_TIMER_TIME_INCREMENT;
-}
-
-__inline LONGLONG VIOSockTimerTicksToDeadline(IN LONGLONG Ticks)
-{
-    LARGE_INTEGER liTicks;
-
-    KeQueryTickCount(&liTicks);
-    return liTicks.QuadPart + Ticks;
-}
-
-__inline LONGLONG VIOSockTimerDeadlineRemainingTicks(IN LONGLONG Deadline)
-{
-    LARGE_INTEGER liNow;
-    LONGLONG llRemaining;
-
-    KeQueryTickCount(&liNow);
-    llRemaining = (Deadline - liNow.QuadPart);
     return llRemaining > 0 ? llRemaining : 0;
 }
 
-// The tolerance only batches completions in the timer workers; a request is not failed early.
 __inline BOOLEAN VIOSockTimerDeadlineIsExpired(IN LONGLONG Deadline)
 {
-    return VIOSockTimerDeadlineRemainingTicks(Deadline) == 0;
+    return VIOSockTimerDeadlineRemaining(Deadline) == 0;
 }
 
+// KeQueryInterruptTime lags real time by up to a clock tick, so a timeout may complete
+// up to that much early; a precise clock (QPC) would fix it
 __inline LONGLONG VIOSockTimerTimeoutToDeadline(IN LONGLONG Timeout)
 {
-    return Timeout == MAXLONGLONG ? MAXLONGLONG : VIOSockTimerTicksToDeadline(VIOSockTimerTimeoutToTicks(Timeout));
-}
-
-// Caller must ensure Deadline != MAXLONGLONG; passing MAXLONGLONG overflows on multiply.
-__inline LONGLONG VIOSockTimerDeadlineToTimeout(IN LONGLONG Deadline)
-{
-    return Deadline == MAXLONGLONG ? MAXLONGLONG
-                                   : VIOSockTimerTicksToTimeout(VIOSockTimerDeadlineRemainingTicks(Deadline));
+    return Timeout == MAXLONGLONG ? MAXLONGLONG : (LONGLONG)KeQueryInterruptTime() + Timeout;
 }
 
 __inline BOOLEAN VIOSockTimerEntryIsSet(IN PVIOSOCK_TIMER_ENTRY pEntry)
@@ -938,18 +893,7 @@ __inline VOID VIOSockTimerEntryInit(IN PVIOSOCK_TIMER_ENTRY pEntry)
     pEntry->Deadline = MAXLONGLONG;
 }
 
-__inline LONGLONG VIOSockTimerEntryRemainingTicks(IN PVIOSOCK_TIMER_ENTRY pEntry)
-{
-    if (!VIOSockTimerEntryIsSet(pEntry))
-    {
-        return MAXLONGLONG;
-    }
-
-    return VIOSockTimerDeadlineRemainingTicks(pEntry->Deadline);
-}
-
-// Safe to call without a prior IsSet check: MAXLONGLONG - now is always a large positive
-// value, so RemainingTicks > 0 and the function returns FALSE for unset entries.
+// FALSE for an unset entry: MAXLONGLONG is never reached
 __inline BOOLEAN VIOSockTimerEntryIsExpired(IN PVIOSOCK_TIMER_ENTRY pEntry)
 {
     return VIOSockTimerDeadlineIsExpired(pEntry->Deadline);
@@ -958,6 +902,8 @@ __inline BOOLEAN VIOSockTimerEntryIsExpired(IN PVIOSOCK_TIMER_ENTRY pEntry)
 NTSTATUS VIOSockTimerCreate(IN PVIOSOCK_TIMER pTimer, IN WDFOBJECT ParentObject, IN PFN_WDF_TIMER EvtTimerFunc);
 
 VOID VIOSockTimerStartDeadline(IN PVIOSOCK_TIMER pTimer, IN PVIOSOCK_TIMER_ENTRY pEntry OPTIONAL, IN LONGLONG Deadline);
+
+VOID VIOSockTimerSetDeadline(IN PVIOSOCK_TIMER pTimer, IN LONGLONG Deadline);
 
 __inline VOID VIOSockTimerStartTimeout(IN PVIOSOCK_TIMER pTimer,
                                        IN PVIOSOCK_TIMER_ENTRY pEntry OPTIONAL,
@@ -968,29 +914,6 @@ __inline VOID VIOSockTimerStartTimeout(IN PVIOSOCK_TIMER pTimer,
     {
         VIOSockTimerStartDeadline(pTimer, pEntry, VIOSockTimerTimeoutToDeadline(Timeout));
     }
-}
-
-__inline VOID VIOSockTimerSetDeadline(IN PVIOSOCK_TIMER pTimer, IN LONGLONG Deadline)
-{
-    LONGLONG Timeout;
-
-    ASSERT(Deadline > 0);
-    if (!Deadline || Deadline == MAXLONGLONG)
-    {
-        ASSERT(!pTimer->StartRefs);
-        pTimer->Deadline = MAXLONGLONG;
-        return;
-    }
-
-    pTimer->Deadline = Deadline;
-    Timeout = VIOSockTimerDeadlineToTimeout(Deadline);
-    WdfTimerStart(pTimer->Timer, -Timeout);
-}
-
-__inline VOID VIOSockTimerSetTimeout(IN PVIOSOCK_TIMER pTimer, IN LONGLONG Timeout)
-{
-    ASSERT(Timeout > 0);
-    VIOSockTimerSetDeadline(pTimer, VIOSockTimerTimeoutToDeadline(Timeout));
 }
 
 __inline VOID VIOSockTimerCancel(IN PVIOSOCK_TIMER pTimer)

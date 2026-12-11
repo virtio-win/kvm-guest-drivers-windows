@@ -40,6 +40,12 @@
 #define IOCTL_GET_CONFIG              DEFINE_DEVICE_IOCTL(1)
 #define IOCTL_SELECT                  DEFINE_DEVICE_IOCTL(2)
 #define IOCTL_GET_AF                  DEFINE_DEVICE_IOCTL(3)
+// Accepted on any viosock file. Input: an optional ULONGLONG socket handle to
+// describe instead of the target file; a foreign one fails with STATUS_INVALID_HANDLE.
+#define IOCTL_SOCKET_INFO             DEFINE_DEVICE_IOCTL(4)
+// Reject or put back a connection handed out by IOCTL_SOCKET_WAIT_FOR_LISTEN. Accepted on any
+// viosock file: a pended wait holds a synchronous listener's file, so the lib names it by handle.
+#define IOCTL_SOCKET_DEFER_ACCEPT     DEFINE_DEVICE_IOCTL(5)
 
 // socket ioctls
 #define IOCTL_SOCKET_BIND             DEFINE_SOCKET_IOCTL(1)
@@ -65,6 +71,10 @@
 // or gathered sends go through IOCTL_SOCKET_SEND_EX (locked MDL chain).
 #define IOCTL_SOCKET_SEND             CTL_CODE(FILE_DEVICE_SOCKET, 0x800 | (14), METHOD_BUFFERED, FILE_WRITE_ACCESS)
 #define IOCTL_SOCKET_SEND_EX          DEFINE_SOCKET_IOCTL(15)
+// On a listen socket: hand out a queued connection (VIRTIO_VSOCK_LISTEN_RESPONSE),
+// waiting for one on a blocking socket. The create that names its sequence accepts it;
+// it and IOCTL_SOCKET_DEFER_ACCEPT fail with STATUS_CONNECTION_ABORTED once the connection is gone.
+#define IOCTL_SOCKET_WAIT_FOR_LISTEN  DEFINE_SOCKET_IOCTL(16)
 
 /*VSOCK address family value*/
 #ifndef AF_VSOCK
@@ -84,9 +94,38 @@ typedef enum _VIRTIO_VSOCK_TYPE
 
 typedef struct _VIRTIO_VSOCK_PARAMS
 {
-    ULONGLONG Socket;
+    ULONGLONG Socket; // listen socket for an accept
     VIRTIO_VSOCK_TYPE Type;
+    ULONG32 Sequence; // accept: the connection from IOCTL_SOCKET_WAIT_FOR_LISTEN
 } VIRTIO_VSOCK_PARAMS, *PVIRTIO_VSOCK_PARAMS;
+
+typedef struct _VIRTIO_VSOCK_LISTEN_RESPONSE
+{
+    ULONG32 Sequence;
+    ULONG32 RemoteCid;
+    ULONG32 RemotePort;
+    ULONG32 LocalCid;
+    ULONG32 LocalPort;
+} VIRTIO_VSOCK_LISTEN_RESPONSE, *PVIRTIO_VSOCK_LISTEN_RESPONSE;
+
+typedef enum _VIRTIO_VSOCK_DEFER_ACTION
+{
+    VIRTIO_VSOCK_DEFER_RETURN = 0, // the accept failed: back in the queue, FD_ACCEPT re-armed
+    VIRTIO_VSOCK_DEFER_POSTPONE,   // CF_DEFER: back in the queue without FD_ACCEPT
+    VIRTIO_VSOCK_DEFER_REJECT,     // reset the connection
+} VIRTIO_VSOCK_DEFER_ACTION;
+
+typedef struct _VIRTIO_VSOCK_DEFER_ACCEPT
+{
+    ULONG32 Sequence;
+    VIRTIO_VSOCK_DEFER_ACTION Action;
+    ULONGLONG Socket; // listen socket handle, 0 = the target file
+} VIRTIO_VSOCK_DEFER_ACCEPT, *PVIRTIO_VSOCK_DEFER_ACCEPT;
+
+typedef struct _VIRTIO_VSOCK_SOCKET_INFO
+{
+    VIRTIO_VSOCK_TYPE Type; // 0 for a control file
+} VIRTIO_VSOCK_SOCKET_INFO, *PVIRTIO_VSOCK_SOCKET_INFO;
 
 #ifndef MSG_PEEK
 #define MSG_PEEK 0x2

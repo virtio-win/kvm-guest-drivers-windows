@@ -207,6 +207,7 @@ VioWskControlSocket(_In_ PWSK_SOCKET Socket,
 {
     KEVENT Event;
     PIRP IOCTLIrp = NULL;
+    EWSKState State = wsksUndefined;
     PVIOSOCKET_COMPLETION_CONTEXT CompContext = NULL;
     NTSTATUS Status = STATUS_UNSUCCESSFUL;
     PVIOWSK_SOCKET pSocket = CONTAINING_RECORD(Socket, VIOWSK_SOCKET, WskSocket);
@@ -249,6 +250,7 @@ VioWskControlSocket(_In_ PWSK_SOCKET Socket,
         if (Status == STATUS_PENDING)
         {
             KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
+            Status = Irp->IoStatus.Status;
         }
 
         if (OutputSizeReturned)
@@ -321,7 +323,20 @@ VioWskControlSocket(_In_ PWSK_SOCKET Socket,
         goto CompleteIrp;
     }
 
-    CompContext = WskCompContextAlloc((RequestType == WskIoctl ? wsksSingleIOCTL : wsksFinished), pSocket, Irp, NULL);
+    switch (RequestType)
+    {
+        case WskIoctl:
+            State = wsksSingleIOCTL;
+            break;
+        case WskGetOption:
+            State = wsksGetOption;
+            break;
+        default:
+            State = wsksFinished;
+            break;
+    }
+
+    CompContext = WskCompContextAlloc(State, pSocket, Irp, NULL);
     if (!CompContext)
     {
         Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -501,9 +516,10 @@ VioWskAccept(_In_ PWSK_SOCKET ListenSocket,
         goto Exit;
     }
 
+    // Flags is reserved (zero) for WskAccept; an accepted socket is always a connection socket.
     Status = VioWskSocketInternal(pListenSocket->Client,
                                   pListenSocket,
-                                  Flags,
+                                  WSK_FLAG_CONNECTION_SOCKET,
                                   AcceptSocketContext,
                                   AcceptSocketDispatch,
                                   NULL,
@@ -796,9 +812,8 @@ WSKAPI
 VioWskDisconnect(_In_ PWSK_SOCKET Socket, _In_opt_ PWSK_BUF Buffer, _In_ ULONG Flags, _Inout_ PIRP Irp)
 {
     PIRP SendIrp = NULL;
-    ULONG How = 2; // SD_BOTH
+    ULONG How = 1; // SD_SEND: a graceful disconnect leaves receive open
     ULONG firstMdlLength = 0;
-    ULONG lastMdlLength = 0;
     NTSTATUS Status = STATUS_UNSUCCESSFUL;
     PVIOSOCKET_COMPLETION_CONTEXT CompContext = NULL;
     PVIOWSK_SOCKET pSocket = CONTAINING_RECORD(Socket, VIOWSK_SOCKET, WskSocket);
@@ -825,7 +840,7 @@ VioWskDisconnect(_In_ PWSK_SOCKET Socket, _In_opt_ PWSK_BUF Buffer, _In_ ULONG F
         goto CompleteIrp;
     }
 
-    Status = WskBufferValidate(Buffer, &firstMdlLength, &lastMdlLength);
+    Status = WskBufferValidate(Buffer, &firstMdlLength);
     if (!NT_SUCCESS(Status))
     {
         goto CompleteIrp;
@@ -850,7 +865,7 @@ VioWskDisconnect(_In_ PWSK_SOCKET Socket, _In_opt_ PWSK_BUF Buffer, _In_ ULONG F
     }
 
     CompContext->Specific.Transfer.CurrentMdlSize = firstMdlLength;
-    CompContext->Specific.Transfer.LastMdlSize = lastMdlLength;
+    CompContext->Specific.Transfer.RemainingSize = Buffer->Length - firstMdlLength;
     CompContext->Specific.Transfer.NextMdl = Buffer->Mdl->Next;
     Status = WskCompContextSendIrp(CompContext, SendIrp);
     WskCompContextDereference(CompContext);
@@ -942,14 +957,14 @@ VioWskConnectEx(_In_ PWSK_SOCKET Socket,
 
     if (Buffer && Buffer->Length > 0)
     {
-        Status = WskBufferValidate(Buffer,
-                                   &CompContext->Specific.Transfer.CurrentMdlSize,
-                                   &CompContext->Specific.Transfer.LastMdlSize);
+        Status = WskBufferValidate(Buffer, &CompContext->Specific.Transfer.CurrentMdlSize);
         if (!NT_SUCCESS(Status))
         {
+            WskCompContextDereference(CompContext);
             goto FreeConnIrp;
         }
 
+        CompContext->Specific.Transfer.RemainingSize = Buffer->Length - CompContext->Specific.Transfer.CurrentMdlSize;
         CompContext->Specific.Transfer.NextMdl = Buffer->Mdl;
         CompContext->Specific.Transfer.CurrentMdlOffset = Buffer->Offset;
     }
@@ -966,7 +981,7 @@ VioWskConnectEx(_In_ PWSK_SOCKET Socket,
 FreeConnIrp:
     if (ConnIrp)
     {
-        IoFreeIrp(ConnIrp);
+        VioWskIrpFree(ConnIrp, NULL, FALSE);
     }
 CompleteIrp:
     if (Irp)

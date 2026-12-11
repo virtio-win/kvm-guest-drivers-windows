@@ -43,7 +43,7 @@ EVT_WDF_DEVICE_SELF_MANAGED_IO_SUSPEND VIOSockEvtDeviceSelfManagedIoSuspend;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_RESTART VIOSockEvtDeviceSelfManagedIoRestart;
 
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL VIOSockEvtIoDeviceControl;
-EVT_WDF_IO_QUEUE_IO_DEFAULT VIOSockEvtIoCreate;
+EVT_WDF_DEVICE_FILE_CREATE VIOSockEvtFileCreate;
 EVT_WDF_IO_IN_CALLER_CONTEXT VIOSockEvtIoInCallerContext;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP VIOSockSgCtxCleanup;
 EVT_WDF_REQUEST_CANCEL VIOSockSelectCancel;
@@ -61,18 +61,20 @@ VIOSockDeviceGetConfig(IN WDFREQUEST Request, OUT size_t *pLength);
 NTSTATUS
 VIOSockDeviceGetAf(IN WDFREQUEST Request, OUT size_t *pLength);
 
+static NTSTATUS VIOSockDeviceGetSocketInfo(IN WDFREQUEST Request, IN size_t InputBufferLength, OUT size_t *pLength);
+
 typedef struct _VIOSOCK_SELECT_HANDLE
 {
     ULONGLONG hSocket;
-    WDFFILEOBJECT Socket;
+    WDFFILEOBJECT File;
 } VIOSOCK_SELECT_HANDLE, *PVIOSOCK_SELECT_HANDLE;
 
 typedef struct _VIOSOCK_POLL_HANDLE
 {
-    ULONGLONG hSocket;    // user-mode handle (echoed back to user buffer)
-    WDFFILEOBJECT Socket; // WDF_NO_HANDLE => bad fd; Revents pre-tagged with POLLNVAL or 0
-    USHORT Events;        // requested mask snapshot
-    USHORT Revents;       // current output (sticky for POLLNVAL)
+    ULONGLONG hSocket;  // user-mode handle (echoed back to user buffer)
+    WDFFILEOBJECT File; // WDF_NO_HANDLE => bad fd; Revents pre-tagged with POLLNVAL or 0
+    USHORT Events;      // requested mask snapshot
+    USHORT Revents;     // current output (sticky for POLLNVAL)
 } VIOSOCK_POLL_HANDLE, *PVIOSOCK_POLL_HANDLE;
 
 typedef enum _VIOSOCK_PKT_TYPE
@@ -169,8 +171,9 @@ VIOSockPoll(IN WDFREQUEST Request,
 
 #pragma alloc_text(PAGE, VIOSockDeviceGetConfig)
 #pragma alloc_text(PAGE, VIOSockDeviceGetAf)
+#pragma alloc_text(PAGE, VIOSockDeviceGetSocketInfo)
 #pragma alloc_text(PAGE, VIOSockEvtIoDeviceControl)
-#pragma alloc_text(PAGE, VIOSockEvtIoCreate)
+#pragma alloc_text(PAGE, VIOSockEvtFileCreate)
 #pragma alloc_text(PAGE, VIOSockSelectInit)
 #pragma alloc_text(PAGE, VIOSockSelectCleanupFds)
 #pragma alloc_text(PAGE, VIOSockPollCleanupPkt)
@@ -611,20 +614,12 @@ VIOSockEvtDeviceAdd(IN WDFDRIVER Driver, IN PWDFDEVICE_INIT DeviceInit)
         return status;
     }
 
-    // Configure file object callbacks.
-    // Create is not handled here: it is routed to a dedicated I/O queue below (see
-    // WdfDeviceConfigureRequestDispatching for WdfRequestTypeCreate). This is required
-    // so that accept() - which is dispatched as IRP_MJ_CREATE - can be parked on the
-    // listen socket's AcceptQueue via WdfRequestForwardToIoQueue (which is only
-    // legal for requests obtained from an I/O queue).
-    WDF_FILEOBJECT_CONFIG_INIT(&fileConfig,
-                               WDF_NO_EVENT_CALLBACK, // Create (routed to the create queue)
-                               WDF_NO_EVENT_CALLBACK, // Close
-                               VIOSockCleanup);
+    // Create runs in the caller's context: an accept's create references the listener by handle
+    WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, VIOSockEvtFileCreate, WDF_NO_EVENT_CALLBACK, VIOSockEvtFileCleanup);
     fileConfig.FileObjectClass = WdfFileObjectWdfCanUseFsContext;
 
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, SOCKET_CONTEXT);
-    Attributes.EvtCleanupCallback = VIOSockObjectCleanup;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, FILE_CONTEXT);
+    Attributes.EvtCleanupCallback = VIOSockFileObjectCleanup;
 
     WdfDeviceInitSetFileObjectConfig(DeviceInit, &fileConfig, &Attributes);
 
@@ -671,22 +666,6 @@ VIOSockEvtDeviceAdd(IN WDFDRIVER Driver, IN PWDFDEVICE_INIT DeviceInit)
 
     pContext->ThisDevice = hDevice;
 
-    WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
-    Attributes.ParentObject = hDevice;
-
-    status = WdfLookasideListCreate(&Attributes,
-                                    sizeof(VIOSOCK_ACCEPT_ENTRY),
-                                    NonPagedPoolNx,
-                                    &Attributes,
-                                    VIOSOCK_DRIVER_MEMORY_TAG,
-                                    &pContext->AcceptMemoryList);
-
-    if (!NT_SUCCESS(status))
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "WdfLookasideListCreate failed: 0x%x\n", status);
-        return status;
-    }
-
     // Create parallel queue for IoCtl requests.
     // Power-managed: IOCTL_SELECT / WSAPoll are held driver-owned (cancelable) for an
     // indeterminate time on this queue. Rather than hang the D0->Dx transition, they are
@@ -712,34 +691,6 @@ VIOSockEvtDeviceAdd(IN WDFDRIVER Driver, IN PWDFDEVICE_INIT DeviceInit)
         TraceEvents(TRACE_LEVEL_ERROR,
                     DBG_INIT,
                     "WdfDeviceConfigureRequestDispatching failed (IoCtrl Queue): 0x%x\n",
-                    status);
-        return status;
-    }
-
-    // Create parallel queue for Create (IRP_MJ_CREATE) requests.
-    // Not power-managed: a create is a short setup operation that should complete
-    // regardless of power state. The long-lived accept() park happens on the listen
-    // socket's power-managed AcceptQueue, to which VIOSockAcceptForward forwards the
-    // create request (legal because the request is now obtained from this queue).
-    WDF_IO_QUEUE_CONFIG_INIT(&queueConfig, WdfIoQueueDispatchParallel);
-    queueConfig.EvtIoDefault = VIOSockEvtIoCreate;
-    queueConfig.PowerManaged = WdfFalse;
-
-    status = WdfIoQueueCreate(hDevice, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, &pContext->CreateQueue);
-
-    if (!NT_SUCCESS(status))
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "WdfIoQueueCreate failed (Create Queue): 0x%x\n", status);
-        return status;
-    }
-
-    status = WdfDeviceConfigureRequestDispatching(hDevice, pContext->CreateQueue, WdfRequestTypeCreate);
-
-    if (!NT_SUCCESS(status))
-    {
-        TraceEvents(TRACE_LEVEL_ERROR,
-                    DBG_INIT,
-                    "WdfDeviceConfigureRequestDispatching failed (Create Queue): 0x%x\n",
                     status);
         return status;
     }
@@ -842,6 +793,7 @@ static NTSTATUS VIOSockEvtDevicePrepareHardware(IN WDFDEVICE Device,
         TraceEvents(TRACE_LEVEL_ERROR, DBG_HW_ACCESS, "VirtIOWdfSetDriverFeatures failed: 0x%x\n", status);
         VirtIOWdfSetDriverFailed(&pContext->VDevice);
     }
+    pContext->IndirectDesc = virtio_is_feature_enabled(u64GuestFeatures, VIRTIO_RING_F_INDIRECT_DESC);
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_HW_ACCESS, "<-- %s\n", __FUNCTION__);
     return status;
@@ -1031,6 +983,55 @@ static NTSTATUS VIOSockDeviceGetAf(IN WDFREQUEST Request, OUT size_t *pLength)
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS VIOSockDeviceGetSocketInfo(IN WDFREQUEST Request, IN size_t InputBufferLength, OUT size_t *pLength)
+{
+    PSOCKET_CONTEXT pSocket;
+    ULONGLONG uSocket = 0;
+    PVIRTIO_VSOCK_SOCKET_INFO pInfo;
+    NTSTATUS status;
+
+    PAGED_CODE();
+
+    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_IOCTLS, "--> %s\n", __FUNCTION__);
+
+    if (InputBufferLength)
+    {
+        PULONGLONG puSocket;
+
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*puSocket), (PVOID *)&puSocket, NULL);
+        if (!NT_SUCCESS(status))
+        {
+            TraceEvents(TRACE_LEVEL_ERROR, DBG_IOCTLS, "WdfRequestRetrieveInputBuffer failed 0x%x\n", status);
+            return status;
+        }
+        uSocket = *puSocket;
+    }
+
+    // Every failure reads as foreign, so the lib never mistakes it for a device error
+    status = VIOSockGetRequestSocket(Request, uSocket, &pSocket);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+
+    // retrieved after the input is consumed: both share the METHOD_BUFFERED system buffer
+    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*pInfo), (PVOID *)&pInfo, NULL);
+    if (NT_SUCCESS(status))
+    {
+        pInfo->Type = pSocket ? pSocket->type : 0;
+        *pLength = sizeof(*pInfo);
+    }
+    else
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_IOCTLS, "WdfRequestRetrieveOutputBuffer failed 0x%x\n", status);
+    }
+
+    VIOSockPutRequestSocket(pSocket, uSocket);
+
+    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_IOCTLS, "<-- %s, status: 0x%08x\n", __FUNCTION__, status);
+    return status;
+}
+
 static VOID VIOSockEvtIoDeviceControl(IN WDFQUEUE Queue,
                                       IN WDFREQUEST Request,
                                       IN size_t OutputBufferLength,
@@ -1058,6 +1059,14 @@ static VOID VIOSockEvtIoDeviceControl(IN WDFQUEUE Queue,
             status = VIOSockDeviceGetAf(Request, &Length);
             break;
 
+        case IOCTL_SOCKET_INFO:
+            status = VIOSockDeviceGetSocketInfo(Request, InputBufferLength, &Length);
+            break;
+
+        case IOCTL_SOCKET_DEFER_ACCEPT:
+            status = VIOSockDeferAccept(Request);
+            break;
+
         default:
             if (IsControlRequest(Request))
             {
@@ -1078,19 +1087,13 @@ static VOID VIOSockEvtIoDeviceControl(IN WDFQUEUE Queue,
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_IOCTLS, "<-- %s, status: 0x%08x\n", __FUNCTION__, status);
 }
 
-static VOID VIOSockEvtIoCreate(IN WDFQUEUE Queue, IN WDFREQUEST Request)
+static VOID VIOSockEvtFileCreate(IN WDFDEVICE WdfDevice, IN WDFREQUEST Request, IN WDFFILEOBJECT File)
 {
-    WDFDEVICE WdfDevice = WdfIoQueueGetDevice(Queue);
-    NTSTATUS status;
+    UNREFERENCED_PARAMETER(File);
 
     PAGED_CODE();
 
-    status = VIOSockCreate(WdfDevice, Request);
-
-    if (status != STATUS_PENDING)
-    {
-        WdfRequestComplete(Request, status);
-    }
+    WdfRequestComplete(Request, VIOSockCreate(WdfDevice, Request));
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -1149,11 +1152,11 @@ static VOID VIOSockSelectCleanupFds(IN PVIOSOCK_SELECT_PKT pPkt,
 
     for (i = 0; i < pPkt->FdCount[iFdSet]; ++i)
     {
-        ASSERT(pHandleSet[i].Socket);
+        ASSERT(pHandleSet[i].File);
 
-        InterlockedDecrement(&GetSocketContext(pHandleSet[i].Socket)->SelectRefs[iFdSet]); // dereference socket
-        VIOSockDereferenceSocketObject(GetSocketContext(pHandleSet[i].Socket));
-        pHandleSet[i].Socket = WDF_NO_HANDLE;
+        InterlockedDecrement(&GetSocketContextFromFile(pHandleSet[i].File)->SelectRefs[iFdSet]); // dereference socket
+        VIOSockDereferenceFileObject(GetSocketContextFromFile(pHandleSet[i].File));
+        pHandleSet[i].File = WDF_NO_HANDLE;
     }
 
     pPkt->FdCount[iFdSet] = 0;
@@ -1187,9 +1190,9 @@ static VOID VIOSockPollCleanupPkt(IN PVIOSOCK_SELECT_PKT pPkt)
     {
         PVIOSOCK_POLL_HANDLE pPollFd = &pPkt->PollFds[i];
 
-        if (pPollFd->Socket != WDF_NO_HANDLE)
+        if (pPollFd->File != WDF_NO_HANDLE)
         {
-            PSOCKET_CONTEXT pSocket = GetSocketContext(pPollFd->Socket);
+            PSOCKET_CONTEXT pSocket = GetSocketContextFromFile(pPollFd->File);
 
             if (pPollFd->Events & (POLLRDNORM | POLLHUP | POLLERR))
             {
@@ -1201,8 +1204,8 @@ static VOID VIOSockPollCleanupPkt(IN PVIOSOCK_SELECT_PKT pPkt)
             }
             InterlockedDecrement(&pSocket->SelectRefs[FDSET_EXCPT]);
 
-            VIOSockDereferenceSocketObject(GetSocketContext(pPollFd->Socket));
-            pPollFd->Socket = WDF_NO_HANDLE;
+            VIOSockDereferenceFileObject(GetSocketContextFromFile(pPollFd->File));
+            pPollFd->File = WDF_NO_HANDLE;
         }
     }
 
@@ -1235,7 +1238,7 @@ __inline BOOLEAN VIOSockSelectPeerClosed(IN PSOCKET_CONTEXT pSocket)
 
 __inline BOOLEAN VIOSockSelectReadable(IN PSOCKET_CONTEXT pSocket)
 {
-    return VIOSockRxReadReady(pSocket) || !!pSocket->AcceptPended || VIOSockSelectPeerClosed(pSocket);
+    return VIOSockRxReadReady(pSocket) || VIOSockAcceptReady(pSocket) || VIOSockSelectPeerClosed(pSocket);
 }
 
 __inline BOOLEAN VIOSockSelectWritable(IN PSOCKET_CONTEXT pSocket)
@@ -1257,7 +1260,7 @@ static USHORT VIOSockMapEventsToPollRevents(IN PSOCKET_CONTEXT pSocket, IN USHOR
     PAGED_CODE();
 
     // Read side: readable (>= SO_RCVLOWAT bytes buffered) or a pending accept
-    if (VIOSockRxReadReady(pSocket) || pSocket->AcceptPended)
+    if (VIOSockRxReadReady(pSocket) || VIOSockAcceptReady(pSocket))
     {
         revents |= POLLRDNORM;
     }
@@ -1306,7 +1309,7 @@ static BOOLEAN VIOSockSelectCheckPkt(IN PVIOSOCK_SELECT_PKT pPkt)
     pFds->fd_count = 0;
     for (i = 0; i < pPkt->FdCount[FDSET_READ]; ++i)
     {
-        PSOCKET_CONTEXT pSocket = GetSocketContext(pHandleSet[i].Socket);
+        PSOCKET_CONTEXT pSocket = GetSocketContextFromFile(pHandleSet[i].File);
         if (VIOSockSelectReadable(pSocket))
         {
             pFds->fd_array[pFds->fd_count++] = pHandleSet[i].hSocket;
@@ -1324,7 +1327,7 @@ static BOOLEAN VIOSockSelectCheckPkt(IN PVIOSOCK_SELECT_PKT pPkt)
     pFds->fd_count = 0;
     for (i = 0; i < pPkt->FdCount[FDSET_WRITE]; ++i)
     {
-        PSOCKET_CONTEXT pSocket = GetSocketContext(pHandleSet[i].Socket);
+        PSOCKET_CONTEXT pSocket = GetSocketContextFromFile(pHandleSet[i].File);
         if (VIOSockSelectWritable(pSocket))
         {
             pFds->fd_array[pFds->fd_count++] = pHandleSet[i].hSocket;
@@ -1342,7 +1345,7 @@ static BOOLEAN VIOSockSelectCheckPkt(IN PVIOSOCK_SELECT_PKT pPkt)
     pFds->fd_count = 0;
     for (i = 0; i < pPkt->FdCount[FDSET_EXCPT]; ++i)
     {
-        PSOCKET_CONTEXT pSocket = GetSocketContext(pHandleSet[i].Socket);
+        PSOCKET_CONTEXT pSocket = GetSocketContextFromFile(pHandleSet[i].File);
         if (VIOSockSelectConnectFailed(pSocket) || VIOSockIsFlag(pSocket, SOCK_CLEANUP))
         {
             pFds->fd_array[pFds->fd_count++] = pHandleSet[i].hSocket;
@@ -1426,9 +1429,9 @@ static BOOLEAN VIOSockPollCheckPkt(IN PVIOSOCK_SELECT_PKT pPkt)
     {
         PVIOSOCK_POLL_HANDLE pPollFd = &pPkt->PollFds[i];
 
-        if (pPollFd->Socket != WDF_NO_HANDLE)
+        if (pPollFd->File != WDF_NO_HANDLE)
         {
-            pPollFd->Revents = VIOSockMapEventsToPollRevents(GetSocketContext(pPollFd->Socket), pPollFd->Events);
+            pPollFd->Revents = VIOSockMapEventsToPollRevents(GetSocketContextFromFile(pPollFd->File), pPollFd->Events);
         }
         if (pPollFd->Revents)
         {
@@ -1474,7 +1477,7 @@ static VOID VIOSockSelectWorkitem(IN WDFWORKITEM Workitem)
     {
         LIST_ENTRY CompletionList;
         WDFREQUEST Request;
-        LONGLONG MinRemainingTicks = MAXLONGLONG;
+        LONGLONG MinDeadline = MAXLONGLONG;
         PLIST_ENTRY CurrentItem;
         BOOLEAN bRemove;
 
@@ -1533,20 +1536,15 @@ static VOID VIOSockSelectWorkitem(IN WDFWORKITEM Workitem)
                     ASSERT(pPkt->Status != STATUS_PENDING);
                     bRemove = TRUE;
                 }
-                else if (VIOSockTimerEntryIsSet(&pPkt->TimerEntry))
+                else if (VIOSockTimerEntryIsExpired(&pPkt->TimerEntry))
                 {
-                    LONGLONG llRemainingTicks = VIOSockTimerEntryRemainingTicks(&pPkt->TimerEntry);
-
-                    if (llRemainingTicks <= VIOSOCK_TIMER_TOLERANCE_TICKS)
-                    {
-                        bRemove = TRUE;
-                        // It is a success value, just return empty fd sets
-                        pPkt->Status = STATUS_TIMEOUT;
-                    }
-                    else if (llRemainingTicks < MinRemainingTicks)
-                    {
-                        MinRemainingTicks = llRemainingTicks;
-                    }
+                    bRemove = TRUE;
+                    // It is a success value, just return empty fd sets
+                    pPkt->Status = STATUS_TIMEOUT;
+                }
+                else
+                {
+                    MinDeadline = min(MinDeadline, pPkt->TimerEntry.Deadline);
                 }
             }
 
@@ -1575,9 +1573,9 @@ static VOID VIOSockSelectWorkitem(IN WDFWORKITEM Workitem)
             }
         }
 
-        if (MinRemainingTicks != MAXLONGLONG)
+        if (MinDeadline != MAXLONGLONG)
         {
-            VIOSockTimerSetDeadline(&pContext->SelectTimer, VIOSockTimerTicksToDeadline(MinRemainingTicks));
+            VIOSockTimerSetDeadline(&pContext->SelectTimer, MinDeadline);
         }
 
         WdfWaitLockRelease(pContext->SelectLock);
@@ -1671,18 +1669,18 @@ static BOOLEAN VIOSockSelectCopyFds(IN PDEVICE_CONTEXT pContext,
         ULONGLONG hSocket = pSelect->Fdss[iFdSet].fd_array[i];
         if (hSocket)
         {
-            WDFFILEOBJECT Socket = VIOSockGetSocketFromHandle(pContext, hSocket, bIs32BitProcess, AccessMode);
-            if (Socket != WDF_NO_HANDLE)
+            WDFFILEOBJECT File = VIOSockGetFileFromHandle(pContext, hSocket, bIs32BitProcess, AccessMode);
+            if (File != WDF_NO_HANDLE)
             {
-                PSOCKET_CONTEXT pSocket = GetSocketContext(Socket);
+                PSOCKET_CONTEXT pSocket = GetSocketContextFromFile(File);
 
                 if (VIOSockIsFlag(pSocket, SOCK_CLEANUP))
                 {
-                    VIOSockDereferenceSocketObject(pSocket);
+                    VIOSockDereferenceFileObject(pSocket);
                     break;
                 }
                 pHandleSet[i].hSocket = hSocket;
-                pHandleSet[i].Socket = Socket;
+                pHandleSet[i].File = File;
                 InterlockedIncrement(&pSocket->SelectRefs[iFdSet]); // reference socket
             }
             else
@@ -1730,7 +1728,7 @@ static NTSTATUS VIOSockPollCopyFds(IN PDEVICE_CONTEXT pContext,
     {
         ULONGLONG hSocket = VIOSockPollGetSocketHandle(pPollData, bIs32BitProcess, i);
         USHORT events = (USHORT)VIOSockPollGetEvents(pPollData, bIs32BitProcess, i);
-        WDFFILEOBJECT Socket = WDF_NO_HANDLE;
+        WDFFILEOBJECT File = WDF_NO_HANDLE;
         USHORT initialRevents = POLLNVAL;
 
         if (!events || (events & ~(POLLIN | POLLOUT | POLLHUP | POLLERR)))
@@ -1741,10 +1739,10 @@ static NTSTATUS VIOSockPollCopyFds(IN PDEVICE_CONTEXT pContext,
 
         if (hSocket != 0 && hSocket != INVALID_HANDLE)
         {
-            Socket = VIOSockGetSocketFromHandle(pContext, hSocket, bIs32BitProcess, AccessMode);
-            if (Socket != WDF_NO_HANDLE)
+            File = VIOSockGetFileFromHandle(pContext, hSocket, bIs32BitProcess, AccessMode);
+            if (File != WDF_NO_HANDLE)
             {
-                PSOCKET_CONTEXT pSocket = GetSocketContext(Socket);
+                PSOCKET_CONTEXT pSocket = GetSocketContextFromFile(File);
 
                 // FDSET_READ predicate in VIOSockSelectRun fires on
                 // FD_ACCEPT | FD_READ | FD_CLOSE — i.e. it carries the wake for
@@ -1765,7 +1763,7 @@ static NTSTATUS VIOSockPollCopyFds(IN PDEVICE_CONTEXT pContext,
         }
 
         pPkt->PollFds[i].hSocket = hSocket;
-        pPkt->PollFds[i].Socket = Socket;
+        pPkt->PollFds[i].File = File;
         pPkt->PollFds[i].Events = events;
         pPkt->PollFds[i].Revents = initialRevents;
     }
