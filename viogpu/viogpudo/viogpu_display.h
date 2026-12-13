@@ -39,10 +39,19 @@ class VioGpuAdapter;
 // The most modes the driver offers for a display, besides the custom mode.
 #define VIOGPU_MAX_MODES        64
 
-// The refresh rate of every mode, and of the VSync on a target whose committed mode gives none.
+// The refresh rate of the custom mode and of every size on offer, and of the VSync on a target whose committed mode
+// gives none.
 #define VIOGPU_REFRESH_RATE     60
-// The highest refresh rate the VSync runs at.
+// The highest refresh rate on offer, and that the VSync runs at.
 #define VIOGPU_MAX_REFRESH_RATE 240
+
+// A mode the driver offers: a size, at a refresh rate in Hz.
+typedef struct _VIOGPU_MODE
+{
+    USHORT XResolution;
+    USHORT YResolution;
+    USHORT RefreshRate;
+} VIOGPU_MODE, *PVIOGPU_MODE;
 
 // What the host reports about the display on a scanout, and the modes the driver offers for it. VioGpuHostDisplays
 // reads it from the host, at start and then in its thread, into a copy of its own, and the controller publishes it
@@ -69,9 +78,10 @@ typedef struct _VIOGPU_DISPLAY
     // scanout keeps the EDID it had, and its modes.
     ULONG EdidSize;
     BYTE Edid[EDID_MAX_SIZE];
-    // The modes from that EDID, and 640x480 and 1024x768, each one the driver can back.
+    // The modes from that EDID, and 640x480 and 1024x768, each one the driver can back: every size at
+    // VIOGPU_REFRESH_RATE, and at each higher rate the EDID gives it, up to VIOGPU_MAX_REFRESH_RATE.
     ULONG ModeCount;
-    VIOGPU_DISP_MODE Modes[VIOGPU_MAX_MODES];
+    VIOGPU_MODE Modes[VIOGPU_MAX_MODES];
 } VIOGPU_DISPLAY, *PVIOGPU_DISPLAY;
 
 // One of the device's outputs, as the driver knows it.
@@ -205,7 +215,7 @@ class VioGpuDisplayController : public VioGpuComponent
     ULONG GetConnectedMask(void);
     NTSTATUS CopyEdid(UINT ScanoutId, ULONG Offset, PVOID Buffer, PULONG Length);
     // A scanout the driver does not present has no modes, and 1024x768 as its custom mode.
-    ULONG GetModes(UINT ScanoutId, VIOGPU_DISP_MODE (&Modes)[VIOGPU_MAX_MODES + 1]);
+    ULONG GetModes(UINT ScanoutId, VIOGPU_MODE (&Modes)[VIOGPU_MAX_MODES + 1]);
     VIOGPU_DISP_MODE GetCustomMode(UINT ScanoutId);
     NTSTATUS GetEscapeMode(_Out_ PVIOGPU_DISP_MODE pMode);
     NTSTATUS SetEscapeMode(USHORT Width,

@@ -965,18 +965,19 @@ NTSTATUS VioGpuDod::RecommendMonitorModes(_In_ CONST DXGKARG_RECOMMENDMONITORMOD
 }
 
 // The modes offered on one end of a path to ScanoutId. The driver scans out the source mode's size and never reads the
-// target mode, so it neither stretches nor centers: a mode pinned on the other end allows exactly one mode, of its
-// size. Without one, every mode is offered.
+// target mode's, so it neither stretches nor centers: a mode pinned on the other end allows the modes of its size only,
+// at each rate on offer for it, or at VIOGPU_REFRESH_RATE when none is. Without one, every mode is offered.
 NTSTATUS VioGpuDod::GetOfferedModes(UINT ScanoutId,
                                     _In_opt_ CONST D3DKMDT_2DREGION *pPinnedSize,
-                                    VIOGPU_DISP_MODE (&Modes)[VIOGPU_MAX_MODES + 1],
+                                    VIOGPU_MODE (&Modes)[VIOGPU_MAX_MODES + 1],
                                     _Out_ PULONG pCount)
 {
     PAGED_CODE();
 
+    ULONG count = m_pHWDevice->GetController()->GetModes(ScanoutId, Modes);
     if (pPinnedSize == NULL)
     {
-        *pCount = m_pHWDevice->GetController()->GetModes(ScanoutId, Modes);
+        *pCount = count;
         return STATUS_SUCCESS;
     }
 
@@ -990,9 +991,22 @@ NTSTATUS VioGpuDod::GetOfferedModes(UINT ScanoutId,
                   pPinnedSize->cy));
         return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
     }
-    Modes[0].XResolution = (USHORT)pPinnedSize->cx;
-    Modes[0].YResolution = (USHORT)pPinnedSize->cy;
-    *pCount = 1;
+    ULONG kept = 0;
+    for (ULONG idx = 0; idx < count; ++idx)
+    {
+        if (Modes[idx].XResolution == pPinnedSize->cx && Modes[idx].YResolution == pPinnedSize->cy)
+        {
+            Modes[kept++] = Modes[idx];
+        }
+    }
+    if (kept == 0)
+    {
+        Modes[0].XResolution = (USHORT)pPinnedSize->cx;
+        Modes[0].YResolution = (USHORT)pPinnedSize->cy;
+        Modes[0].RefreshRate = VIOGPU_REFRESH_RATE;
+        kept = 1;
+    }
+    *pCount = kept;
     return STATUS_SUCCESS;
 }
 
@@ -1075,7 +1089,8 @@ NTSTATUS VioGpuDod::AddSingleSourceMode(_In_ CONST DXGK_VIDPNSOURCEMODESET_INTER
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
 
-    VIOGPU_DISP_MODE modes[VIOGPU_MAX_MODES + 1];
+    // A source mode has no refresh rate: a size on offer at several is added once, the set refusing the others.
+    VIOGPU_MODE modes[VIOGPU_MAX_MODES + 1];
     ULONG count = 0;
     NTSTATUS Status = GetOfferedModes(ScanoutId, pPinnedTargetSize, modes, &count);
     if (!NT_SUCCESS(Status))
@@ -1085,7 +1100,7 @@ NTSTATUS VioGpuDod::AddSingleSourceMode(_In_ CONST DXGK_VIDPNSOURCEMODESET_INTER
     for (ULONG idx = 0; idx < count; ++idx)
     {
         D3DKMDT_VIDPN_SOURCE_MODE *pVidPnSourceModeInfo = NULL;
-        PVIOGPU_DISP_MODE pModeInfo = &modes[idx];
+        PVIOGPU_MODE pModeInfo = &modes[idx];
         Status = pVidPnSourceModeSetInterface->pfnCreateNewModeInfo(hVidPnSourceModeSet, &pVidPnSourceModeInfo);
         if (!NT_SUCCESS(Status))
         {
@@ -1129,7 +1144,7 @@ NTSTATUS VioGpuDod::AddSingleSourceMode(_In_ CONST DXGK_VIDPNSOURCEMODESET_INTER
     return STATUS_SUCCESS;
 }
 
-VOID VioGpuDod::BuildVideoSignalInfo(D3DKMDT_VIDEO_SIGNAL_INFO *pVideoSignalInfo, PVIOGPU_DISP_MODE pModeInfo)
+VOID VioGpuDod::BuildVideoSignalInfo(D3DKMDT_VIDEO_SIGNAL_INFO *pVideoSignalInfo, _In_ CONST VIOGPU_MODE *pModeInfo)
 {
     PAGED_CODE();
 
@@ -1141,12 +1156,13 @@ VOID VioGpuDod::BuildVideoSignalInfo(D3DKMDT_VIDEO_SIGNAL_INFO *pVideoSignalInfo
     pVideoSignalInfo->ActiveSize = pVideoSignalInfo->TotalSize;
 
     // A display-only driver that reports VSync gives its modes their frequencies; Windows refuses one that does not.
-    pVideoSignalInfo->VSyncFreq.Numerator = VIOGPU_REFRESH_RATE;
+    // The VSync of a target runs at the rate of the mode committed on it (VioGpuVSync).
+    ULONG Rate = pModeInfo->RefreshRate;
+    pVideoSignalInfo->VSyncFreq.Numerator = Rate;
     pVideoSignalInfo->VSyncFreq.Denominator = 1;
-    pVideoSignalInfo->HSyncFreq.Numerator = pVideoSignalInfo->TotalSize.cy * VIOGPU_REFRESH_RATE;
+    pVideoSignalInfo->HSyncFreq.Numerator = pVideoSignalInfo->TotalSize.cy * Rate;
     pVideoSignalInfo->HSyncFreq.Denominator = 1;
-    pVideoSignalInfo->PixelRate = (SIZE_T)pVideoSignalInfo->TotalSize.cx * pVideoSignalInfo->TotalSize.cy *
-                                  VIOGPU_REFRESH_RATE;
+    pVideoSignalInfo->PixelRate = (SIZE_T)pVideoSignalInfo->TotalSize.cx * pVideoSignalInfo->TotalSize.cy * Rate;
     pVideoSignalInfo->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
 }
 
@@ -1161,9 +1177,9 @@ NTSTATUS VioGpuDod::AddSingleTargetMode(_In_ CONST DXGK_VIDPNTARGETMODESET_INTER
 
     D3DKMDT_VIDPN_TARGET_MODE *pVidPnTargetModeInfo = NULL;
 
-    // With a pinned source mode the one target mode of its size is preferred, otherwise the size the host asks for on
-    // the scanout, once.
-    VIOGPU_DISP_MODE modes[VIOGPU_MAX_MODES + 1];
+    // The mode preferred is the pinned source mode's size, or else the size the host asks for on the scanout, at
+    // VIOGPU_REFRESH_RATE, once: a higher rate is the user's choice.
+    VIOGPU_MODE modes[VIOGPU_MAX_MODES + 1];
     ULONG count = 0;
     NTSTATUS Status = GetOfferedModes(ScanoutId, pPinnedSourceSize, modes, &count);
     VIOGPU_DISP_MODE preferred = m_pHWDevice->GetController()->GetCustomMode(ScanoutId);
@@ -1172,9 +1188,14 @@ NTSTATUS VioGpuDod::AddSingleTargetMode(_In_ CONST DXGK_VIDPNTARGETMODESET_INTER
     {
         return Status;
     }
+    if (pPinnedSourceSize != NULL)
+    {
+        preferred.XResolution = (USHORT)pPinnedSourceSize->cx;
+        preferred.YResolution = (USHORT)pPinnedSourceSize->cy;
+    }
     for (UINT ModeIndex = 0; ModeIndex < count; ++ModeIndex)
     {
-        PVIOGPU_DISP_MODE pModeInfo = &modes[ModeIndex];
+        PVIOGPU_MODE pModeInfo = &modes[ModeIndex];
         pVidPnTargetModeInfo = NULL;
         Status = pVidPnTargetModeSetInterface->pfnCreateNewModeInfo(hVidPnTargetModeSet, &pVidPnTargetModeInfo);
         if (!NT_SUCCESS(Status))
@@ -1187,9 +1208,9 @@ NTSTATUS VioGpuDod::AddSingleTargetMode(_In_ CONST DXGK_VIDPNTARGETMODESET_INTER
         }
         BuildVideoSignalInfo(&pVidPnTargetModeInfo->VideoSignalInfo, pModeInfo);
 
-        BOOLEAN Preferred = pPinnedSourceSize != NULL ||
-                            (!PreferredAdded && pModeInfo->XResolution == preferred.XResolution &&
-                             pModeInfo->YResolution == preferred.YResolution);
+        BOOLEAN Preferred = !PreferredAdded && pModeInfo->XResolution == preferred.XResolution &&
+                            pModeInfo->YResolution == preferred.YResolution &&
+                            pModeInfo->RefreshRate == VIOGPU_REFRESH_RATE;
         pVidPnTargetModeInfo->Preference = Preferred ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
 
         Status = pVidPnTargetModeSetInterface->pfnAddMode(hVidPnTargetModeSet, pVidPnTargetModeInfo);
@@ -1220,11 +1241,11 @@ NTSTATUS VioGpuDod::AddSingleTargetMode(_In_ CONST DXGK_VIDPNTARGETMODESET_INTER
     return STATUS_SUCCESS;
 }
 
-// Adds a driver mode of pMode's size to a monitor source mode set. A mode the set holds already is not an error: the
-// monitor's EDID can list the size.
+// Adds a driver mode of pMode's size and rate to a monitor source mode set. A mode the set holds already is not an
+// error: the monitor's EDID can list it.
 NTSTATUS VioGpuDod::AddMonitorMode(D3DKMDT_HMONITORSOURCEMODESET hMonitorSourceModeSet,
                                    _In_ CONST DXGK_MONITORSOURCEMODESET_INTERFACE *pMonitorSourceModeSetInterface,
-                                   _In_ CONST VIOGPU_DISP_MODE *pMode,
+                                   _In_ CONST VIOGPU_MODE *pMode,
                                    D3DKMDT_MODE_PREFERENCE Preference)
 {
     PAGED_CODE();
@@ -1240,8 +1261,7 @@ NTSTATUS VioGpuDod::AddMonitorMode(D3DKMDT_HMONITORSOURCEMODESET hMonitorSourceM
         return Status;
     }
 
-    VIOGPU_DISP_MODE mode = *pMode;
-    BuildVideoSignalInfo(&pMonitorSourceMode->VideoSignalInfo, &mode);
+    BuildVideoSignalInfo(&pMonitorSourceMode->VideoSignalInfo, pMode);
     pMonitorSourceMode->Origin = D3DKMDT_MCO_DRIVER;
     pMonitorSourceMode->Preference = Preference;
     pMonitorSourceMode->ColorBasis = D3DKMDT_CB_SRGB;
@@ -1263,16 +1283,21 @@ NTSTATUS VioGpuDod::AddMonitorMode(D3DKMDT_HMONITORSOURCEMODESET hMonitorSourceM
             return STATUS_SUCCESS;
         }
         DbgPrint(TRACE_LEVEL_ERROR,
-                 ("pfnAddMode failed with Status = 0x%X, hMonitorSourceModeSet = 0x%llu, %ux%u\n",
+                 ("pfnAddMode failed with Status = 0x%X, hMonitorSourceModeSet = 0x%llu, %ux%u at %u Hz\n",
                   Status,
                   LONG_PTR(hMonitorSourceModeSet),
                   pMode->XResolution,
-                  pMode->YResolution));
+                  pMode->YResolution,
+                  pMode->RefreshRate));
         return Status;
     }
 
     DbgPrint(TRACE_LEVEL_INFORMATION,
-             ("%s: add monitor mode %ux%u\n", __FUNCTION__, pMode->XResolution, pMode->YResolution));
+             ("%s: add monitor mode %ux%u at %u Hz\n",
+              __FUNCTION__,
+              pMode->XResolution,
+              pMode->YResolution,
+              pMode->RefreshRate));
     return STATUS_SUCCESS;
 }
 
@@ -1283,10 +1308,11 @@ NTSTATUS VioGpuDod::AddSingleMonitorMode(_In_ CONST DXGKARG_RECOMMENDMONITORMODE
     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
 
     UINT ScanoutId = pRecommendMonitorModes->VideoPresentTargetId;
-    VIOGPU_DISP_MODE modes[VIOGPU_MAX_MODES + 1];
+    VIOGPU_MODE modes[VIOGPU_MAX_MODES + 1];
     ULONG count = m_pHWDevice->GetController()->GetModes(ScanoutId, modes);
-    // The size the host asks for on the scanout is the monitor's one preferred mode.
-    VIOGPU_DISP_MODE preferred = m_pHWDevice->GetController()->GetCustomMode(ScanoutId);
+    // The size the host asks for on the scanout, at VIOGPU_REFRESH_RATE, is the monitor's one preferred mode.
+    VIOGPU_DISP_MODE custom = m_pHWDevice->GetController()->GetCustomMode(ScanoutId);
+    VIOGPU_MODE preferred = {custom.XResolution, custom.YResolution, VIOGPU_REFRESH_RATE};
 
     NTSTATUS Status = AddMonitorMode(pRecommendMonitorModes->hMonitorSourceModeSet,
                                      pRecommendMonitorModes->pMonitorSourceModeSetInterface,
@@ -1342,7 +1368,7 @@ VOID VioGpuDod::AddMissingMonitorModes(D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId)
         return;
     }
 
-    VIOGPU_DISP_MODE modes[VIOGPU_MAX_MODES + 1];
+    VIOGPU_MODE modes[VIOGPU_MAX_MODES + 1];
     BOOLEAN listed[VIOGPU_MAX_MODES + 1] = {};
     ULONG count = m_pHWDevice->GetController()->GetModes(TargetId, modes);
     ULONG inSet = 0;
@@ -1352,10 +1378,12 @@ VOID VioGpuDod::AddMissingMonitorModes(D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId)
     while (Status == STATUS_SUCCESS && pMode != NULL)
     {
         ++inSet;
+        CONST D3DDDI_RATIONAL *pVSyncFreq = &pMode->VideoSignalInfo.VSyncFreq;
         for (ULONG Idx = 0; Idx < count; ++Idx)
         {
             if (pMode->VideoSignalInfo.ActiveSize.cx == modes[Idx].XResolution &&
-                pMode->VideoSignalInfo.ActiveSize.cy == modes[Idx].YResolution)
+                pMode->VideoSignalInfo.ActiveSize.cy == modes[Idx].YResolution && pVSyncFreq->Denominator != 0 &&
+                pVSyncFreq->Numerator == (ULONG64)modes[Idx].RefreshRate * pVSyncFreq->Denominator)
             {
                 listed[Idx] = TRUE;
             }
@@ -1382,12 +1410,13 @@ VOID VioGpuDod::AddMissingMonitorModes(D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId)
             if (!listed[Idx])
             {
                 DbgPrint(TRACE_LEVEL_INFORMATION,
-                         ("%s: target %llu, %u modes in the monitor's set, %ux%u missing\n",
+                         ("%s: target %llu, %u modes in the monitor's set, %ux%u at %u Hz missing\n",
                           __FUNCTION__,
                           LONG_PTR(TargetId),
                           inSet,
                           modes[Idx].XResolution,
-                          modes[Idx].YResolution));
+                          modes[Idx].YResolution,
+                          modes[Idx].RefreshRate));
                 Status = AddMonitorMode(hMonitorSourceModeSet,
                                         pMonitorSourceModeSetInterface,
                                         &modes[Idx],

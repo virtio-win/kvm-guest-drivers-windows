@@ -69,7 +69,7 @@ class VioGpuHostDisplays : public VioGpuComponent
     BOOLEAN ConfigChanged(BOOLEAN Reread, PBOOLEAN pEvent);
     BOOLEAN ReadDisplays(void);
     BOOLEAN ReadEdid(UINT ScanoutId, PVIOGPU_DISPLAY pDisplay);
-    void AddMode(PVIOGPU_DISPLAY pDisplay, USHORT xres, USHORT yres);
+    void AddMode(PVIOGPU_DISPLAY pDisplay, USHORT xres, USHORT yres, USHORT rate);
     void BuildModes(PVIOGPU_DISPLAY pDisplay);
     NTSTATUS UpdateChildStatus(UINT ScanoutId, BOOLEAN Connected);
 

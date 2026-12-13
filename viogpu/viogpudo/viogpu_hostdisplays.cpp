@@ -275,7 +275,7 @@ BOOLEAN VioGpuHostDisplays::ReadEdid(UINT ScanoutId, PVIOGPU_DISPLAY pDisplay)
 }
 
 // Adds a mode to pDisplay's modes, once, if it is at least 640x480 and the driver can back it.
-void VioGpuHostDisplays::AddMode(PVIOGPU_DISPLAY pDisplay, USHORT xres, USHORT yres)
+void VioGpuHostDisplays::AddMode(PVIOGPU_DISPLAY pDisplay, USHORT xres, USHORT yres, USHORT rate)
 {
     PAGED_CODE();
 
@@ -293,7 +293,8 @@ void VioGpuHostDisplays::AddMode(PVIOGPU_DISPLAY pDisplay, USHORT xres, USHORT y
     }
     for (ULONG idx = 0; idx < pDisplay->ModeCount; idx++)
     {
-        if ((pDisplay->Modes[idx].XResolution == xres) && (pDisplay->Modes[idx].YResolution == yres))
+        if ((pDisplay->Modes[idx].XResolution == xres) && (pDisplay->Modes[idx].YResolution == yres) &&
+            (pDisplay->Modes[idx].RefreshRate == rate))
         {
             return;
         }
@@ -301,17 +302,19 @@ void VioGpuHostDisplays::AddMode(PVIOGPU_DISPLAY pDisplay, USHORT xres, USHORT y
     if (pDisplay->ModeCount >= ARRAYSIZE(pDisplay->Modes))
     {
         DbgPrint(TRACE_LEVEL_WARNING,
-                 ("%s: the display's mode list is full, (%dx%d) not taken\n", __FUNCTION__, xres, yres));
+                 ("%s: the display's mode list is full, (%dx%d at %d Hz) not taken\n", __FUNCTION__, xres, yres, rate));
         return;
     }
-    DbgPrint(TRACE_LEVEL_INFORMATION, (" x_res: %d, y_res: %d\n", xres, yres));
+    DbgPrint(TRACE_LEVEL_INFORMATION, (" x_res: %d, y_res: %d, rate: %d\n", xres, yres, rate));
     pDisplay->Modes[pDisplay->ModeCount].XResolution = xres;
     pDisplay->Modes[pDisplay->ModeCount].YResolution = yres;
+    pDisplay->Modes[pDisplay->ModeCount].RefreshRate = rate;
     pDisplay->ModeCount++;
 }
 
 // Builds pDisplay's modes from its EDID: 640x480 and 1024x768, the display's preferred mode, then the others the EDID
-// describes.
+// describes. Each size is on offer at VIOGPU_REFRESH_RATE, and at each higher rate the EDID gives it, up to
+// VIOGPU_MAX_REFRESH_RATE. A lower rate is left out: its size is on offer at VIOGPU_REFRESH_RATE.
 void VioGpuHostDisplays::BuildModes(PVIOGPU_DISPLAY pDisplay)
 {
     PAGED_CODE();
@@ -320,24 +323,30 @@ void VioGpuHostDisplays::BuildModes(PVIOGPU_DISPLAY pDisplay)
     EDID_MODE preferred = {0};
 
     pDisplay->ModeCount = 0;
-    AddMode(pDisplay, MIN_WIDTH_SIZE, MIN_HEIGHT_SIZE);
-    AddMode(pDisplay, NOM_WIDTH_SIZE, NOM_HEIGHT_SIZE);
+    AddMode(pDisplay, MIN_WIDTH_SIZE, MIN_HEIGHT_SIZE, VIOGPU_REFRESH_RATE);
+    AddMode(pDisplay, NOM_WIDTH_SIZE, NOM_HEIGHT_SIZE, VIOGPU_REFRESH_RATE);
 
     ULONG count = EdidGetModes(pDisplay->Edid, pDisplay->EdidSize, modes, ARRAYSIZE(modes), &preferred);
     DbgPrint(TRACE_LEVEL_INFORMATION,
-             ("%s: %d EDID mode(s), preferred %dx%d\n",
+             ("%s: %d EDID mode(s), preferred %dx%d at %d Hz\n",
               __FUNCTION__,
               count,
               preferred.XResolution,
-              preferred.YResolution));
+              preferred.YResolution,
+              preferred.RefreshRate));
     // The display's preferred mode first, so that a full table cannot drop it.
-    if (preferred.XResolution != 0)
+    for (ULONG i = 0; i <= count; i++)
     {
-        AddMode(pDisplay, preferred.XResolution, preferred.YResolution);
-    }
-    for (ULONG i = 0; i < count; i++)
-    {
-        AddMode(pDisplay, modes[i].XResolution, modes[i].YResolution);
+        CONST EDID_MODE *pMode = i == 0 ? &preferred : &modes[i - 1];
+        if (pMode->XResolution == 0)
+        {
+            continue;
+        }
+        AddMode(pDisplay, pMode->XResolution, pMode->YResolution, VIOGPU_REFRESH_RATE);
+        if (pMode->RefreshRate > VIOGPU_REFRESH_RATE && pMode->RefreshRate <= VIOGPU_MAX_REFRESH_RATE)
+        {
+            AddMode(pDisplay, pMode->XResolution, pMode->YResolution, pMode->RefreshRate);
+        }
     }
 }
 

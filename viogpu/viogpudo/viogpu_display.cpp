@@ -272,9 +272,9 @@ NTSTATUS VioGpuDisplayController::CopyEdid(UINT ScanoutId, ULONG Offset, PVOID B
     return status;
 }
 
-// Copies the modes on offer for a scanout's display into Modes: the display's modes, then the custom mode. Returns how
-// many there are.
-ULONG VioGpuDisplayController::GetModes(UINT ScanoutId, VIOGPU_DISP_MODE (&Modes)[VIOGPU_MAX_MODES + 1])
+// Copies the modes on offer for a scanout's display into Modes: the display's modes, then the custom mode at
+// VIOGPU_REFRESH_RATE. Returns how many there are.
+ULONG VioGpuDisplayController::GetModes(UINT ScanoutId, VIOGPU_MODE (&Modes)[VIOGPU_MAX_MODES + 1])
 {
     PAGED_CODE();
 
@@ -285,8 +285,11 @@ ULONG VioGpuDisplayController::GetModes(UINT ScanoutId, VIOGPU_DISP_MODE (&Modes
     PVIOGPU_DISPLAY pDisplay = &m_Scanouts[ScanoutId].Display;
     LockShared();
     ULONG count = pDisplay->ModeCount;
-    RtlCopyMemory(Modes, pDisplay->Modes, count * sizeof(VIOGPU_DISP_MODE));
-    Modes[count++] = pDisplay->Custom;
+    RtlCopyMemory(Modes, pDisplay->Modes, count * sizeof(VIOGPU_MODE));
+    Modes[count].XResolution = pDisplay->Custom.XResolution;
+    Modes[count].YResolution = pDisplay->Custom.YResolution;
+    Modes[count].RefreshRate = VIOGPU_REFRESH_RATE;
+    count++;
     Unlock();
     return count;
 }

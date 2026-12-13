@@ -409,12 +409,12 @@ class VioGpuDod
     NTSTATUS AddSingleMonitorMode(_In_ CONST DXGKARG_RECOMMENDMONITORMODES *CONST pRecommendMonitorModes);
     NTSTATUS AddMonitorMode(D3DKMDT_HMONITORSOURCEMODESET hMonitorSourceModeSet,
                             _In_ CONST DXGK_MONITORSOURCEMODESET_INTERFACE *pMonitorSourceModeSetInterface,
-                            _In_ CONST VIOGPU_DISP_MODE *pMode,
+                            _In_ CONST VIOGPU_MODE *pMode,
                             D3DKMDT_MODE_PREFERENCE Preference);
     VOID AddMissingMonitorModes(D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId);
     NTSTATUS GetOfferedModes(UINT ScanoutId,
                              _In_opt_ CONST D3DKMDT_2DREGION *pPinnedSize,
-                             VIOGPU_DISP_MODE (&Modes)[VIOGPU_MAX_MODES + 1],
+                             VIOGPU_MODE (&Modes)[VIOGPU_MAX_MODES + 1],
                              _Out_ PULONG pCount);
     NTSTATUS GetPinnedTargetMode(D3DKMDT_HVIDPN hVidPn,
                                  _In_ CONST DXGK_VIDPN_INTERFACE *pVidPnInterface,
@@ -434,5 +434,5 @@ class VioGpuDod
     NTSTATUS IsVidPnPathFieldsValid(CONST D3DKMDT_VIDPN_PRESENT_PATH *pPath) const;
     NTSTATUS SetRegisterInfo(_In_ ULONG Id, _In_ DWORD MemSize);
     NTSTATUS GetRegisterInfo(void);
-    VOID BuildVideoSignalInfo(D3DKMDT_VIDEO_SIGNAL_INFO *pVideoSignalInfo, PVIOGPU_DISP_MODE pModeInfo);
+    VOID BuildVideoSignalInfo(D3DKMDT_VIDEO_SIGNAL_INFO *pVideoSignalInfo, _In_ CONST VIOGPU_MODE *pModeInfo);
 };
