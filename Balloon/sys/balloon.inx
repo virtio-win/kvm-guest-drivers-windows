@@ -27,12 +27,14 @@ PnpLockdown = 1
 
 [DestinationDirs]
 DefaultDestDir = INX_PLATFORM_DRIVERS_DIR
+;INX_BALLOON_SERVICE BalloonService_CopyFiles = INX_PLATFORM_SERVICE_DIR
 
 [SourceDisksNames]
 1 = %DiskId1%,,,""
 
 [SourceDisksFiles]
 balloon.sys  = 1,,
+;INX_BALLOON_SERVICE blnsvr.exe = 1
 
 ;*****************************************
 ; BALLOON  Install Section
@@ -46,10 +48,13 @@ balloon.sys  = 1,,
 %BALLOON.DeviceDesc%=BALLOON_Device, PCI\VEN_1AF4&DEV_1045&SUBSYS_1100_INX_SUBSYS_VENDOR_ID&REV_01, PCI\VEN_1AF4&DEV_1045
 
 [BALLOON_Device.NT]
-CopyFiles=Drivers_Dir
+CopyFiles=Drivers_DirINX_BALLOON_SERVICE_COPYFILES
 
 [Drivers_Dir]
 balloon.sys
+
+;INX_BALLOON_SERVICE [BalloonService_CopyFiles]
+;INX_BALLOON_SERVICE blnsvr.exe
 
 [BALLOON_Device.NT.HW]
 AddReg=BALLOON_SD,BALLOON_MSI
@@ -66,6 +71,7 @@ HKR,Interrupt Management\MessageSignaledInterruptProperties,MessageNumberLimit,0
 ;-------------- Service installation
 [BALLOON_Device.NT.Services]
 AddService = BALLOON,%SPSVCINST_ASSOCSERVICE%, BALLOON_Service_Inst, BALLOON_Logging_Inst
+;INX_BALLOON_SERVICE AddService = BalloonService, 0x00000800, BalloonService_Inst
 
 ; -------------- BALLOON driver install sections
 [BALLOON_Service_Inst]
@@ -75,6 +81,15 @@ StartType      = 3               ; SERVICE_DEMAND_START
 ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
 ServiceBinary  = %INX_PLATFORM_DRIVERS_DIR%\balloon.sys
 AddReg         = Dmar.AddReg
+
+; -------------- Balloon statistics service
+;INX_BALLOON_SERVICE [BalloonService_Inst]
+;INX_BALLOON_SERVICE DisplayName    = %BalloonService.SVCDESC%
+;INX_BALLOON_SERVICE ServiceType    = 0x10            ; SERVICE_WIN32_OWN_PROCESS
+;INX_BALLOON_SERVICE StartType      = 2               ; SERVICE_AUTO_START
+;INX_BALLOON_SERVICE ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+;INX_BALLOON_SERVICE ServiceBinary  = %INX_PLATFORM_SERVICE_DIR%\blnsvr.exe
+;INX_BALLOON_SERVICE Dependencies   = Winmgmt
 
 [Dmar.AddReg]
 HKR,Parameters,DmaRemappingCompatible,0x00010001,2
@@ -99,4 +114,5 @@ VENDOR = "INX_COMPANY"
 DiskId1 = "INX_PREFIX_VIRTIOVirtIO Balloon Installation Disk #1"
 BALLOON.DeviceDesc = "INX_PREFIX_VIRTIOVirtIO Balloon Driver"
 BALLOON.SVCDESC = "INX_PREFIX_VIRTIOVirtIO Balloon Service"
+;INX_BALLOON_SERVICE BalloonService.SVCDESC = "Balloon Service"
 ClassName       = "INX_PREFIX_VIRTIOVirtIO Balloon Device"
