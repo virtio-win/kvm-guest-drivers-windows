@@ -897,10 +897,11 @@ NTSTATUS VioGpuDod::IsSupportedVidPn(_Inout_ DXGKARG_ISSUPPORTEDVIDPN *pIsSuppor
 
             D3DKMDT_2DREGION TargetSize = {};
             BOOLEAN TargetPinned = FALSE;
-            Status = GetPinnedTargetSize(pIsSupportedVidPn->hDesiredVidPn,
+            Status = GetPinnedTargetMode(pIsSupportedVidPn->hDesiredVidPn,
                                          pVidPnInterface,
                                          TargetId,
                                          &TargetSize,
+                                         NULL,
                                          &TargetPinned);
             if (!NT_SUCCESS(Status))
             {
@@ -995,11 +996,23 @@ NTSTATUS VioGpuDod::GetOfferedModes(UINT ScanoutId,
     return STATUS_SUCCESS;
 }
 
-// The size of the target mode pinned on TargetId in hVidPn, if one is.
-NTSTATUS VioGpuDod::GetPinnedTargetSize(D3DKMDT_HVIDPN hVidPn,
+// The refresh rate of a VSync frequency, to the nearest Hz; 0 for one not specified.
+static ULONG RefreshRateOf(_In_ CONST D3DDDI_RATIONAL *pFrequency)
+{
+    if (pFrequency->Denominator == 0 || pFrequency->Denominator == D3DKMDT_FREQUENCY_NOTSPECIFIED ||
+        pFrequency->Numerator == D3DKMDT_FREQUENCY_NOTSPECIFIED)
+    {
+        return 0;
+    }
+    return (ULONG)(((ULONG64)pFrequency->Numerator + pFrequency->Denominator / 2) / pFrequency->Denominator);
+}
+
+// The size and the refresh rate (RefreshRateOf) of the target mode pinned on TargetId in hVidPn, if one is.
+NTSTATUS VioGpuDod::GetPinnedTargetMode(D3DKMDT_HVIDPN hVidPn,
                                         _In_ CONST DXGK_VIDPN_INTERFACE *pVidPnInterface,
                                         D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
                                         _Out_ D3DKMDT_2DREGION *pSize,
+                                        _Out_opt_ PULONG pRefreshRate,
                                         _Out_ PBOOLEAN pPinned)
 {
     PAGED_CODE();
@@ -1010,6 +1023,10 @@ NTSTATUS VioGpuDod::GetPinnedTargetSize(D3DKMDT_HVIDPN hVidPn,
 
     pSize->cx = 0;
     pSize->cy = 0;
+    if (pRefreshRate != NULL)
+    {
+        *pRefreshRate = 0;
+    }
     *pPinned = FALSE;
 
     NTSTATUS Status = pVidPnInterface->pfnAcquireTargetModeSet(hVidPn,
@@ -1038,6 +1055,10 @@ NTSTATUS VioGpuDod::GetPinnedTargetSize(D3DKMDT_HVIDPN hVidPn,
     else if (pPinnedTargetModeInfo != NULL)
     {
         *pSize = pPinnedTargetModeInfo->VideoSignalInfo.ActiveSize;
+        if (pRefreshRate != NULL)
+        {
+            *pRefreshRate = RefreshRateOf(&pPinnedTargetModeInfo->VideoSignalInfo.VSyncFreq);
+        }
         *pPinned = TRUE;
         pVidPnTargetModeSetInterface->pfnReleaseModeInfo(hVidPnTargetModeSet, pPinnedTargetModeInfo);
     }
@@ -1494,10 +1515,11 @@ NTSTATUS VioGpuDod::EnumVidPnCofuncModality(_In_ CONST DXGKARG_ENUMVIDPNCOFUNCMO
 
                 D3DKMDT_2DREGION PinnedTargetSize = {};
                 BOOLEAN TargetPinned = FALSE;
-                Status = GetPinnedTargetSize(pEnumCofuncModality->hConstrainingVidPn,
+                Status = GetPinnedTargetMode(pEnumCofuncModality->hConstrainingVidPn,
                                              pVidPnInterface,
                                              pVidPnPresentPath->VidPnTargetId,
                                              &PinnedTargetSize,
+                                             NULL,
                                              &TargetPinned);
                 if (NT_SUCCESS(Status))
                 {
@@ -2050,6 +2072,16 @@ NTSTATUS VioGpuDod::ReadSourceState(D3DKMDT_HVIDPN hVidPn,
     pState->HasPath = TRUE;
     pState->ScanoutId = pVidPnPresentPath->VidPnTargetId;
     pState->Rotation = pVidPnPresentPath->ContentTransformation.Rotation;
+    {
+        // The VSync runs at the target mode's refresh rate (VioGpuVSync). A functional VidPN pins one on every path;
+        // without a rate, or above VIOGPU_MAX_REFRESH_RATE, it runs at VIOGPU_REFRESH_RATE.
+        D3DKMDT_2DREGION TargetSize = {};
+        ULONG RefreshRate = 0;
+        BOOLEAN TargetPinned = FALSE;
+        GetPinnedTargetMode(hVidPn, pVidPnInterface, TargetId, &TargetSize, &RefreshRate, &TargetPinned);
+        pState->RefreshRate = RefreshRate != 0 && RefreshRate <= VIOGPU_MAX_REFRESH_RATE ? RefreshRate
+                                                                                         : VIOGPU_REFRESH_RATE;
+    }
 
 ReadSourceStateExit:
     if (pVidPnPresentPath != NULL)

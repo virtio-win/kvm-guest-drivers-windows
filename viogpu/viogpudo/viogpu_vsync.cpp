@@ -36,14 +36,17 @@
 #include "viogpu_vsync.tmh"
 #endif
 
-// A refresh period, in 100 ns units of the interrupt time.
-#define VIOGPU_VSYNC_PERIOD  (10000000LL / VIOGPU_REFRESH_RATE)
+// A refresh period of a rate in Hz, in 100 ns units of the interrupt time; a rate of 0 counts as VIOGPU_REFRESH_RATE.
+static LONG64 RefreshPeriod(ULONG Rate)
+{
+    return 10000000LL / (Rate != 0 ? Rate : VIOGPU_REFRESH_RATE);
+}
 // The vertical blank: the first tenth of a period, from the VSync.
-#define VIOGPU_VSYNC_BLANK   (VIOGPU_VSYNC_PERIOD / 10)
+#define VIOGPU_VSYNC_BLANK(Period) ((Period) / 10)
 // The lines GetScanLine counts on a target without a path.
-#define VIOGPU_NOMINAL_LINES 1080
+#define VIOGPU_NOMINAL_LINES       1080
 // A VSync this late is logged: the guest stalled, and Windows may reset the adapter (TdrDodVSyncDelay, 2 s).
-#define VIOGPU_VSYNC_STALL   (10000000LL)
+#define VIOGPU_VSYNC_STALL         (10000000LL)
 
 // Non-paged: Tick calls it at DISPATCH_LEVEL.
 static LONG64 InterruptTime(void)
@@ -52,11 +55,12 @@ static LONG64 InterruptTime(void)
     return (LONG64)KeQueryInterruptTimePrecise(&Qpc);
 }
 
-// The first VSync after Time. The VSyncs fall on the whole multiples of the period, counted in interrupt time from
-// boot: the phase is the same whenever the timer runs, as a display keeps scanning while its interrupt is off.
-static LONG64 NextVSync(LONG64 Time)
+// The first VSync after Time on a grid of Period. The VSyncs fall on the whole multiples of the period, counted in
+// interrupt time from boot: the phase is the same whenever the timer runs, as a display keeps scanning while its
+// interrupt is off.
+static LONG64 NextVSync(LONG64 Time, LONG64 Period)
 {
-    return (Time / VIOGPU_VSYNC_PERIOD + 1) * VIOGPU_VSYNC_PERIOD;
+    return (Time / Period + 1) * Period;
 }
 
 PAGED_CODE_SEG_BEGIN
@@ -65,44 +69,60 @@ VioGpuVSync::VioGpuVSync(void)
     PAGED_CODE();
 
     m_pAdapter = NULL;
-    m_pTimer = NULL;
     m_Enabled = FALSE;
     m_Open = FALSE;
-    m_Targets = FALSE;
-    m_Running = FALSE;
-    m_Due = 0;
     m_Unreported = 0;
     for (UINT TargetId = 0; TargetId < MAX_CHILDREN; ++TargetId)
     {
-        m_Source[TargetId] = D3DDDI_ID_UNINITIALIZED;
-        m_Lines[TargetId] = 0;
+        Target *pTarget = &m_Targets[TargetId];
+        pTarget->pVSync = this;
+        pTarget->TargetId = TargetId;
+        pTarget->pTimer = NULL;
+        pTarget->Source = D3DDDI_ID_UNINITIALIZED;
+        pTarget->Lines = 0;
+        pTarget->Period = 0;
+        pTarget->Running = FALSE;
+        pTarget->Due = 0;
     }
 }
 
-// Makes the timer, before the device first opens: a driver that reports VSync has to report it, and a start fails
-// without it.
+// Makes a timer per scanout the driver presents, before the device first opens: a driver that reports VSync has to
+// report it, and a start fails without them. The controller, which starts before, knows the scanouts.
 NTSTATUS VioGpuVSync::Start(void)
 {
     PAGED_CODE();
 
-    m_pTimer = ExAllocateTimer(Tick, this, EX_TIMER_HIGH_RESOLUTION);
-    if (m_pTimer == NULL)
+    UINT Count = m_pAdapter->GetController()->GetScanoutCount();
+    for (UINT TargetId = 0; TargetId < Count && TargetId < MAX_CHILDREN; ++TargetId)
     {
-        DbgPrint(TRACE_LEVEL_FATAL, ("<--- %s: no timer\n", __FUNCTION__));
-        return STATUS_INSUFFICIENT_RESOURCES;
+        Target *pTarget = &m_Targets[TargetId];
+        pTarget->pTimer = ExAllocateTimer(Tick, pTarget, EX_TIMER_HIGH_RESOLUTION);
+        if (pTarget->pTimer == NULL)
+        {
+            DbgPrint(TRACE_LEVEL_FATAL, ("<--- %s: no timer for target %u\n", __FUNCTION__, TargetId));
+            Stop();
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
     }
     return STATUS_SUCCESS;
 }
 
-// Deletes the timer once a callback that is running has returned: nothing reaches the adapter through it afterwards. A
-// callback that sets the timer again meanwhile does nothing (ExSetTimer on a timer being deleted).
+// Deletes the timers once a callback that is running has returned: nothing reaches the adapter through them
+// afterwards. A callback that sets its timer again meanwhile does nothing (ExSetTimer on a timer being deleted).
 void VioGpuVSync::Stop(void)
 {
     PAGED_CODE();
 
-    m_Running = FALSE;
-    ExDeleteTimer(m_pTimer, TRUE, TRUE, NULL);
-    m_pTimer = NULL;
+    for (UINT TargetId = 0; TargetId < MAX_CHILDREN; ++TargetId)
+    {
+        Target *pTarget = &m_Targets[TargetId];
+        pTarget->Running = FALSE;
+        if (pTarget->pTimer != NULL)
+        {
+            ExDeleteTimer(pTarget->pTimer, TRUE, TRUE, NULL);
+            pTarget->pTimer = NULL;
+        }
+    }
 }
 
 // The device opened: VSync runs from here on while Windows has it enabled.
@@ -140,60 +160,72 @@ void VioGpuVSync::Control(BOOLEAN Enable)
 }
 
 // A commit moved a source's path from OldScanoutId to NewScanoutId, D3DDDI_ID_UNINITIALIZED for none: the VSync goes to
-// the targets with a path, with the lines of their source's mode, and the timer runs only while one has a path. The
-// target a source left keeps another source that took it in the same commit. The lines are the height of the source's
-// frame buffer, which has the target mode's size, as the driver does not scale and a rotated path keeps the unrotated
-// size; after a commit that could not make the frame buffer, the height of the last one made, or 768 before any.
+// the targets with a path, with the lines and the refresh rate of their source's mode, and a target's timer runs only
+// while it has a path. The target a source left keeps another source that took it in the same commit. The lines are
+// the height of the source's frame buffer, which has the target mode's size, as the driver does not scale and a rotated
+// path keeps the unrotated size; after a commit that could not make the frame buffer, the height of the last one made,
+// or 768 before any. A running timer takes a new rate from its next VSync on.
 void VioGpuVSync::SourceCommitted(UINT SourceId, UINT OldScanoutId, UINT NewScanoutId)
 {
     PAGED_CODE();
 
-    if (OldScanoutId < MAX_CHILDREN && OldScanoutId != NewScanoutId && m_Source[OldScanoutId] == SourceId)
+    if (OldScanoutId < MAX_CHILDREN && OldScanoutId != NewScanoutId && m_Targets[OldScanoutId].Source == SourceId)
     {
-        m_Source[OldScanoutId] = D3DDDI_ID_UNINITIALIZED;
-        InterlockedExchange(&m_Lines[OldScanoutId], 0);
+        Target *pOld = &m_Targets[OldScanoutId];
+        pOld->Source = D3DDDI_ID_UNINITIALIZED;
+        InterlockedExchange(&pOld->Lines, 0);
+        InterlockedExchange64(&pOld->Period, 0);
     }
     if (NewScanoutId < MAX_CHILDREN)
     {
+        Target *pNew = &m_Targets[NewScanoutId];
         VIOGPU_SOURCE_VIEW View;
         m_pAdapter->GetController()->GetSource(SourceId, &View);
-        m_Source[NewScanoutId] = SourceId;
-        InterlockedExchange(&m_Lines[NewScanoutId], (LONG)View.Height);
+        pNew->Source = SourceId;
+        InterlockedExchange64(&pNew->Period, RefreshPeriod(View.RefreshRate));
+        InterlockedExchange(&pNew->Lines, (LONG)View.Height);
+        DbgPrint(TRACE_LEVEL_INFORMATION,
+                 ("<--> %s target %u: VSync at %u Hz\n", __FUNCTION__, NewScanoutId, View.RefreshRate));
     }
-    BOOLEAN Targets = FALSE;
-    for (UINT TargetId = 0; TargetId < MAX_CHILDREN; ++TargetId)
-    {
-        Targets = Targets || m_Source[TargetId] != D3DDDI_ID_UNINITIALIZED;
-    }
-    m_Targets = Targets;
     Update();
 }
 
-// Runs the timer while Windows has VSync enabled, the device is open and a target has a path; it is set for the next
-// VSync. A callback of a stopped timer returns at once, unless it was past its check of m_Running: then it sets the
-// timer once more. If Update started the timer again meanwhile, that set may replace Update's, and the callback it
-// brings runs on as the timer's: ExSetTimer replaces a pending expiration, so one is pending at most, and both pick a
-// VSync of the same grid. Otherwise the callback it brings returns at once. None of them reports a VSync once the
-// adapter's interrupts are off (Notify); Stop cancels the pending one and waits for a running one.
+// Runs each target's timer while Windows has VSync enabled, the device is open and the target has a path; it is set for
+// the target's next VSync. A callback of a stopped timer returns at once, unless it was past its check of Running: then
+// it sets the timer once more. If Update started the timer again meanwhile, that set may replace Update's, and the
+// callback it brings runs on as the timer's: ExSetTimer replaces a pending expiration, so one is pending at most, and
+// both pick a VSync of the same grid. Otherwise the callback it brings returns at once. None of them reports a VSync
+// once the adapter's interrupts are off (Notify); Stop cancels the pending one and waits for a running one.
 void VioGpuVSync::Update(void)
 {
     PAGED_CODE();
 
-    BOOLEAN Run = m_Enabled && m_Open && m_Targets && m_pTimer != NULL;
-    if (Run == m_Running)
+    BOOLEAN AnyRunning = FALSE;
+    for (UINT TargetId = 0; TargetId < MAX_CHILDREN; ++TargetId)
     {
-        return;
+        Target *pTarget = &m_Targets[TargetId];
+        BOOLEAN Run = m_Enabled && m_Open && pTarget->Source != D3DDDI_ID_UNINITIALIZED && pTarget->pTimer != NULL;
+        AnyRunning = AnyRunning || Run;
+        if (Run == pTarget->Running)
+        {
+            continue;
+        }
+        pTarget->Running = Run;
+        if (Run)
+        {
+            LONG64 Period = pTarget->Period != 0 ? pTarget->Period : RefreshPeriod(VIOGPU_REFRESH_RATE);
+            LONG64 Now = InterruptTime();
+            pTarget->Due = NextVSync(Now, Period);
+            ExSetTimer(pTarget->pTimer, Now - pTarget->Due, 0, NULL);
+        }
+        else
+        {
+            ExCancelTimer(pTarget->pTimer, NULL);
+        }
+        DbgPrint(TRACE_LEVEL_VERBOSE, ("<--> %s target %u VSync %s\n", __FUNCTION__, TargetId, Run ? "on" : "off"));
     }
-    m_Running = Run;
-    if (Run)
+    if (!AnyRunning)
     {
-        LONG64 Now = InterruptTime();
-        m_Due = NextVSync(Now);
-        ExSetTimer(m_pTimer, Now - m_Due, 0, NULL);
-    }
-    else
-    {
-        ExCancelTimer(m_pTimer, NULL);
         ULONG Unreported = (ULONG)InterlockedExchange(&m_Unreported, 0);
         if (Unreported != 0)
         {
@@ -201,13 +233,12 @@ void VioGpuVSync::Update(void)
                      ("<--> %s VSync stopped after %u unreported\n", __FUNCTION__, Unreported));
         }
     }
-    DbgPrint(TRACE_LEVEL_VERBOSE, ("<--> %s VSync %s\n", __FUNCTION__, Run ? "on" : "off"));
 }
 
-// The scan line of a target, from the time since the last VSync of the grid, which goes on while the timer is stopped.
+// The scan line of a target, from the time since the last VSync of its grid, which goes on while the timer is stopped.
 // A VSync starts the vertical blank, as a retrace raises it on hardware; the lines are scanned out over the rest of the
-// period. A target without a path counts VIOGPU_NOMINAL_LINES, so that its scan line still runs through a frame.
-// VioGpuDod::GetScanLine checks the target against the scanouts the driver presents.
+// period. A target without a path counts VIOGPU_NOMINAL_LINES at VIOGPU_REFRESH_RATE, so that its scan line still runs
+// through a frame. VioGpuDod::GetScanLine checks the target against the scanouts the driver presents.
 NTSTATUS VioGpuVSync::GetScanLine(_Inout_ DXGKARG_GETSCANLINE *pGetScanLine)
 {
     PAGED_CODE();
@@ -216,65 +247,80 @@ NTSTATUS VioGpuVSync::GetScanLine(_Inout_ DXGKARG_GETSCANLINE *pGetScanLine)
     {
         return STATUS_INVALID_PARAMETER;
     }
-    LONG64 Lines = InterlockedCompareExchange(&m_Lines[pGetScanLine->VidPnTargetId], 0, 0);
-    if (Lines <= 0)
+    Target *pTarget = &m_Targets[pGetScanLine->VidPnTargetId];
+    LONG64 Lines = InterlockedCompareExchange(&pTarget->Lines, 0, 0);
+    LONG64 Period = InterlockedCompareExchange64(&pTarget->Period, 0, 0);
+    if (Lines <= 0 || Period <= 0)
     {
         Lines = VIOGPU_NOMINAL_LINES;
+        Period = RefreshPeriod(VIOGPU_REFRESH_RATE);
     }
-    LONG64 Phase = InterruptTime() % VIOGPU_VSYNC_PERIOD;
-    pGetScanLine->InVerticalBlank = Phase < VIOGPU_VSYNC_BLANK;
-    pGetScanLine->ScanLine = Phase < VIOGPU_VSYNC_BLANK ? 0
-                                                        : (UINT)(Lines * (Phase - VIOGPU_VSYNC_BLANK) /
-                                                                 (VIOGPU_VSYNC_PERIOD - VIOGPU_VSYNC_BLANK));
+    LONG64 Blank = VIOGPU_VSYNC_BLANK(Period);
+    LONG64 Phase = InterruptTime() % Period;
+    pGetScanLine->InVerticalBlank = Phase < Blank;
+    pGetScanLine->ScanLine = Phase < Blank ? 0 : (UINT)(Lines * (Phase - Blank) / (Period - Blank));
     return STATUS_SUCCESS;
 }
 PAGED_CODE_SEG_END
 
 // Non-paged from here: Tick runs at DISPATCH_LEVEL, Notify at the device's interrupt level.
 //
-// The timer's callback. dxgkrnl takes DxgkCbNotifyInterrupt at the device's interrupt level only, from the message it
-// was told about: the VSync is reported under that message's interrupt lock, as the ISR would. VSyncs that cannot be
-// reported are counted: the first is logged, and the count when one is reported again or the timer stops.
+// A target's timer callback. dxgkrnl takes DxgkCbNotifyInterrupt at the device's interrupt level only, from the message
+// it was told about: the VSync is reported under that message's interrupt lock, as the ISR would. VSyncs that cannot be
+// reported are counted: the first is logged, and the count when one is reported again or the timers stop.
 //
-// The timer is set for one VSync at a time, on the grid (NextVSync), and fires up to about a millisecond late; the
-// next is the first of the grid at least half a period away, so two never come closer than that. A periodic timer,
+// The timer is set for one VSync at a time, on the target's grid (NextVSync), and fires up to about a millisecond late;
+// the next is the first of the grid at least half a period away, so two never come closer than that. A periodic timer,
 // measured, ran at 59 Hz of 60, as if each period counted from when it fired. VSyncs the callback is too late for are
 // skipped, as on a display; a run of them a second long is logged.
 VOID VioGpuVSync::Tick(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
 {
-    VioGpuVSync *pThis = reinterpret_cast<VioGpuVSync *>(Context);
+    Target *pTarget = reinterpret_cast<Target *>(Context);
+    VioGpuVSync *pThis = pTarget->pVSync;
     PDXGKRNL_INTERFACE pDxgkInterface = pThis->m_pAdapter->GetDxgkInterface();
     BOOLEAN Ret = FALSE;
 
-    if (!pThis->m_Running)
+    if (!pTarget->Running)
     {
         return;
     }
+    // A commit that changed the target's rate since the timer was set: the next VSync is on the new grid.
+    LONG64 Period = pTarget->Period;
+    if (Period == 0)
+    {
+        Period = RefreshPeriod(VIOGPU_REFRESH_RATE);
+    }
     LONG64 Now = InterruptTime();
-    LONG64 Late = Now - pThis->m_Due;
+    LONG64 Late = Now - pTarget->Due;
     if (Late >= VIOGPU_VSYNC_STALL)
     {
         DbgPrint(TRACE_LEVEL_WARNING,
-                 ("<--> %s VSync %I64d ms late, %I64d skipped\n",
+                 ("<--> %s target %u VSync %I64d ms late, %I64d skipped\n",
                   __FUNCTION__,
+                  pTarget->TargetId,
                   Late / 10000,
-                  Late / VIOGPU_VSYNC_PERIOD));
+                  Late / Period));
     }
-    pThis->m_Due = NextVSync(Now + VIOGPU_VSYNC_PERIOD / 2);
-    ExSetTimer(Timer, Now - pThis->m_Due, 0, NULL);
+    pTarget->Due = NextVSync(Now + Period / 2, Period);
+    ExSetTimer(Timer, Now - pTarget->Due, 0, NULL);
 
     NTSTATUS Status = pDxgkInterface->DxgkCbSynchronizeExecution(pDxgkInterface->DeviceHandle,
                                                                  Notify,
-                                                                 pThis,
+                                                                 pTarget,
                                                                  pThis->m_pAdapter->GetNotifyMessage(),
                                                                  &Ret);
     // Notify reports nothing while the adapter's interrupts are off: a device reset that left the timer running. A
-    // callback the stop came too late for may find no target left, which is no failure.
-    if (!NT_SUCCESS(Status) || (!Ret && pThis->m_Running && !pThis->m_pAdapter->AreInterruptsOn()))
+    // callback the stop came too late for may find the target without a path, which is no failure.
+    if (!NT_SUCCESS(Status) || (!Ret && pTarget->Running && !pThis->m_pAdapter->AreInterruptsOn()))
     {
         if (InterlockedIncrement(&pThis->m_Unreported) == 1)
         {
-            DbgPrint(TRACE_LEVEL_ERROR, ("<--> %s VSync not reported (0x%x, %d)\n", __FUNCTION__, Status, Ret));
+            DbgPrint(TRACE_LEVEL_ERROR,
+                     ("<--> %s target %u VSync not reported (0x%x, %d)\n",
+                      __FUNCTION__,
+                      pTarget->TargetId,
+                      Status,
+                      Ret));
         }
     }
     else if (pThis->m_Unreported != 0)
@@ -289,30 +335,19 @@ VOID VioGpuVSync::Tick(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
 // VSync is reported either.
 BOOLEAN VioGpuVSync::Notify(_In_opt_ PVOID Context)
 {
-    VioGpuVSync *pThis = reinterpret_cast<VioGpuVSync *>(Context);
-    VioGpuAdapter *pAdapter = pThis->m_pAdapter;
-    if (!pAdapter->AreInterruptsOn())
+    Target *pTarget = reinterpret_cast<Target *>(Context);
+    VioGpuAdapter *pAdapter = pTarget->pVSync->m_pAdapter;
+    if (!pAdapter->AreInterruptsOn() || pTarget->Lines == 0)
     {
         return FALSE;
     }
 
     PDXGKRNL_INTERFACE pDxgkInterface = pAdapter->GetDxgkInterface();
-    BOOLEAN Notified = FALSE;
-    for (UINT TargetId = 0; TargetId < MAX_CHILDREN; ++TargetId)
-    {
-        if (pThis->m_Lines[TargetId] != 0)
-        {
-            DXGKARGCB_NOTIFY_INTERRUPT_DATA NotifyInterrupt = {};
-            NotifyInterrupt.InterruptType = DXGK_INTERRUPT_DISPLAYONLY_VSYNC;
-            NotifyInterrupt.DisplayOnlyVsync.VidPnTargetId = TargetId;
-            pDxgkInterface->DxgkCbNotifyInterrupt(pDxgkInterface->DeviceHandle, &NotifyInterrupt);
-            Notified = TRUE;
-        }
-    }
-    // DxgkCbNotifyDpc from the DPC completes each notification (VioGpuDod::DpcRoutine).
-    if (Notified)
-    {
-        pDxgkInterface->DxgkCbQueueDpc(pDxgkInterface->DeviceHandle);
-    }
-    return Notified;
+    DXGKARGCB_NOTIFY_INTERRUPT_DATA NotifyInterrupt = {};
+    NotifyInterrupt.InterruptType = DXGK_INTERRUPT_DISPLAYONLY_VSYNC;
+    NotifyInterrupt.DisplayOnlyVsync.VidPnTargetId = pTarget->TargetId;
+    pDxgkInterface->DxgkCbNotifyInterrupt(pDxgkInterface->DeviceHandle, &NotifyInterrupt);
+    // DxgkCbNotifyDpc from the DPC completes the notification (VioGpuDod::DpcRoutine).
+    pDxgkInterface->DxgkCbQueueDpc(pDxgkInterface->DeviceHandle);
+    return TRUE;
 }

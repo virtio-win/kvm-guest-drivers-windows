@@ -34,19 +34,16 @@
 
 class VioGpuAdapter;
 
-// The refresh rate of every mode, and of the VSync the driver reports.
-#define VIOGPU_REFRESH_RATE 60
-
 // The VSync. virtio-gpu has no vertical blank, and a display-only driver that does not report VSync must leave its
 // modes' refresh rate unspecified: dxgkrnl then makes up VSync itself, at 64 Hz in a QEMU guest (measured). So the
-// driver makes one up at VIOGPU_REFRESH_RATE: while Windows has VSync enabled, the device is open and a target has a
-// committed path, a timer reports DXGK_INTERRUPT_DISPLAYONLY_VSYNC on every target with a committed path, as the ISR
-// would; GetScanLine derives the scan line from the time since the last VSync of the 60 Hz grid the timer follows,
-// whether or not it was reported. The modes' signal has no blanking
+// driver makes one up, at the refresh rate of each target's committed mode (VIOGPU_SOURCE_VIEW.RefreshRate): while
+// Windows has VSync enabled and the device is open, each target with a committed path has a timer that reports
+// DXGK_INTERRUPT_DISPLAYONLY_VSYNC on it, as the ISR would; GetScanLine derives the scan line from the time since the
+// last VSync of the grid the target's timer follows, whether or not it was reported. The modes' signal has no blanking
 // (BuildVideoSignalInfo), the scan line has: without one, a caller waiting for the blank would wait forever.
 //
-// A component: the timer lives from Start to Stop, and runs only between Open and Close. A listener of the display
-// controller: each commit tells it which targets have a path, and their lines.
+// A component: the timers live from Start to Stop, and run only between Open and Close. A listener of the display
+// controller: each commit tells it which targets have a path, their lines and their refresh rate.
 class VioGpuVSync : public VioGpuComponent, public VioGpuDisplayListener
 {
   public:
@@ -64,28 +61,38 @@ class VioGpuVSync : public VioGpuComponent, public VioGpuDisplayListener
     NTSTATUS GetScanLine(_Inout_ DXGKARG_GETSCANLINE *pGetScanLine);
 
   private:
+    // One target's VSync.
+    struct Target
+    {
+        VioGpuVSync *pVSync;
+        UINT TargetId;
+        // Made when the adapter starts its components, for each scanout the driver presents, and deleted when it
+        // stops them; NULL for the others.
+        PEX_TIMER pTimer;
+        // The source whose committed path drives the target, D3DDDI_ID_UNINITIALIZED for none, the height of that
+        // source's frame buffer, 0 for none, and its mode's refresh period in 100 ns units of the interrupt time, 0 for
+        // none. Tick, Notify and GetScanLine, which may run during a commit, read the lines and the period.
+        UINT Source;
+        volatile LONG Lines;
+        volatile LONG64 Period;
+        // The timer runs (Update, Stop). Tick reads it.
+        volatile BOOLEAN Running;
+        // The VSync the timer is set for (Update, Tick); Tick logs a long delay from it, and nothing else reads it.
+        LONG64 Due;
+    };
+
     void Update(void);
     static EXT_CALLBACK Tick;
     static KSYNCHRONIZE_ROUTINE Notify;
 
     VioGpuAdapter *m_pAdapter;
-    // Made when the adapter starts its components, and deleted when it stops them.
-    PEX_TIMER m_pTimer;
-    // Windows has VSync enabled (Control), the device is open (Open, Close), a target has a committed path
-    // (SourceCommitted), the timer runs (Update, Stop). They change only in DDIs dxgkrnl serializes:
-    // DxgkDdiControlInterrupt and DxgkDdiCommitVidPn are level 2 DDIs, and the device opens and closes in level 3 ones,
-    // which run alone. Tick reads m_Running.
+    // Windows has VSync enabled (Control), the device is open (Open, Close). They change, as the targets' paths do
+    // (SourceCommitted) and the timers run (Update, Stop), only in DDIs dxgkrnl serializes: DxgkDdiControlInterrupt and
+    // DxgkDdiCommitVidPn are level 2 DDIs, and the device opens and closes in level 3 ones, which run alone.
     BOOLEAN m_Enabled;
     BOOLEAN m_Open;
-    BOOLEAN m_Targets;
-    volatile BOOLEAN m_Running;
-    // The VSync the timer is set for (Update, Tick); Tick logs a long delay from it, and nothing else reads it.
-    LONG64 m_Due;
-    // VSyncs Tick could not report since the last one it did: DxgkCbSynchronizeExecution failed, or the adapter's
-    // interrupts were off (Notify).
+    // VSyncs Tick could not report since the last one it did, on any target: DxgkCbSynchronizeExecution failed, or the
+    // adapter's interrupts were off (Notify).
     volatile LONG m_Unreported;
-    // Per target, the source whose committed path drives it, D3DDDI_ID_UNINITIALIZED for none, and the height of that
-    // source's frame buffer, 0 for none. Notify and GetScanLine, which may run during a commit, read the lines.
-    UINT m_Source[MAX_CHILDREN];
-    volatile LONG m_Lines[MAX_CHILDREN];
+    Target m_Targets[MAX_CHILDREN];
 };

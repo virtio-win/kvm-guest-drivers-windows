@@ -51,6 +51,7 @@ VioGpuDisplayController::VioGpuDisplayController(void)
         m_Sources[SourceId].Width = NOM_WIDTH_SIZE;
         m_Sources[SourceId].Height = NOM_HEIGHT_SIZE;
         m_Sources[SourceId].Rotation = D3DKMDT_VPPR_IDENTITY;
+        m_Sources[SourceId].RefreshRate = VIOGPU_REFRESH_RATE;
         m_Sources[SourceId].ScanoutId = D3DDDI_ID_UNINITIALIZED;
         m_Sources[SourceId].ShownOn = D3DDDI_ID_UNINITIALIZED;
         m_Sources[SourceId].Visible = TRUE;
@@ -736,13 +737,14 @@ NTSTATUS VioGpuDisplayController::CommitSource(UINT SourceId, _In_ CONST VIOGPU_
     ULONG Width = pState->Width;
     ULONG Height = pState->Height;
     DbgPrint(TRACE_LEVEL_INFORMATION,
-             ("---> %s source %d: %s scanout %d, %dx%d\n",
+             ("---> %s source %d: %s scanout %d, %dx%d at %d Hz\n",
               __FUNCTION__,
               SourceId,
               pState->HasPath ? "path to" : "no path; was",
               pState->ScanoutId,
               Width,
-              Height));
+              Height,
+              pState->RefreshRate));
 
     VioGpuSource *pSource = &m_Sources[SourceId];
     LockExclusive();
@@ -858,6 +860,7 @@ NTSTATUS VioGpuDisplayController::CommitSource(UINT SourceId, _In_ CONST VIOGPU_
     if (pState->HasPath)
     {
         pSource->Rotation = pState->Rotation;
+        pSource->RefreshRate = pState->RefreshRate;
     }
     if (!same && NT_SUCCESS(status) && pState->HasPath)
     {
@@ -920,6 +923,7 @@ void VioGpuDisplayController::GetSource(UINT SourceId, _Out_ PVIOGPU_SOURCE_VIEW
         pView->Width = 0;
         pView->Height = 0;
         pView->Rotation = D3DKMDT_VPPR_IDENTITY;
+        pView->RefreshRate = VIOGPU_REFRESH_RATE;
         return;
     }
     VioGpuSource *pSource = &m_Sources[SourceId];
@@ -928,6 +932,7 @@ void VioGpuDisplayController::GetSource(UINT SourceId, _Out_ PVIOGPU_SOURCE_VIEW
     pView->Width = pSource->Width;
     pView->Height = pSource->Height;
     pView->Rotation = pSource->Rotation;
+    pView->RefreshRate = pSource->RefreshRate;
     Unlock();
 }
 

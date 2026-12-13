@@ -37,7 +37,12 @@
 class VioGpuAdapter;
 
 // The most modes the driver offers for a display, besides the custom mode.
-#define VIOGPU_MAX_MODES 64
+#define VIOGPU_MAX_MODES        64
+
+// The refresh rate of every mode, and of the VSync on a target whose committed mode gives none.
+#define VIOGPU_REFRESH_RATE     60
+// The highest refresh rate the VSync runs at.
+#define VIOGPU_MAX_REFRESH_RATE 240
 
 // What the host reports about the display on a scanout, and the modes the driver offers for it. VioGpuHostDisplays
 // reads it from the host, at start and then in its thread, into a copy of its own, and the controller publishes it
@@ -92,6 +97,8 @@ struct VioGpuSource
     ULONG Width;
     ULONG Height;
     D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation;
+    // The refresh rate of the target mode of the source's path in its last commit, in Hz.
+    ULONG RefreshRate;
     // The scanout the source's path drives, D3DDDI_ID_UNINITIALIZED while it has none.
     UINT ScanoutId;
     // The scanout that shows the frame buffer, D3DDDI_ID_UNINITIALIZED for none: the path's, or, when the frame buffer
@@ -105,7 +112,8 @@ struct VioGpuSource
     VioGpuObj *pFrameBuffer;
 };
 
-// What a commit asks of one VidPN source: the mode Windows pinned on it and the scanout its path drives, or no path.
+// What a commit asks of one VidPN source: the mode Windows pinned on it, the scanout its path drives and the refresh
+// rate of the target mode pinned there, in Hz, or no path.
 typedef struct _VIOGPU_SOURCE_STATE
 {
     BOOLEAN HasPath;
@@ -113,6 +121,7 @@ typedef struct _VIOGPU_SOURCE_STATE
     ULONG Width;
     ULONG Height;
     D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation;
+    ULONG RefreshRate;
 } VIOGPU_SOURCE_STATE, *PVIOGPU_SOURCE_STATE;
 
 // A part that follows what the controller commits: told after each commit, once the display lock is released, so that
@@ -153,6 +162,7 @@ typedef struct _VIOGPU_SOURCE_VIEW
     ULONG Width;
     ULONG Height;
     D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation;
+    ULONG RefreshRate;
 } VIOGPU_SOURCE_VIEW, *PVIOGPU_SOURCE_VIEW;
 
 // A scanout per child, and a source per scanout; their states are bit masks of a ULONG.

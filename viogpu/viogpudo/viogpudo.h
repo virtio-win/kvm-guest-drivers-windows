@@ -416,10 +416,11 @@ class VioGpuDod
                              _In_opt_ CONST D3DKMDT_2DREGION *pPinnedSize,
                              VIOGPU_DISP_MODE (&Modes)[VIOGPU_MAX_MODES + 1],
                              _Out_ PULONG pCount);
-    NTSTATUS GetPinnedTargetSize(D3DKMDT_HVIDPN hVidPn,
+    NTSTATUS GetPinnedTargetMode(D3DKMDT_HVIDPN hVidPn,
                                  _In_ CONST DXGK_VIDPN_INTERFACE *pVidPnInterface,
                                  D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
                                  _Out_ D3DKMDT_2DREGION *pSize,
+                                 _Out_opt_ PULONG pRefreshRate,
                                  _Out_ PBOOLEAN pPinned);
     NTSTATUS AddSingleSourceMode(_In_ CONST DXGK_VIDPNSOURCEMODESET_INTERFACE *pVidPnSourceModeSetInterface,
                                  D3DKMDT_HVIDPNSOURCEMODESET hVidPnSourceModeSet,
