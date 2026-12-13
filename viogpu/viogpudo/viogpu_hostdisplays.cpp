@@ -316,8 +316,8 @@ void VioGpuHostDisplays::BuildModes(PVIOGPU_DISPLAY pDisplay)
 {
     PAGED_CODE();
 
-    VIOGPU_DISP_MODE modes[VIOGPU_MAX_MODES];
-    VIOGPU_DISP_MODE preferred = {0};
+    EDID_MODE modes[VIOGPU_MAX_MODES];
+    EDID_MODE preferred = {0};
 
     pDisplay->ModeCount = 0;
     AddMode(pDisplay, MIN_WIDTH_SIZE, MIN_HEIGHT_SIZE);

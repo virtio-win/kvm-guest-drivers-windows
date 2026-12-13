@@ -42,38 +42,39 @@ static const UCHAR EdidHeader[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x
 #define DISPLAYID_TIMING_SIZE     20
 #define DETAILED_DESCRIPTOR_SIZE  18
 
-// A resolution that one bit of an EDID announces.
+// A timing that one bit of an EDID announces.
 typedef struct _EDID_BIT_MODE
 {
     UCHAR Byte;
     UCHAR Bit;
     USHORT Width;
     USHORT Height;
+    USHORT Rate;
 } EDID_BIT_MODE;
 
 // clang-format off
-// Established Timings I and II and the manufacturer's timing: base block bytes 35-37. Byte 36 bit 4, 1024x768 at
-// 87 Hz, is interlaced and left out.
+// Established Timings I and II and the manufacturer's timing: base block bytes 35-37 (E-EDID 1.4, Table 3.18). Byte
+// 36 bit 4, 1024x768 at 87 Hz, is interlaced and left out.
 static const EDID_BIT_MODE EstablishedModes[] = {
-    {35, 7, 720, 400},  {35, 6, 720, 400},  {35, 5, 640, 480},  {35, 4, 640, 480},
-    {35, 3, 640, 480},  {35, 2, 640, 480},  {35, 1, 800, 600},  {35, 0, 800, 600},
-    {36, 7, 800, 600},  {36, 6, 800, 600},  {36, 5, 832, 624},  {36, 3, 1024, 768},
-    {36, 2, 1024, 768}, {36, 1, 1024, 768}, {36, 0, 1280, 1024}, {37, 7, 1152, 870},
+    {35, 7, 720, 400, 70},   {35, 6, 720, 400, 88},   {35, 5, 640, 480, 60},   {35, 4, 640, 480, 67},
+    {35, 3, 640, 480, 72},   {35, 2, 640, 480, 75},   {35, 1, 800, 600, 56},   {35, 0, 800, 600, 60},
+    {36, 7, 800, 600, 72},   {36, 6, 800, 600, 75},   {36, 5, 832, 624, 75},   {36, 3, 1024, 768, 60},
+    {36, 2, 1024, 768, 70},  {36, 1, 1024, 768, 75},  {36, 0, 1280, 1024, 75}, {37, 7, 1152, 870, 75},
 };
 
-// Established Timings III: bytes 6-11 of a display descriptor with tag 0xF7.
+// Established Timings III: bytes 6-11 of a display descriptor with tag 0xF7 (E-EDID 1.4, Table 3.30).
 static const EDID_BIT_MODE EstablishedModes3[] = {
-    {6, 7, 640, 350},    {6, 6, 640, 400},    {6, 5, 720, 400},    {6, 4, 640, 480},
-    {6, 3, 848, 480},    {6, 2, 800, 600},    {6, 1, 1024, 768},   {6, 0, 1152, 864},
-    {7, 7, 1280, 768},   {7, 6, 1280, 768},   {7, 5, 1280, 768},   {7, 4, 1280, 768},
-    {7, 3, 1280, 960},   {7, 2, 1280, 960},   {7, 1, 1280, 1024},  {7, 0, 1280, 1024},
-    {8, 7, 1360, 768},   {8, 6, 1440, 900},   {8, 5, 1440, 900},   {8, 4, 1440, 900},
-    {8, 3, 1440, 900},   {8, 2, 1400, 1050},  {8, 1, 1400, 1050},  {8, 0, 1400, 1050},
-    {9, 7, 1400, 1050},  {9, 6, 1680, 1050},  {9, 5, 1680, 1050},  {9, 4, 1680, 1050},
-    {9, 3, 1680, 1050},  {9, 2, 1600, 1200},  {9, 1, 1600, 1200},  {9, 0, 1600, 1200},
-    {10, 7, 1600, 1200}, {10, 6, 1600, 1200}, {10, 5, 1792, 1344}, {10, 4, 1792, 1344},
-    {10, 3, 1856, 1392}, {10, 2, 1856, 1392}, {10, 1, 1920, 1200}, {10, 0, 1920, 1200},
-    {11, 7, 1920, 1200}, {11, 6, 1920, 1200}, {11, 5, 1920, 1440}, {11, 4, 1920, 1440},
+    {6, 7, 640, 350, 85},    {6, 6, 640, 400, 85},    {6, 5, 720, 400, 85},    {6, 4, 640, 480, 85},
+    {6, 3, 848, 480, 60},    {6, 2, 800, 600, 85},    {6, 1, 1024, 768, 85},   {6, 0, 1152, 864, 75},
+    {7, 7, 1280, 768, 60},   {7, 6, 1280, 768, 60},   {7, 5, 1280, 768, 75},   {7, 4, 1280, 768, 85},
+    {7, 3, 1280, 960, 60},   {7, 2, 1280, 960, 85},   {7, 1, 1280, 1024, 60},  {7, 0, 1280, 1024, 85},
+    {8, 7, 1360, 768, 60},   {8, 6, 1440, 900, 60},   {8, 5, 1440, 900, 60},   {8, 4, 1440, 900, 75},
+    {8, 3, 1440, 900, 85},   {8, 2, 1400, 1050, 60},  {8, 1, 1400, 1050, 60},  {8, 0, 1400, 1050, 75},
+    {9, 7, 1400, 1050, 85},  {9, 6, 1680, 1050, 60},  {9, 5, 1680, 1050, 60},  {9, 4, 1680, 1050, 75},
+    {9, 3, 1680, 1050, 85},  {9, 2, 1600, 1200, 60},  {9, 1, 1600, 1200, 65},  {9, 0, 1600, 1200, 70},
+    {10, 7, 1600, 1200, 75}, {10, 6, 1600, 1200, 85}, {10, 5, 1792, 1344, 60}, {10, 4, 1792, 1344, 75},
+    {10, 3, 1856, 1392, 60}, {10, 2, 1856, 1392, 75}, {10, 1, 1920, 1200, 60}, {10, 0, 1920, 1200, 60},
+    {11, 7, 1920, 1200, 75}, {11, 6, 1920, 1200, 85}, {11, 5, 1920, 1440, 60}, {11, 4, 1920, 1440, 75},
 };
 
 typedef struct _EDID_VIC_MODE
@@ -81,64 +82,67 @@ typedef struct _EDID_VIC_MODE
     UCHAR Vic;
     USHORT Width;
     USHORT Height;
+    USHORT Rate;
 } EDID_VIC_MODE;
 
-// CTA-861 Video Identification Codes with progressive scan, with the active area Linux's drm_edid.c gives them.
-// Interlaced VICs, and the ones drm_edid.c marks double-clocked, are left out.
+// CTA-861 Video Identification Codes with progressive scan, with the active area Linux's drm_edid.c gives them and
+// their field rate (CTA-861-G, Table 3), the 59.94 Hz family as 60. Interlaced VICs, and the ones drm_edid.c marks
+// double-clocked, are left out.
 static const EDID_VIC_MODE VicModes[] = {
-    {1, 640, 480}, {2, 720, 480}, {3, 720, 480}, {4, 1280, 720},
-    {12, 2880, 240}, {13, 2880, 240}, {14, 1440, 480}, {15, 1440, 480},
-    {16, 1920, 1080}, {17, 720, 576}, {18, 720, 576}, {19, 1280, 720},
-    {27, 2880, 288}, {28, 2880, 288}, {29, 1440, 576}, {30, 1440, 576},
-    {31, 1920, 1080}, {32, 1920, 1080}, {33, 1920, 1080}, {34, 1920, 1080},
-    {35, 2880, 480}, {36, 2880, 480}, {37, 2880, 576}, {38, 2880, 576},
-    {41, 1280, 720}, {42, 720, 576}, {43, 720, 576}, {47, 1280, 720},
-    {48, 720, 480}, {49, 720, 480}, {52, 720, 576}, {53, 720, 576},
-    {56, 720, 480}, {57, 720, 480}, {60, 1280, 720}, {61, 1280, 720},
-    {62, 1280, 720}, {63, 1920, 1080}, {64, 1920, 1080}, {65, 1280, 720},
-    {66, 1280, 720}, {67, 1280, 720}, {68, 1280, 720}, {69, 1280, 720},
-    {70, 1280, 720}, {71, 1280, 720}, {72, 1920, 1080}, {73, 1920, 1080},
-    {74, 1920, 1080}, {75, 1920, 1080}, {76, 1920, 1080}, {77, 1920, 1080},
-    {78, 1920, 1080}, {79, 1680, 720}, {80, 1680, 720}, {81, 1680, 720},
-    {82, 1680, 720}, {83, 1680, 720}, {84, 1680, 720}, {85, 1680, 720},
-    {86, 2560, 1080}, {87, 2560, 1080}, {88, 2560, 1080}, {89, 2560, 1080},
-    {90, 2560, 1080}, {91, 2560, 1080}, {92, 2560, 1080}, {93, 3840, 2160},
-    {94, 3840, 2160}, {95, 3840, 2160}, {96, 3840, 2160}, {97, 3840, 2160},
-    {98, 4096, 2160}, {99, 4096, 2160}, {100, 4096, 2160}, {101, 4096, 2160},
-    {102, 4096, 2160}, {103, 3840, 2160}, {104, 3840, 2160}, {105, 3840, 2160},
-    {106, 3840, 2160}, {107, 3840, 2160}, {108, 1280, 720}, {109, 1280, 720},
-    {110, 1680, 720}, {111, 1920, 1080}, {112, 1920, 1080}, {113, 2560, 1080},
-    {114, 3840, 2160}, {115, 4096, 2160}, {116, 3840, 2160}, {117, 3840, 2160},
-    {118, 3840, 2160}, {119, 3840, 2160}, {120, 3840, 2160}, {121, 5120, 2160},
-    {122, 5120, 2160}, {123, 5120, 2160}, {124, 5120, 2160}, {125, 5120, 2160},
-    {126, 5120, 2160}, {127, 5120, 2160}, {193, 5120, 2160}, {194, 7680, 4320},
-    {195, 7680, 4320}, {196, 7680, 4320}, {197, 7680, 4320}, {198, 7680, 4320},
-    {199, 7680, 4320}, {200, 7680, 4320}, {201, 7680, 4320}, {202, 7680, 4320},
-    {203, 7680, 4320}, {204, 7680, 4320}, {205, 7680, 4320}, {206, 7680, 4320},
-    {207, 7680, 4320}, {208, 7680, 4320}, {209, 7680, 4320}, {210, 10240, 4320},
-    {211, 10240, 4320}, {212, 10240, 4320}, {213, 10240, 4320}, {214, 10240, 4320},
-    {215, 10240, 4320}, {216, 10240, 4320}, {217, 10240, 4320}, {218, 4096, 2160},
-    {219, 4096, 2160},
+    {1, 640, 480, 60},      {2, 720, 480, 60},      {3, 720, 480, 60},      {4, 1280, 720, 60},
+    {12, 2880, 240, 60},    {13, 2880, 240, 60},    {14, 1440, 480, 60},    {15, 1440, 480, 60},
+    {16, 1920, 1080, 60},   {17, 720, 576, 50},     {18, 720, 576, 50},     {19, 1280, 720, 50},
+    {27, 2880, 288, 50},    {28, 2880, 288, 50},    {29, 1440, 576, 50},    {30, 1440, 576, 50},
+    {31, 1920, 1080, 50},   {32, 1920, 1080, 24},   {33, 1920, 1080, 25},   {34, 1920, 1080, 30},
+    {35, 2880, 480, 60},    {36, 2880, 480, 60},    {37, 2880, 576, 50},    {38, 2880, 576, 50},
+    {41, 1280, 720, 100},   {42, 720, 576, 100},    {43, 720, 576, 100},    {47, 1280, 720, 120},
+    {48, 720, 480, 120},    {49, 720, 480, 120},    {52, 720, 576, 200},    {53, 720, 576, 200},
+    {56, 720, 480, 240},    {57, 720, 480, 240},    {60, 1280, 720, 24},    {61, 1280, 720, 25},
+    {62, 1280, 720, 30},    {63, 1920, 1080, 120},  {64, 1920, 1080, 100},  {65, 1280, 720, 24},
+    {66, 1280, 720, 25},    {67, 1280, 720, 30},    {68, 1280, 720, 50},    {69, 1280, 720, 60},
+    {70, 1280, 720, 100},   {71, 1280, 720, 120},   {72, 1920, 1080, 24},   {73, 1920, 1080, 25},
+    {74, 1920, 1080, 30},   {75, 1920, 1080, 50},   {76, 1920, 1080, 60},   {77, 1920, 1080, 100},
+    {78, 1920, 1080, 120},  {79, 1680, 720, 24},    {80, 1680, 720, 25},    {81, 1680, 720, 30},
+    {82, 1680, 720, 50},    {83, 1680, 720, 60},    {84, 1680, 720, 100},   {85, 1680, 720, 120},
+    {86, 2560, 1080, 24},   {87, 2560, 1080, 25},   {88, 2560, 1080, 30},   {89, 2560, 1080, 50},
+    {90, 2560, 1080, 60},   {91, 2560, 1080, 100},  {92, 2560, 1080, 120},  {93, 3840, 2160, 24},
+    {94, 3840, 2160, 25},   {95, 3840, 2160, 30},   {96, 3840, 2160, 50},   {97, 3840, 2160, 60},
+    {98, 4096, 2160, 24},   {99, 4096, 2160, 25},   {100, 4096, 2160, 30},  {101, 4096, 2160, 50},
+    {102, 4096, 2160, 60},  {103, 3840, 2160, 24},  {104, 3840, 2160, 25},  {105, 3840, 2160, 30},
+    {106, 3840, 2160, 50},  {107, 3840, 2160, 60},  {108, 1280, 720, 48},   {109, 1280, 720, 48},
+    {110, 1680, 720, 48},   {111, 1920, 1080, 48},  {112, 1920, 1080, 48},  {113, 2560, 1080, 48},
+    {114, 3840, 2160, 48},  {115, 4096, 2160, 48},  {116, 3840, 2160, 48},  {117, 3840, 2160, 100},
+    {118, 3840, 2160, 120}, {119, 3840, 2160, 100}, {120, 3840, 2160, 120}, {121, 5120, 2160, 24},
+    {122, 5120, 2160, 25},  {123, 5120, 2160, 30},  {124, 5120, 2160, 48},  {125, 5120, 2160, 50},
+    {126, 5120, 2160, 60},  {127, 5120, 2160, 100}, {193, 5120, 2160, 120}, {194, 7680, 4320, 24},
+    {195, 7680, 4320, 25},  {196, 7680, 4320, 30},  {197, 7680, 4320, 48},  {198, 7680, 4320, 50},
+    {199, 7680, 4320, 60},  {200, 7680, 4320, 100}, {201, 7680, 4320, 120}, {202, 7680, 4320, 24},
+    {203, 7680, 4320, 25},  {204, 7680, 4320, 30},  {205, 7680, 4320, 48},  {206, 7680, 4320, 50},
+    {207, 7680, 4320, 60},  {208, 7680, 4320, 100}, {209, 7680, 4320, 120}, {210, 10240, 4320, 24},
+    {211, 10240, 4320, 25}, {212, 10240, 4320, 30}, {213, 10240, 4320, 48}, {214, 10240, 4320, 50},
+    {215, 10240, 4320, 60}, {216, 10240, 4320, 100}, {217, 10240, 4320, 120}, {218, 4096, 2160, 100},
+    {219, 4096, 2160, 120},
 };
 // clang-format on
 
-// The mode list being built: each resolution once, at most Max of them.
+// The mode list being built: each timing once, at most Max of them.
 typedef struct _EDID_MODE_LIST
 {
-    PVIOGPU_DISP_MODE Modes;
+    PEDID_MODE Modes;
     ULONG Count;
     ULONG Max;
 } EDID_MODE_LIST;
 
-static void AddMode(EDID_MODE_LIST *list, ULONG width, ULONG height)
+static void AddMode(EDID_MODE_LIST *list, ULONG width, ULONG height, ULONG rate)
 {
-    if (width == 0 || height == 0 || width > MAXUSHORT || height > MAXUSHORT)
+    if (width == 0 || height == 0 || width > MAXUSHORT || height > MAXUSHORT || rate == 0 || rate > MAXUSHORT)
     {
         return;
     }
     for (ULONG i = 0; i < list->Count; i++)
     {
-        if (list->Modes[i].XResolution == width && list->Modes[i].YResolution == height)
+        if (list->Modes[i].XResolution == width && list->Modes[i].YResolution == height &&
+            list->Modes[i].RefreshRate == rate)
         {
             return;
         }
@@ -147,6 +151,7 @@ static void AddMode(EDID_MODE_LIST *list, ULONG width, ULONG height)
     {
         list->Modes[list->Count].XResolution = (USHORT)width;
         list->Modes[list->Count].YResolution = (USHORT)height;
+        list->Modes[list->Count].RefreshRate = (USHORT)rate;
         list->Count++;
     }
 }
@@ -157,12 +162,24 @@ static void AddBitModes(EDID_MODE_LIST *list, const UCHAR *bytes, const EDID_BIT
     {
         if (bytes[table[i].Byte] & (1 << table[i].Bit))
         {
-            AddMode(list, table[i].Width, table[i].Height);
+            AddMode(list, table[i].Width, table[i].Height, table[i].Rate);
         }
     }
 }
 
-// A 2-byte standard timing. Aspect ratio 00 means 16:10 from EDID 1.3 on and 1:1 before.
+// The refresh rate of a timing, to the nearest Hz: its pixel clock in kHz over its total pixels a frame.
+static ULONG TimingRate(ULONG pixelClockKhz, ULONG totalWidth, ULONG totalHeight)
+{
+    ULONG64 total = (ULONG64)totalWidth * totalHeight;
+    if (total == 0)
+    {
+        return 0;
+    }
+    return (ULONG)(((ULONG64)pixelClockKhz * 1000 + total / 2) / total);
+}
+
+// A 2-byte standard timing: its width, the aspect ratio in bits 7-6 of the second byte and the refresh rate less 60
+// in bits 5-0 (E-EDID 1.4, 3.9). Aspect ratio 00 means 16:10 from EDID 1.3 on and 1:1 before.
 static void AddStandardTiming(EDID_MODE_LIST *list, const UCHAR *timing, UCHAR revision)
 {
     if (timing[0] == 0x00 || (timing[0] == 0x01 && timing[1] == 0x01))
@@ -186,23 +203,30 @@ static void AddStandardTiming(EDID_MODE_LIST *list, const UCHAR *timing, UCHAR r
             height = width * 9 / 16;
             break;
     }
-    AddMode(list, width, height);
+    AddMode(list, width, height, (timing[1] & 0x3F) + 60);
 }
 
-// An 18-byte detailed timing descriptor. False for a display descriptor, whose pixel clock is 0.
-static bool GetDetailedTiming(const UCHAR *descriptor, VIOGPU_DISP_MODE *mode, bool *interlaced)
+// An 18-byte detailed timing descriptor (E-EDID 1.4, 3.10.2): the pixel clock in 10 kHz units, then the active and
+// blanking pixels and lines. False for a display descriptor, whose pixel clock is 0.
+static bool GetDetailedTiming(const UCHAR *descriptor, EDID_MODE *mode, bool *interlaced)
 {
-    if (descriptor[0] == 0 && descriptor[1] == 0)
+    ULONG pixelClock = descriptor[0] | (descriptor[1] << 8);
+    if (pixelClock == 0)
     {
         return false;
     }
-    mode->XResolution = (USHORT)(descriptor[2] | ((descriptor[4] & 0xF0) << 4));
-    mode->YResolution = (USHORT)(descriptor[5] | ((descriptor[7] & 0xF0) << 4));
+    ULONG hActive = descriptor[2] | ((descriptor[4] & 0xF0) << 4);
+    ULONG hBlank = descriptor[3] | ((descriptor[4] & 0x0F) << 8);
+    ULONG vActive = descriptor[5] | ((descriptor[7] & 0xF0) << 4);
+    ULONG vBlank = descriptor[6] | ((descriptor[7] & 0x0F) << 8);
+    mode->XResolution = (USHORT)hActive;
+    mode->YResolution = (USHORT)vActive;
+    mode->RefreshRate = (USHORT)TimingRate(pixelClock * 10, hActive + hBlank, vActive + vBlank);
     *interlaced = (descriptor[17] & 0x80) != 0;
     return true;
 }
 
-static void ParseBaseBlock(EDID_MODE_LIST *list, const UCHAR *base, VIOGPU_DISP_MODE *preferred)
+static void ParseBaseBlock(EDID_MODE_LIST *list, const UCHAR *base, EDID_MODE *preferred)
 {
     UCHAR revision = base[EDID_OFFSET_REVISION];
 
@@ -215,7 +239,7 @@ static void ParseBaseBlock(EDID_MODE_LIST *list, const UCHAR *base, VIOGPU_DISP_
     for (ULONG offset = 54; offset < EDID_OFFSET_EXTENSIONS; offset += DETAILED_DESCRIPTOR_SIZE)
     {
         const UCHAR *descriptor = base + offset;
-        VIOGPU_DISP_MODE mode = {0};
+        EDID_MODE mode = {0};
         bool interlaced = false;
 
         if (GetDetailedTiming(descriptor, &mode, &interlaced))
@@ -230,7 +254,7 @@ static void ParseBaseBlock(EDID_MODE_LIST *list, const UCHAR *base, VIOGPU_DISP_
             {
                 *preferred = mode;
             }
-            AddMode(list, mode.XResolution, mode.YResolution);
+            AddMode(list, mode.XResolution, mode.YResolution, mode.RefreshRate);
             continue;
         }
         switch (descriptor[3])
@@ -256,7 +280,7 @@ static void AddVic(EDID_MODE_LIST *list, UCHAR svd)
     {
         if (VicModes[i].Vic == vic)
         {
-            AddMode(list, VicModes[i].Width, VicModes[i].Height);
+            AddMode(list, VicModes[i].Width, VicModes[i].Height, VicModes[i].Rate);
             return;
         }
     }
@@ -296,17 +320,17 @@ static void ParseCtaExtension(EDID_MODE_LIST *list, const UCHAR *ext)
     for (ULONG offset = dtdOffset; offset + DETAILED_DESCRIPTOR_SIZE <= EDID_OFFSET_CHECKSUM;
          offset += DETAILED_DESCRIPTOR_SIZE)
     {
-        VIOGPU_DISP_MODE mode = {0};
+        EDID_MODE mode = {0};
         bool interlaced = false;
         // A display descriptor, or padding, may come before a timing: QEMU continues its descriptors here.
         if (GetDetailedTiming(ext + offset, &mode, &interlaced) && !interlaced)
         {
-            AddMode(list, mode.XResolution, mode.YResolution);
+            AddMode(list, mode.XResolution, mode.YResolution, mode.RefreshRate);
         }
     }
 }
 
-static void ParseDisplayIdExtension(EDID_MODE_LIST *list, const UCHAR *ext, VIOGPU_DISP_MODE *preferred)
+static void ParseDisplayIdExtension(EDID_MODE_LIST *list, const UCHAR *ext, EDID_MODE *preferred)
 {
     // The section: version, payload length, product type, extension count, the data blocks, a checksum byte.
     ULONG end = 5 + ext[2];
@@ -343,20 +367,28 @@ static void ParseDisplayIdExtension(EDID_MODE_LIST *list, const UCHAR *ext, VIOG
             for (ULONG t = offset + 3; t + size <= offset + 3 + length; t += size)
             {
                 const UCHAR *timing = ext + t;
-                // Byte 3: bit 7 preferred (see above), bit 4 interlaced. Active pixels and lines are stored minus 1.
+                // Bytes 0-2: the pixel clock, less 1, in 10 kHz units for Type I and 1 kHz for Type VII. Byte 3: bit 7
+                // preferred (see above), bit 4 interlaced. Active and blanking pixels and lines are stored minus 1.
                 if (timing[3] & 0x10)
                 {
                     continue;
                 }
+                ULONG pixelClock = (timing[0] | (timing[1] << 8) | (timing[2] << 16)) + 1;
                 ULONG width = (timing[4] | (timing[5] << 8)) + 1;
+                ULONG hBlank = (timing[6] | (timing[7] << 8)) + 1;
                 ULONG height = (timing[12] | (timing[13] << 8)) + 1;
+                ULONG vBlank = (timing[14] | (timing[15] << 8)) + 1;
+                ULONG rate = TimingRate(tag == DISPLAYID_TYPE_VII_TIMING ? pixelClock : pixelClock * 10,
+                                        width + hBlank,
+                                        height + vBlank);
                 if (preferredBit && (timing[3] & 0x80) && preferred->XResolution == 0 && width <= MAXUSHORT &&
-                    height <= MAXUSHORT)
+                    height <= MAXUSHORT && rate <= MAXUSHORT)
                 {
                     preferred->XResolution = (USHORT)width;
                     preferred->YResolution = (USHORT)height;
+                    preferred->RefreshRate = (USHORT)rate;
                 }
-                AddMode(list, width, height);
+                AddMode(list, width, height, rate);
             }
         }
         offset += 3 + length;
@@ -400,13 +432,14 @@ void EdidSetChecksum(UCHAR *block)
     block[EDID_OFFSET_CHECKSUM] = (UCHAR)(0x100 - sum);
 }
 
-ULONG EdidGetModes(const UCHAR *edid, ULONG size, PVIOGPU_DISP_MODE modes, ULONG maxModes, PVIOGPU_DISP_MODE preferred)
+ULONG EdidGetModes(const UCHAR *edid, ULONG size, PEDID_MODE modes, ULONG maxModes, PEDID_MODE preferred)
 {
     EDID_MODE_LIST list = {modes, 0, maxModes};
-    VIOGPU_DISP_MODE displayIdPreferred = {0};
+    EDID_MODE displayIdPreferred = {0};
 
     preferred->XResolution = 0;
     preferred->YResolution = 0;
+    preferred->RefreshRate = 0;
     if (size < EDID_BLOCK_SIZE)
     {
         return 0;

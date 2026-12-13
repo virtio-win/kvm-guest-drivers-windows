@@ -55,11 +55,19 @@ ULONG EdidValidSize(const UCHAR *edid, ULONG size);
 // Makes the block's last byte its checksum.
 void EdidSetChecksum(UCHAR *block);
 
-// The progressive resolutions an EDID describes, each once, in the order the EDID lists them: established and
-// standard timings, detailed timings, and the CTA-861 and DisplayID extensions. size must come from
+// A progressive timing of an EDID: its active size, and its refresh rate in whole Hz.
+typedef struct _EDID_MODE
+{
+    USHORT XResolution;
+    USHORT YResolution;
+    USHORT RefreshRate;
+} EDID_MODE, *PEDID_MODE;
+
+// The progressive timings an EDID describes, each size and rate once, in the order the EDID lists them: established
+// and standard timings, detailed timings, and the CTA-861 and DisplayID extensions. size must come from
 // EdidValidSize. Returns how many were stored in modes, at most maxModes. preferred receives the timing the
 // display prefers (the base block's first detailed timing when it is progressive and the EDID is 1.4, or 1.3 with the
-// preferred-timing feature bit; else a DisplayID timing marked preferred), or 0x0.
-ULONG EdidGetModes(const UCHAR *edid, ULONG size, PVIOGPU_DISP_MODE modes, ULONG maxModes, PVIOGPU_DISP_MODE preferred);
+// preferred-timing feature bit; else a DisplayID timing marked preferred), or 0x0 at 0 Hz.
+ULONG EdidGetModes(const UCHAR *edid, ULONG size, PEDID_MODE modes, ULONG maxModes, PEDID_MODE preferred);
 
 extern UCHAR g_gpu_edid[EDID_V1_BLOCK_SIZE];
