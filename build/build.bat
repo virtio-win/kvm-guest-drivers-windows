@@ -119,11 +119,13 @@ if "%BUILD_SPEC%"=="" (
       )
       if not "!BUILD_SPEC!"=="" (
         call :build_target !BUILD_SPEC!
+        if errorlevel 1 goto :fail
       )
     )
   )
 ) else (
   call :build_target %BUILD_SPEC%
+  if errorlevel 1 goto :fail
 )
 goto :eof
 
@@ -131,9 +133,12 @@ rem Figure out which archs we're building
 :build_target
 if "%BUILD_ARCH%"=="" (
   call :build_arch %1 x86
+  if errorlevel 1 goto :fail
   call :build_arch %1 amd64
+  if errorlevel 1 goto :fail
 ) else (
   call :build_arch %1 %BUILD_ARCH%
+  if errorlevel 1 goto :fail
 )
 goto :eof
 
@@ -194,7 +199,7 @@ if /I "!TAG!"=="SDV" (
   if "%TARGET%"=="Win10" (
     echo Running SDV for %BUILD_FILE%, configuration %TARGET_VS_CONFIG%
     call :run_sdv "%TARGET_PROJ_CONFIG% %BUILD_FLAVOR%" %BUILD_ARCH%
-    if "%BUILD_FAILED%" EQU "1" (
+    if "!BUILD_FAILED!" EQU "1" (
       echo Static Driver Verifier BUILD FAILED - Resolve problem and try again.
       goto :build_arch_done
     )
