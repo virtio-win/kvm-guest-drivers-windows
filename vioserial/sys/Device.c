@@ -173,6 +173,7 @@ VIOSerialEvtDevicePrepareHardware(IN WDFDEVICE Device,
     PPORTS_DEVICE pContext = GetPortsDevice(Device);
     NTSTATUS status = STATUS_SUCCESS;
     UINT nr_ports;
+    SIZE_T vqs_alloc_size;
     u64 u64HostFeatures;
     u64 u64GuestFeatures = 0;
 
@@ -239,8 +240,15 @@ VIOSerialEvtDevicePrepareHardware(IN WDFDEVICE Device,
     }
 
     nr_ports = pContext->consoleConfig.max_nr_ports;
+
+    if (!NT_SUCCESS(RtlSizeTMult(nr_ports, sizeof(struct virtqueue *), &vqs_alloc_size)))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "max_nr_ports too large: %u\n", nr_ports);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
     pContext->in_vqs = (struct virtqueue **)ExAllocatePoolUninitialized(NonPagedPool,
-                                                                        nr_ports * sizeof(struct virtqueue *),
+                                                                        vqs_alloc_size,
                                                                         VIOSERIAL_DRIVER_MEMORY_TAG);
 
     if (pContext->in_vqs == NULL)
@@ -248,9 +256,9 @@ VIOSerialEvtDevicePrepareHardware(IN WDFDEVICE Device,
         TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "ExAllocatePoolUninitialized failed\n");
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    memset(pContext->in_vqs, 0, nr_ports * sizeof(struct virtqueue *));
+    memset(pContext->in_vqs, 0, vqs_alloc_size);
     pContext->out_vqs = (struct virtqueue **)ExAllocatePoolUninitialized(NonPagedPool,
-                                                                         nr_ports * sizeof(struct virtqueue *),
+                                                                         vqs_alloc_size,
                                                                          VIOSERIAL_DRIVER_MEMORY_TAG);
 
     if (pContext->out_vqs == NULL)
@@ -258,7 +266,7 @@ VIOSerialEvtDevicePrepareHardware(IN WDFDEVICE Device,
         TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "ExAllocatePoolUninitialized failed\n");
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    memset(pContext->out_vqs, 0, nr_ports * sizeof(struct virtqueue *));
+    memset(pContext->out_vqs, 0, vqs_alloc_size);
 
     pContext->DeviceOK = TRUE;
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_HW_ACCESS, "<-- %s\n", __FUNCTION__);
