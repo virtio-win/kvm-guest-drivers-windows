@@ -315,12 +315,7 @@ int WSPAPI VIOSockCloseSocket(_In_ SOCKET s, _Out_ LPINT lpErrno)
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_SOCKET, "--> %s, socket: %p\n", __FUNCTION__, (PVOID)s);
 
-    if (!VIOSockIsVsockSocket(s))
-    {
-        TraceEvents(TRACE_LEVEL_INFORMATION, DBG_SOCKET, "%s: not a vsock socket\n", __FUNCTION__);
-        return WSP_ERROR(WSAENOTSOCK);
-    }
-
+    // Closing a socket must not depend on an ownership query.
     if (!CloseHandle((HANDLE)s))
     {
         *lpErrno = WSAENOTSOCK;
