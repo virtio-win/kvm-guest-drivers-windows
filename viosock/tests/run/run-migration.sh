@@ -228,16 +228,6 @@ if [ "$guest_up" -eq 1 ]; then
     grep -q 'rx performance:' "$probe2_rx" && probe2_ok=1
 fi
 
-# Guest-side address-list monitor (soft): sample the now-current CID and pull the
-# watcher's change log, then retire the task. Never gates the run.
-if [ "$MIGR_ADDRLIST" -eq 1 ] && [ "$guest_up" -eq 1 ]; then
-    sleep 2
-    addrlist_exit=$(timeout 30 ssh "${_guest_ssh_opts[@]}" "$_guest_ssh_host" \
-        "${guest_bin_dir}\\vsock_perf.exe --addrlist-query" 2>/dev/null | tr -d '\r' | grep -oE 'CID = [0-9]+' | grep -oE '[0-9]+')
-    timeout 30 ssh "${_guest_ssh_opts[@]}" "$_guest_ssh_host" 'type C:\addrlist-watch.log' 2>/dev/null | tr -d '\r' > "$addrlist_log" || true
-    _guest_ssh 'schtasks /end /tn viosock_addrlist & schtasks /delete /tn viosock_addrlist /f' >/dev/null 2>&1 || true
-fi
-
 # --- 3e. the load finishes on its own: wire transfers were reset, loopback ones must complete ---
 # run-stress bounds itself by MIGR_LOAD_TIMEOUT (+60 s for the guest sessions); the extra
 # margin covers its log pull and summary.
@@ -247,6 +237,16 @@ if kill -0 "$stress_pid" 2>/dev/null; then
     kill "$stress_pid" 2>/dev/null || true
 fi
 wait "$stress_pid" 2>/dev/null || true
+
+# Guest-side address-list monitor (soft, never gates the run). Read only after the load:
+# the below-normal-priority SYSTEM task is starved by it and reports as the load drains.
+if [ "$MIGR_ADDRLIST" -eq 1 ] && [ "$guest_up" -eq 1 ]; then
+    sleep 2
+    addrlist_exit=$(timeout 30 ssh "${_guest_ssh_opts[@]}" "$_guest_ssh_host" \
+        "${guest_bin_dir}\\vsock_perf.exe --addrlist-query" 2>/dev/null | tr -d '\r' | grep -oE 'CID = [0-9]+' | grep -oE '[0-9]+')
+    timeout 30 ssh "${_guest_ssh_opts[@]}" "$_guest_ssh_host" 'type C:\addrlist-watch.log' 2>/dev/null | tr -d '\r' > "$addrlist_log" || true
+    _guest_ssh 'schtasks /end /tn viosock_addrlist & schtasks /delete /tn viosock_addrlist /f' >/dev/null 2>&1 || true
+fi
 timeout 60 ssh "${_guest_ssh_opts[@]}" "$_guest_ssh_host" 'taskkill /F /IM vsock_perf.exe' >/dev/null 2>&1 || true
 
 lb_line=$(grep -E '^ *loopback fails *:' "$stress_log" 2>/dev/null | tail -1)
