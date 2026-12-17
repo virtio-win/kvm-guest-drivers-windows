@@ -30,6 +30,8 @@
 #ifndef PARANDIS_56_COMMON_H
 #define PARANDIS_56_COMMON_H
 
+#define UNUSED_DEFINE_FOR_NETKVM 0
+
 #if defined(OFFLOAD_UNIT_TEST)
 #include <windows.h>
 #include <stdio.h>
