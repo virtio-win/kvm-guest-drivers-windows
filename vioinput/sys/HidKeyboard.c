@@ -57,6 +57,8 @@ typedef struct _tagInputClassKeyboard
     PUCHAR pKeysPressed;
     // length of the pKeysPressed bitmap in bytes
     SIZE_T cbKeysPressedLen;
+    // highest non-modifier key usage declared in the report descriptor
+    UCHAR uMaxKey;
     // number of keys currently pressed
     SIZE_T nKeysPressed;
     // size of the output (host -> device) report
@@ -125,7 +127,8 @@ static USHORT HIDLEDUsageCodeToEventCode(ULONG uCode)
     return 0xFF;
 }
 
-static VOID HIDKeyboardEventKeyToReportKey(PINPUT_CLASS_KEYBOARD pKeyboardDesc, UCHAR uCode, ULONG uValue)
+// returns TRUE if the key state, and possibly the HID report, has changed
+static BOOLEAN HIDKeyboardEventKeyToReportKey(PINPUT_CLASS_KEYBOARD pKeyboardDesc, UCHAR uCode, ULONG uValue)
 {
     PUCHAR pKeyArray = pKeyboardDesc->Common.pHidReport + HID_REPORT_DATA_OFFSET + 2;
     BOOLEAN bPressed = FALSE, bReleased = FALSE;
@@ -137,6 +140,7 @@ static VOID HIDKeyboardEventKeyToReportKey(PINPUT_CLASS_KEYBOARD pKeyboardDesc, 
     // figure out the bitmap index and mask
     iIndex = uCode / 8;
     uMask = 1 << (uCode % 8);
+    ASSERT(uCode <= pKeyboardDesc->uMaxKey && iIndex < pKeyboardDesc->cbKeysPressedLen);
 
     // set or clear the corresponding bitmap bit
     if (uValue)
@@ -210,6 +214,7 @@ static VOID HIDKeyboardEventKeyToReportKey(PINPUT_CLASS_KEYBOARD pKeyboardDesc, 
     }
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_READ, "<-- %s\n", __FUNCTION__);
+    return (bPressed || bReleased);
 }
 
 static NTSTATUS HIDKeyboardEventToReport(PINPUT_CLASS_COMMON pClass, PVIRTIO_INPUT_EVENT pEvent)
@@ -223,24 +228,43 @@ static NTSTATUS HIDKeyboardEventToReport(PINPUT_CLASS_COMMON pClass, PVIRTIO_INP
     if (pEvent->type == EV_KEY)
     {
         ULONG uCode = HIDKeyboardEventCodeToUsageCode(pEvent->code);
-        if (uCode >= 0xE0 && uCode <= 0xE7)
+        // other usages, such as consumer controls, are reported by other classes
+        if (IsKeyboardUsage(uCode))
         {
-            // one bit per modifier, all in one byte
-            unsigned char uMask = 1 << (uCode - 0xE0);
-            if (pEvent->value)
+            if (uCode >= 0xE0 && uCode <= 0xE7)
             {
-                pReport[HID_REPORT_DATA_OFFSET] |= uMask;
+                // one bit per modifier, all in one byte
+                UCHAR uMask = 1 << (uCode - 0xE0);
+                UCHAR uOldModifiers = pReport[HID_REPORT_DATA_OFFSET];
+                if (pEvent->value)
+                {
+                    pReport[HID_REPORT_DATA_OFFSET] |= uMask;
+                }
+                else
+                {
+                    pReport[HID_REPORT_DATA_OFFSET] &= ~uMask;
+                }
+                if (pReport[HID_REPORT_DATA_OFFSET] != uOldModifiers)
+                {
+                    pClass->bDirty = TRUE;
+                }
+            }
+            else if (uCode <= pKeyboardDesc->uMaxKey)
+            {
+                if (HIDKeyboardEventKeyToReportKey(pKeyboardDesc, (UCHAR)uCode, pEvent->value))
+                {
+                    pClass->bDirty = TRUE;
+                }
             }
             else
             {
-                pReport[HID_REPORT_DATA_OFFSET] &= ~uMask;
+                // the key is outside the usage range declared in the report descriptor
+                TraceEvents(TRACE_LEVEL_VERBOSE,
+                            DBG_READ,
+                            "Ignoring undeclared keyboard usage %#x (event code %#x)\n",
+                            uCode,
+                            pEvent->code);
             }
-            pClass->bDirty = TRUE;
-        }
-        else if (uCode != 0)
-        {
-            HIDKeyboardEventKeyToReportKey(pKeyboardDesc, (UCHAR)uCode, pEvent->value);
-            pClass->bDirty = TRUE;
         }
     }
 
@@ -392,7 +416,8 @@ HIDKeyboardProbe(PINPUT_DEVICE pContext,
         {
             USHORT uKeyCode = uValue + 8 * i;
             ULONG uCode = HIDKeyboardEventCodeToUsageCode(uKeyCode);
-            if (uCode != 0 && (uCode & KEY_TYPE_MASK) == KEY_TYPE_KEYBOARD)
+            // the report key array holds one byte per key, larger usages cannot be reported
+            if (IsKeyboardUsage(uCode) && uCode <= 0xFF)
             {
                 bGotKey = TRUE;
                 if (uCode < 0xE0 || uCode > 0xE7)
@@ -512,6 +537,7 @@ HIDKeyboardProbe(PINPUT_DEVICE pContext,
     HIDAppend1(pHidDesc, HID_TAG_END_COLLECTION);
 
     // allocate and initialize the bitmap of currently pressed keys
+    pKeyboardDesc->uMaxKey = uMaxKey;
     pKeyboardDesc->cbKeysPressedLen = ((uMaxKey + 1) + 7) / 8;
     pKeyboardDesc->pKeysPressed = VIOInputAlloc(pKeyboardDesc->cbKeysPressedLen);
     if (pKeyboardDesc->pKeysPressed == NULL)

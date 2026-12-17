@@ -69,7 +69,7 @@ HIDConsumerEventToReport(PINPUT_CLASS_COMMON pClass, PVIRTIO_INPUT_EVENT pEvent)
     if (pEvent->type == EV_KEY && pEvent->code < pConsumerDesc->cbControlMapLen)
     {
         ULONG uCode = HIDKeyboardEventCodeToUsageCode(pEvent->code);
-        if (uCode != 0 && (uCode & KEY_TYPE_MASK) == KEY_TYPE_CONSUMER)
+        if (IsConsumerUsage(uCode))
         {
             // use the EVDEV code as an index into pControlMap
             ULONG uBitIndex = pConsumerDesc->pControlMap[pEvent->code];
@@ -126,7 +126,7 @@ HIDConsumerProbe(PINPUT_DEVICE pContext, PDYNAMIC_ARRAY pHidDesc, PVIRTIO_INPUT_
         {
             USHORT uKeyCode = uValue + 8 * i;
             ULONG uCode = HIDKeyboardEventCodeToUsageCode(uKeyCode);
-            if (uCode != 0 && (uCode & KEY_TYPE_MASK) == KEY_TYPE_CONSUMER)
+            if (IsConsumerUsage(uCode))
             {
                 uMaxKeyCode = max(uMaxKeyCode, uKeyCode);
                 bGotKey = TRUE;
@@ -181,7 +181,7 @@ HIDConsumerProbe(PINPUT_DEVICE pContext, PDYNAMIC_ARRAY pHidDesc, PVIRTIO_INPUT_
         {
             USHORT uKeyCode = uValue + 8 * i;
             ULONG uCode = HIDKeyboardEventCodeToUsageCode(uKeyCode);
-            if (uCode != 0 && (uCode & KEY_TYPE_MASK) == KEY_TYPE_CONSUMER)
+            if (IsConsumerUsage(uCode))
             {
                 HIDAppend2(pHidDesc, HID_TAG_USAGE, uCode & KEY_USAGE_MASK);
                 pConsumerDesc->pControlMap[uKeyCode] = pConsumerDesc->uNumOfControls++;
