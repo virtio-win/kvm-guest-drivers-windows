@@ -114,8 +114,8 @@ BalloonDeviceAdd(IN WDFDRIVER Driver, IN PWDFDEVICE_INIT DeviceInit)
     interruptConfig.EvtInterruptDisable = BalloonInterruptDisable;
 
 #ifndef USE_BALLOON_SERVICE
-    // Serialize the DPC routine with queue operations to prevent races
-    // around PendingWriteRequest and HandleWriteRequest.
+    // Serialize the DPC with the stats work item (StatWorkItem).
+    // The service build synchronizes its stats state with StatQueueLock.
     interruptConfig.AutomaticSerialization = TRUE;
 #endif // !USE_BALLOON_SERVICE
 
@@ -545,24 +545,44 @@ VOID BalloonInterruptDpc(IN WDFINTERRUPT WdfInterrupt, IN WDFOBJECT WdfDevice)
 
     if (devCtx->StatVirtQueue)
     {
+#ifdef USE_BALLOON_SERVICE
+        WDFREQUEST request = NULL;
+        BOOLEAN invalidate = FALSE;
+#endif
         WdfSpinLockAcquire(devCtx->StatQueueLock);
         buffer = virtqueue_get_buf(devCtx->StatVirtQueue, &len);
+#ifdef USE_BALLOON_SERVICE
+        if (buffer)
+        {
+            devCtx->HandleWriteRequest = TRUE;
+            if (devCtx->PendingWriteRequest != NULL &&
+                WdfRequestUnmarkCancelable(devCtx->PendingWriteRequest) != STATUS_CANCELLED)
+            {
+                request = devCtx->PendingWriteRequest;
+                devCtx->PendingWriteRequest = NULL;
+                // A live writer is back: its fresh stats take priority.
+                devCtx->StatsInvalidateOnReturn = FALSE;
+            }
+            else if (devCtx->StatsInvalidateOnReturn)
+            {
+                // No writer took the buffer: the DPC owns it and owes the
+                // host one "stats unavailable" submission.
+                devCtx->StatsInvalidateOnReturn = FALSE;
+                devCtx->HandleWriteRequest = FALSE;
+                invalidate = TRUE;
+            }
+        }
+#endif
         WdfSpinLockRelease(devCtx->StatQueueLock);
 
         if (buffer)
         {
 #ifdef USE_BALLOON_SERVICE
-            WDFREQUEST request = devCtx->PendingWriteRequest;
-
-            devCtx->HandleWriteRequest = TRUE;
-
-            if ((request != NULL) && (WdfRequestUnmarkCancelable(request) != STATUS_CANCELLED))
+            if (request != NULL)
             {
                 NTSTATUS status;
                 PVOID buffer;
                 size_t length = 0;
-
-                devCtx->PendingWriteRequest = NULL;
 
                 status = WdfRequestRetrieveInputBuffer(request, 0, &buffer, &length);
                 if (!NT_SUCCESS(status))
@@ -570,6 +590,12 @@ VOID BalloonInterruptDpc(IN WDFINTERRUPT WdfInterrupt, IN WDFOBJECT WdfDevice)
                     length = 0;
                 }
                 WdfRequestCompleteWithInformation(request, status, length);
+            }
+
+            if (invalidate)
+            {
+                RtlFillMemory(devCtx->MemStats, sizeof(BALLOON_STAT) * VIRTIO_BALLOON_S_NR, -1);
+                BalloonMemStats(WdfDevice);
             }
 #else  // USE_BALLOON_SERVICE
             /*
@@ -634,19 +660,39 @@ VOID BalloonEvtFileClose(IN WDFFILEOBJECT FileObject)
 {
     WDFDEVICE Device = WdfFileObjectGetDevice(FileObject);
     PDEVICE_CONTEXT devCtx = GetDeviceContext(Device);
+    BOOLEAN submitStats = FALSE;
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_PNP, "<-> %s\n", __FUNCTION__);
 
     // synchronize with the device to make sure it doesn't exit D0 from underneath us
     WdfObjectAcquireLock(Device);
 
-    if (devCtx->MemStats)
-    {
-        RtlFillMemory(devCtx->MemStats, sizeof(BALLOON_STAT) * VIRTIO_BALLOON_S_NR, -1);
-    }
-
+    WdfSpinLockAcquire(devCtx->StatQueueLock);
     if (devCtx->StatVirtQueue && devCtx->MemStats)
     {
+        if (devCtx->HandleWriteRequest)
+        {
+            // The host returned the buffer: the driver owns MemStats now.
+            devCtx->HandleWriteRequest = FALSE;
+            submitStats = TRUE;
+        }
+        else
+        {
+            // The device still owns the buffer: invalidate when it returns.
+            devCtx->StatsInvalidateOnReturn = TRUE;
+        }
+    }
+    else if (devCtx->MemStats)
+    {
+        // No stats queue (device out of D0): the driver owns MemStats and
+        // BalloonInit adds it back on D0 entry, so invalidate it now.
+        RtlFillMemory(devCtx->MemStats, sizeof(BALLOON_STAT) * VIRTIO_BALLOON_S_NR, -1);
+    }
+    WdfSpinLockRelease(devCtx->StatQueueLock);
+
+    if (submitStats)
+    {
+        RtlFillMemory(devCtx->MemStats, sizeof(BALLOON_STAT) * VIRTIO_BALLOON_S_NR, -1);
         BalloonMemStats(Device);
     }
 

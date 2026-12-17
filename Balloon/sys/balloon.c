@@ -51,6 +51,18 @@ BalloonInit(IN WDFOBJECT WdfDevice)
 
     WdfObjectAcquireLock(WdfDevice);
 
+#ifdef USE_BALLOON_SERVICE
+    NT_ASSERT(devCtx->PendingWriteRequest == NULL);
+    devCtx->HandleWriteRequest = FALSE;
+    if (devCtx->StatsInvalidateOnReturn)
+    {
+        // The queue is rebuilt with the same MemStats: honour a pending
+        // "stats unavailable" instead of re-sending stale values.
+        RtlFillMemory(devCtx->MemStats, sizeof(BALLOON_STAT) * VIRTIO_BALLOON_S_NR, -1);
+        devCtx->StatsInvalidateOnReturn = FALSE;
+    }
+#endif
+
     // inflate
     params[0].Interrupt = devCtx->WdfInterrupt;
 
