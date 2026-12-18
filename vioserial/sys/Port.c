@@ -1326,11 +1326,7 @@ VIOSerialPortEvtDeviceD0Exit(IN WDFDEVICE Device, IN WDF_POWER_DEVICE_STATE Targ
 
     if (Port->GuestConnected)
     {
-        VIOSerialSendCtrlMsg(Port->BusDevice,
-                             Port->PortId,
-                             VIRTIO_CONSOLE_PORT_OPEN,
-                             0,
-                             (TargetState != WdfPowerDeviceD3Final));
+        VIOSerialSendCtrlMsg(Port->BusDevice, Port->PortId, VIRTIO_CONSOLE_PORT_OPEN, 0, FALSE);
     }
 
     WdfSpinLockAcquire(Port->InBufLock);
