@@ -108,11 +108,6 @@ ViomemInit(IN WDFOBJECT WdfDevice)
         {
             devCtx->infVirtQueue = vqs[0];
 
-            //
-            // If bitmap buffer representing memory blocks is empty,
-            // it means that we are starting, so we have to allocate memory
-            // for the bitmap representing memory blocks (memory region)
-            //
             VirtIOWdfDeviceGet(&devCtx->VDevice, 0, &configReqest, sizeof(configReqest));
 
             //
@@ -168,19 +163,36 @@ ViomemInit(IN WDFOBJECT WdfDevice)
             //
             bitmapSizeInBytes = (ULONG)(((blockCount + 31) / 32) * sizeof(ULONG));
 
-            devCtx->bitmapBuffer = (ULONG *)ExAllocatePoolZero(NonPagedPool, bitmapSizeInBytes, VIRTIO_MEM_POOL_TAG);
+            //
+            // ViomemInit runs on every D0 entry. Allocate the bitmap only on
+            // the first entry after PrepareHardware and reuse it on later
+            // entries (resume from sleep), so that it is not leaked.
+            //
+            if (devCtx->bitmapBuffer == NULL)
+            {
+                devCtx->bitmapBuffer = (ULONG *)ExAllocatePoolZero(NonPagedPool,
+                                                                   bitmapSizeInBytes,
+                                                                   VIRTIO_MEM_POOL_TAG);
+                if (devCtx->bitmapBuffer != NULL)
+                {
+                    RtlInitializeBitMap(&devCtx->memoryBitmapHandle, devCtx->bitmapBuffer, bitmapSizeInBits);
+
+                    RtlClearAllBits(&devCtx->memoryBitmapHandle);
+                }
+            }
 
             //
-            // If the memory was allocated init bitmap: assign the bitmap buffer to
-            // handle and then reset bitmap bits to zero.
-            // If operation failed then try to add an event informing about failure and
-            // fail the driver initialization.
+            // Fail the driver initialization if the bitmap could not be
+            // allocated.
             //
             if (devCtx->bitmapBuffer != NULL)
             {
-                RtlInitializeBitMap(&devCtx->memoryBitmapHandle, devCtx->bitmapBuffer, bitmapSizeInBits);
-
-                RtlClearAllBits(&devCtx->memoryBitmapHandle);
+                //
+                // The device may or may not have kept its plugged blocks
+                // across the power transition, so let the worker thread
+                // rebuild the bitmap from the device state.
+                //
+                devCtx->state = VIOMEM_PROCESS_STATE_INIT;
             }
             else
             {
@@ -2153,6 +2165,10 @@ VOID ViomemWorkerThread(IN PVOID pContext)
                             TraceEvents(TRACE_LEVEL_ERROR, DBG_PNP, "Failed to SynchronizeDeviceAndDriverMemory...\n");
                             break;
                         }
+                    }
+                    else
+                    {
+                        RtlClearAllBits(&devCtx->memoryBitmapHandle);
                     }
 
                     //

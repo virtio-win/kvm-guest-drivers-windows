@@ -48,8 +48,8 @@ typedef struct VirtIOBufferDescriptor VIO_SG, *PVIO_SG;
 // virtio-mem driver processing states
 //
 // VIOMEM_PROCESS_STATE_INIT - state referes to the checking if
-// a device still has memory plugged (plugged_size > 0) during
-// driver initilization.
+// a device still has memory plugged (plugged_size > 0) on each
+// D0 entry.
 //
 // VIOMEM_PROCESS_STATE_RUNNING - state refers to a normal processing
 // of plug/unplug requests by the driver.

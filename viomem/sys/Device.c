@@ -223,12 +223,6 @@ ViomemEvtDevicePrepareHardware(IN WDFDEVICE Device,
     RtlZeroMemory(&devCtx->memoryBitmapHandle, sizeof(RTL_BITMAP));
     devCtx->bitmapBuffer = NULL;
 
-    //
-    // Set the processing state to initialization.
-    //
-
-    devCtx->state = VIOMEM_PROCESS_STATE_INIT;
-
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_PNP, "%s Return\n", __FUNCTION__);
     return status;
 }
@@ -257,6 +251,7 @@ ViomemEvtDeviceReleaseHardware(IN WDFDEVICE Device, IN WDFCMRESLIST ResourcesTra
     if (devCtx->bitmapBuffer)
     {
         ExFreePoolWithTag(devCtx->bitmapBuffer, VIRTIO_MEM_POOL_TAG);
+        devCtx->bitmapBuffer = NULL;
     }
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_PNP, "%s Return\n", __FUNCTION__);
