@@ -206,6 +206,15 @@ VIOSerialEvtDevicePrepareHardware(IN WDFDEVICE Device,
             TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "Invalid max_nr_ports from device config: 0, using 1\n");
             pContext->consoleConfig.max_nr_ports = 1;
         }
+        else if (pContext->consoleConfig.max_nr_ports > VIOSERIAL_MAX_NR_PORTS)
+        {
+            TraceEvents(TRACE_LEVEL_ERROR,
+                        DBG_INIT,
+                        "max_nr_ports from device config too large: %u, clamping to %u\n",
+                        pContext->consoleConfig.max_nr_ports,
+                        VIOSERIAL_MAX_NR_PORTS);
+            pContext->consoleConfig.max_nr_ports = VIOSERIAL_MAX_NR_PORTS;
+        }
         TraceEvents(TRACE_LEVEL_INFORMATION,
                     DBG_PNP,
                     "VirtIOConsoleConfig->max_nr_ports %d\n",
@@ -239,26 +248,25 @@ VIOSerialEvtDevicePrepareHardware(IN WDFDEVICE Device,
     }
 
     nr_ports = pContext->consoleConfig.max_nr_ports;
-    pContext->in_vqs = (struct virtqueue **)ExAllocatePoolUninitialized(NonPagedPool,
-                                                                        nr_ports * sizeof(struct virtqueue *),
-                                                                        VIOSERIAL_DRIVER_MEMORY_TAG);
+    pContext->in_vqs = (struct virtqueue **)ExAllocatePoolZero(NonPagedPool,
+                                                               nr_ports * sizeof(struct virtqueue *),
+                                                               VIOSERIAL_DRIVER_MEMORY_TAG);
 
     if (pContext->in_vqs == NULL)
     {
-        TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "ExAllocatePoolUninitialized failed\n");
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "ExAllocatePoolZero failed\n");
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    memset(pContext->in_vqs, 0, nr_ports * sizeof(struct virtqueue *));
-    pContext->out_vqs = (struct virtqueue **)ExAllocatePoolUninitialized(NonPagedPool,
-                                                                         nr_ports * sizeof(struct virtqueue *),
-                                                                         VIOSERIAL_DRIVER_MEMORY_TAG);
+
+    pContext->out_vqs = (struct virtqueue **)ExAllocatePoolZero(NonPagedPool,
+                                                                nr_ports * sizeof(struct virtqueue *),
+                                                                VIOSERIAL_DRIVER_MEMORY_TAG);
 
     if (pContext->out_vqs == NULL)
     {
-        TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "ExAllocatePoolUninitialized failed\n");
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "ExAllocatePoolZero failed\n");
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    memset(pContext->out_vqs, 0, nr_ports * sizeof(struct virtqueue *));
 
     pContext->DeviceOK = TRUE;
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_HW_ACCESS, "<-- %s\n", __FUNCTION__);
