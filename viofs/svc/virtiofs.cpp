@@ -138,6 +138,8 @@ struct VIRTFS
     DeviceHandleNotification DevHandleNotification{};
 
     bool CaseInsensitive{false};
+    // Report names starting with a dot as hidden in directory listings.
+    bool HideDotFiles{false};
     bool RefreshEnabled{false};
     ULONG RefreshIntervalSec{DEFAULT_REFRESH_INTERVAL_SEC};
     std::wstring FileSystemName{};
@@ -175,6 +177,7 @@ struct VIRTFS
 
     VIRTFS(ULONG DebugFlags,
            bool CaseInsensitive,
+           bool HideDotFiles,
            const std::wstring &FileSystemName,
            const std::wstring &MountPoint,
            const std::wstring &VolumePrefix,
@@ -184,9 +187,9 @@ struct VIRTFS
            bool AutoOwnerIds,
            uint32_t OwnerUid,
            uint32_t OwnerGid)
-        : DebugFlags{DebugFlags}, CaseInsensitive{CaseInsensitive}, RefreshEnabled{RefreshEnabled},
-          RefreshIntervalSec{RefreshIntervalSec}, FileSystemName{FileSystemName}, MountPoint{MountPoint},
-          VolumePrefix{VolumePrefix}, Tag{Tag}, AutoOwnerIds{AutoOwnerIds}
+        : DebugFlags{DebugFlags}, CaseInsensitive{CaseInsensitive}, HideDotFiles{HideDotFiles},
+          RefreshEnabled{RefreshEnabled}, RefreshIntervalSec{RefreshIntervalSec}, FileSystemName{FileSystemName},
+          MountPoint{MountPoint}, VolumePrefix{VolumePrefix}, Tag{Tag}, AutoOwnerIds{AutoOwnerIds}
     {
         if (!AutoOwnerIds)
         {
@@ -755,6 +758,18 @@ static UINT64 AllocationSizeFromAttr(const struct fuse_attr *Attr)
     const UINT64 UnalignedAllocationSize = (PhysicalAllocationSize > Attr->size) ? PhysicalAllocationSize : Attr->size;
 
     return AlignAllocationSize(UnalignedAllocationSize);
+}
+
+// Directory listings report a name that starts with a dot as hidden when
+// HideDotFiles is set. Only listings do: the file's own attributes stay as
+// they are, so overwriting a dot file with CREATE_ALWAYS and no
+// FILE_ATTRIBUTE_HIDDEN keeps working.
+static VOID SetDirInfoHidden(VIRTFS *VirtFs, PCWSTR FileName, FSP_FSCTL_FILE_INFO *FileInfo)
+{
+    if (VirtFs->HideDotFiles && (FileName[0] == L'.') && wcscmp(FileName, L".") && wcscmp(FileName, L".."))
+    {
+        FileInfo->FileAttributes |= FILE_ATTRIBUTE_HIDDEN;
+    }
 }
 
 static VOID SetFileInfo(VIRTFS *VirtFs, struct fuse_entry_out *entry, FSP_FSCTL_FILE_INFO *FileInfo)
@@ -2793,6 +2808,7 @@ static NTSTATUS ReadDirectory(FSP_FILE_SYSTEM *FileSystem,
                         DirInfo->Size = (UINT16)(sizeof(FSP_FSCTL_DIR_INFO) + FileNameLength * sizeof(WCHAR));
 
                         SetFileInfo(VirtFs, &DirEntryPlus->entry_out, &DirInfo->FileInfo);
+                        SetDirInfoHidden(VirtFs, DirInfo->FileNameBuf, &DirInfo->FileInfo);
 
                         Result = FspFileSystemFillDirectoryBuffer(&FileContext->DirBuffer, DirInfo, &Status);
 
@@ -2957,6 +2973,7 @@ static NTSTATUS GetDirInfoByName(FSP_FILE_SYSTEM *FileSystem,
         DirInfo->Size = (UINT16)(sizeof(FSP_FSCTL_DIR_INFO) + wcslen(FileName) * sizeof(WCHAR));
 
         SetFileInfo(VirtFs, &lookup_out.entry, &DirInfo->FileInfo);
+        SetDirInfoHidden(VirtFs, FileName, &DirInfo->FileInfo);
 
         CopyMemory(DirInfo->FileNameBuf, FileName, DirInfo->Size - sizeof(FSP_FSCTL_DIR_INFO));
     }
@@ -3140,6 +3157,7 @@ static NTSTATUS ParseArgs(ULONG argc,
                           ULONG &DebugFlags,
                           std::wstring &DebugLogFile,
                           bool &CaseInsensitive,
+                          bool &HideDotFiles,
                           bool &RefreshEnabled,
                           ULONG &RefreshIntervalSec,
                           std::wstring &FileSystemName,
@@ -3180,6 +3198,9 @@ static NTSTATUS ParseArgs(ULONG argc,
                 break;
             case L'i':
                 CaseInsensitive = true;
+                break;
+            case L'H':
+                HideDotFiles = true;
                 break;
             case L'n':
                 argtol(RefreshIntervalSec);
@@ -3227,6 +3248,7 @@ usage:
                              "    -d DebugFlags       [-1: enable all debug logs]\n"
                              "    -D DebugLogFile     [file path; use - for stderr]\n"
                              "    -i                  [case insensitive file system]\n"
+                             "    -H                  [list names starting with a dot as hidden]\n"
                              "    -n Seconds          [enable notifier; 0 defaults to 3, maximum %u]\n"
                              "    -F FileSystemName   [file system name for OS]\n"
                              "    -m MountPoint       [X:|* (required if no UNC prefix)]\n"
@@ -3242,6 +3264,7 @@ usage:
 static VOID ParseRegistry(ULONG &DebugFlags,
                           std::wstring &DebugLogFile,
                           bool &CaseInsensitive,
+                          bool &HideDotFiles,
                           bool &RefreshEnabled,
                           ULONG &RefreshIntervalSec,
                           std::wstring &FileSystemName,
@@ -3252,6 +3275,7 @@ static VOID ParseRegistry(ULONG &DebugFlags,
     RegistryGetVal(FS_SERVICE_REGKEY, L"DebugFlags", DebugFlags);
     RegistryGetVal(FS_SERVICE_REGKEY, L"DebugLogFile", DebugLogFile);
     RegistryGetVal(FS_SERVICE_REGKEY, L"CaseInsensitive", CaseInsensitive);
+    RegistryGetVal(FS_SERVICE_REGKEY, L"HideDotFiles", HideDotFiles);
     RegistryGetVal(FS_SERVICE_REGKEY, L"NotifierEnabled", RefreshEnabled);
     RegistryGetVal(FS_SERVICE_REGKEY, L"NotifierIntervalSec", RefreshIntervalSec);
     RegistryGetVal(FS_SERVICE_REGKEY, L"FileSystemName", FileSystemName);
@@ -3304,6 +3328,7 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
     std::wstring DebugLogFile{};
     ULONG DebugFlags{0};
     bool CaseInsensitive{false};
+    bool HideDotFiles{false};
     bool RefreshEnabled{false};
     ULONG RefreshIntervalSec{DEFAULT_REFRESH_INTERVAL_SEC};
     std::wstring MountPoint{L"*"};
@@ -3342,6 +3367,7 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
                            DebugFlags,
                            DebugLogFile,
                            CaseInsensitive,
+                           HideDotFiles,
                            RefreshEnabled,
                            RefreshIntervalSec,
                            FileSystemName,
@@ -3360,6 +3386,7 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
         ParseRegistry(DebugFlags,
                       DebugLogFile,
                       CaseInsensitive,
+                      HideDotFiles,
                       RefreshEnabled,
                       RefreshIntervalSec,
                       FileSystemName,
@@ -3407,6 +3434,7 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
     {
         VirtFs = new VIRTFS(DebugFlags,
                             CaseInsensitive,
+                            HideDotFiles,
                             FileSystemName,
                             MountPoint,
                             VolumePrefix,
