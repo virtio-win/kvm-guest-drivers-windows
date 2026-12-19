@@ -149,6 +149,8 @@ typedef struct _DEVICE_CONTEXT
 
     WDFSPINLOCK RxLock;
     _Guarded_by_(RxLock) PVIOSOCK_VQ RxVq;
+    _Guarded_by_(RxLock) BOOLEAN RxDraining;
+    _Guarded_by_(RxLock) BOOLEAN RxRescan;
     PVOID RxPktVA; // contiguous array of VIOSOCK_RX_PKT
     PHYSICAL_ADDRESS RxPktPA;
     _Guarded_by_(RxLock) SINGLE_LIST_ENTRY RxPktList; // postponed requests

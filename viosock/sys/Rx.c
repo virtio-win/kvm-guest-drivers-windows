@@ -986,7 +986,7 @@ VOID VIOSockRxPktHandle(IN PDEVICE_CONTEXT pContext, IN PVIRTIO_VSOCK_HDR pPktHd
     }
 }
 
-_Requires_lock_not_held_(pContext->RxLock) VOID VIOSockRxVqProcess(IN PDEVICE_CONTEXT pContext)
+_Requires_lock_not_held_(pContext->RxLock) static VOID VIOSockRxVqDrain(IN PDEVICE_CONTEXT pContext)
 {
     PVIOSOCK_RX_PKT pPkt;
     UINT len;
@@ -1070,6 +1070,34 @@ _Requires_lock_not_held_(pContext->RxLock) VOID VIOSockRxVqProcess(IN PDEVICE_CO
     };
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_HW_ACCESS, "<-- %s\n", __FUNCTION__);
+}
+
+_Requires_lock_not_held_(pContext->RxLock) VOID VIOSockRxVqProcess(IN PDEVICE_CONTEXT pContext)
+{
+    // A DPC or a TX restart can arrive while a previous batch is being
+    // delivered outside RxLock. Only the owner may take the next batch.
+    WdfSpinLockAcquire(pContext->RxLock);
+    if (pContext->RxDraining)
+    {
+        pContext->RxRescan = TRUE;
+        WdfSpinLockRelease(pContext->RxLock);
+        return;
+    }
+
+    pContext->RxDraining = TRUE;
+    do
+    {
+        pContext->RxRescan = FALSE;
+        WdfSpinLockRelease(pContext->RxLock);
+
+        VIOSockRxVqDrain(pContext);
+
+        // Check and relinquish ownership under the same lock so a request
+        // racing the final pass either triggers a rescan or becomes owner.
+        WdfSpinLockAcquire(pContext->RxLock);
+    } while (pContext->RxRescan);
+    pContext->RxDraining = FALSE;
+    WdfSpinLockRelease(pContext->RxLock);
 }
 
 //////////////////////////////////////////////////////////////////////////
