@@ -22,6 +22,7 @@ class CBridge
     DWORD Run();
 
   private:
+    BOOL IsTerminating(DWORD dwMilliseconds);
     static DWORD WINAPI BridgeThread(LPDWORD lParam);
     static DWORD WINAPI ThreadV2T(LPVOID lpParam);
     static DWORD WINAPI ThreadT2V(LPVOID lpParam);

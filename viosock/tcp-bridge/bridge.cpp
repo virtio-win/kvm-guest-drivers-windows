@@ -35,7 +35,8 @@ BOOL CBridge::Init(CService *Service, std::pair<UINT, UINT> portMapping)
         return FALSE;
     }
 
-    m_evtTerminate = CreateEvent(NULL, FALSE, FALSE, NULL);
+    // Keep the termination event signalled until Start() resets it.
+    m_evtTerminate = CreateEvent(NULL, TRUE, FALSE, NULL);
     if (!m_evtTerminate)
     {
         return FALSE;
@@ -153,6 +154,11 @@ DWORD WINAPI CBridge::ThreadT2V(LPVOID lpParam)
     return 0;
 }
 
+BOOL CBridge::IsTerminating(DWORD dwMilliseconds)
+{
+    return WAIT_OBJECT_0 == WaitForSingleObject(m_evtTerminate, dwMilliseconds);
+}
+
 DWORD CBridge::Run()
 {
     VIRTIO_VSOCK_CONFIG vsockConfig;
@@ -186,17 +192,33 @@ DWORD CBridge::Run()
 
     SetEvent(m_evtInitialized);
 
-    while (WAIT_OBJECT_0 != WaitForSingleObject(m_evtTerminate, 0))
+    while (!IsTerminating(0))
     {
+        // Make device retry waits interruptible by Stop().
         while (!ViosockGetConfig(&vsockConfig))
         {
             TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "Failed to get VSock config\n");
-            Sleep(1000);
+            if (IsTerminating(1000))
+            {
+                break;
+            }
         }
+        if (IsTerminating(0))
+        {
+            continue;
+        }
+
         while ((vsockAF = ViosockGetAF()) == AF_UNSPEC)
         {
             TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "Failed to get VSock address family\n");
-            Sleep(1000);
+            if (IsTerminating(1000))
+            {
+                break;
+            }
+        }
+        if (IsTerminating(0))
+        {
+            continue;
         }
 
         m_VsockListenSocket->SetSocket(InitializeVsockListen(vsockAF, vsockConfig.guest_cid));
@@ -263,6 +285,9 @@ BOOL CBridge::Start()
 
     if (!m_hThread)
     {
+        // Reset the termination event before starting a new worker.
+        ResetEvent(m_evtTerminate);
+
         m_hThread = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)BridgeThread, (LPVOID)this, 0, &tid);
         if (!m_hThread)
         {
@@ -298,6 +323,8 @@ VOID CBridge::Stop()
 
         if (WaitForSingleObject(m_hThread, 1000) == WAIT_TIMEOUT)
         {
+            TraceEvents(TRACE_LEVEL_ERROR, DBG_PNP, "Bridge worker did not exit within 1000 ms, forcing termination\n");
+
             TerminateThread(m_hThread, 0);
         }
 
