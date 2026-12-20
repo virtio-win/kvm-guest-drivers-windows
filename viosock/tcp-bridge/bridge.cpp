@@ -210,7 +210,7 @@ DWORD CBridge::Run()
         if (m_VsockClientSocket->GetSocket() == INVALID_SOCKET)
         {
             TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "AcceptVsockConnection failed - 0x%x\n", WSAGetLastError());
-            m_VsockListenSocket->Cleanup();
+            m_VsockListenSocket->Close();
             continue;
         }
 
@@ -218,8 +218,8 @@ DWORD CBridge::Run()
         if (m_TcpSocket->GetSocket() == INVALID_SOCKET)
         {
             TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "InitializeAndConnectTcp failed - 0x%x\n", WSAGetLastError());
-            m_VsockClientSocket->Cleanup();
-            m_VsockListenSocket->Cleanup();
+            m_VsockClientSocket->Close();
+            m_VsockListenSocket->Close();
             continue;
         }
 
@@ -239,16 +239,16 @@ DWORD CBridge::Run()
         // VSock does not support async operation, so V <=> T threads are
         // working with sync & blocked API.
         // Cleanup open sockets to cause recv/send fail on both threads.
-        m_VsockClientSocket->Cleanup();
-        m_VsockListenSocket->Cleanup();
+        m_VsockClientSocket->Close();
+        m_VsockListenSocket->Close();
         m_TcpSocket->Cleanup();
 
         WaitForMultipleObjects(2, hThreadArray, TRUE, INFINITE);
         TraceEvents(TRACE_LEVEL_INFORMATION, DBG_THREAD_VT, "Two V <=> T thread exited\n");
     }
 
-    m_VsockClientSocket->Cleanup();
-    m_VsockListenSocket->Cleanup();
+    m_VsockClientSocket->Close();
+    m_VsockListenSocket->Close();
     m_TcpSocket->Cleanup();
 
     m_pService->UnregisterNotification(devnotify);
@@ -292,8 +292,8 @@ VOID CBridge::Stop()
         // working with sync & blocked API.
         // m_evtTerminate evant has no effect on V <=> T threads.
         // Cleanup open sockets to cause recv/send fail on both threads.
-        m_VsockClientSocket->Cleanup();
-        m_VsockListenSocket->Cleanup();
+        m_VsockClientSocket->Close();
+        m_VsockListenSocket->Close();
         m_TcpSocket->Cleanup();
 
         if (WaitForSingleObject(m_hThread, 1000) == WAIT_TIMEOUT)
