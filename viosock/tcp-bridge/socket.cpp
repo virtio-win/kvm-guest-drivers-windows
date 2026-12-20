@@ -26,6 +26,18 @@ SOCKET CSocket::GetSocket()
 
 void CSocket::Cleanup()
 {
+    CloseInternal(TRUE);
+}
+
+// For vsock sockets, shutdown() may block if the device is being removed.
+// Closing the socket directly lets the driver handle pending I/O cleanup.
+void CSocket::Close()
+{
+    CloseInternal(FALSE);
+}
+
+void CSocket::CloseInternal(BOOL bShutdown)
+{
     DWORD dwWaitResult = WaitForSingleObject(m_Mutex, INFINITE);
     if (dwWaitResult != WAIT_OBJECT_0)
     {
@@ -38,7 +50,10 @@ void CSocket::Cleanup()
         return;
     }
 
-    shutdown(m_Socket, SD_BOTH);
+    if (bShutdown)
+    {
+        shutdown(m_Socket, SD_BOTH);
+    }
     closesocket(m_Socket);
     m_Socket = INVALID_SOCKET;
     ReleaseMutex(m_Mutex);

@@ -14,7 +14,12 @@ class CSocket
 
     void Cleanup();
 
+    // Close the socket without calling shutdown().
+    void Close();
+
   private:
+    void CloseInternal(BOOL bShutdown);
+
     SOCKET m_Socket;
     HANDLE m_Mutex;
 };
