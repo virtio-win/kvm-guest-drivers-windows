@@ -158,7 +158,9 @@ DWORD CService::ServiceHandleDeviceChange(DWORD evtype)
             m_pBridge->Start();
             break;
 
+        // Handle removal pending when no query-remove notification was received.
         case DBT_DEVICEQUERYREMOVE:
+        case DBT_DEVICEREMOVEPENDING:
         case DBT_DEVICEREMOVECOMPLETE:
             m_pBridge->Stop();
             break;
@@ -293,6 +295,10 @@ DWORD WINAPI CService::DeviceNotificationCallback(HCMNOTIFICATION Notify,
 
         case CM_NOTIFY_ACTION_DEVICEQUERYREMOVEFAILED:
             event = DBT_DEVICEQUERYREMOVEFAILED;
+            break;
+
+        case CM_NOTIFY_ACTION_DEVICEREMOVEPENDING:
+            event = DBT_DEVICEREMOVEPENDING;
             break;
 
         case CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE:
