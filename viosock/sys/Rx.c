@@ -1074,30 +1074,22 @@ _Requires_lock_not_held_(pContext->RxLock) static VOID VIOSockRxVqDrain(IN PDEVI
 
 _Requires_lock_not_held_(pContext->RxLock) VOID VIOSockRxVqProcess(IN PDEVICE_CONTEXT pContext)
 {
-    // A DPC or a TX restart can arrive while a previous batch is being
-    // delivered outside RxLock. Only the owner may take the next batch.
-    WdfSpinLockAcquire(pContext->RxLock);
-    if (pContext->RxDraining)
+    // A Tx restart can enter at PASSIVE_LEVEL. Don't let the owner be
+    // preempted while DPCs rely on it to finish delivering the batch.
+    KIRQL oldIrql = KeRaiseIrqlToDpcLevel();
+
+    // Only the 0 -> 1 caller drains and dispatches. A concurrent or
+    // reentrant call during a pass requests another pass.
+    if (InterlockedIncrement(&pContext->RxVqInProgress) == 1)
     {
-        pContext->RxRescan = TRUE;
-        WdfSpinLockRelease(pContext->RxLock);
-        return;
+        do
+        {
+            InterlockedExchange(&pContext->RxVqInProgress, 1);
+            VIOSockRxVqDrain(pContext);
+        } while (InterlockedCompareExchange(&pContext->RxVqInProgress, 0, 1) != 1);
     }
 
-    pContext->RxDraining = TRUE;
-    do
-    {
-        pContext->RxRescan = FALSE;
-        WdfSpinLockRelease(pContext->RxLock);
-
-        VIOSockRxVqDrain(pContext);
-
-        // Check and relinquish ownership under the same lock so a request
-        // racing the final pass either triggers a rescan or becomes owner.
-        WdfSpinLockAcquire(pContext->RxLock);
-    } while (pContext->RxRescan);
-    pContext->RxDraining = FALSE;
-    WdfSpinLockRelease(pContext->RxLock);
+    KeLowerIrql(oldIrql);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -1339,6 +1331,7 @@ VIOSockReadQueueInit(IN WDFDEVICE hDevice)
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = pContext->ThisDevice;
 
+    pContext->RxVqInProgress = 0;
     status = WdfSpinLockCreate(&attributes, &pContext->RxLock);
 
     if (!NT_SUCCESS(status))
