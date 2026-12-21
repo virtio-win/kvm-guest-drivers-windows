@@ -248,25 +248,26 @@ VIOSerialEvtDevicePrepareHardware(IN WDFDEVICE Device,
     }
 
     nr_ports = pContext->consoleConfig.max_nr_ports;
-    pContext->in_vqs = (struct virtqueue **)ExAllocatePoolZero(NonPagedPool,
-                                                               nr_ports * sizeof(struct virtqueue *),
-                                                               VIOSERIAL_DRIVER_MEMORY_TAG);
+    pContext->in_vqs = (struct virtqueue **)ExAllocatePoolUninitialized(NonPagedPool,
+                                                                        nr_ports * sizeof(struct virtqueue *),
+                                                                        VIOSERIAL_DRIVER_MEMORY_TAG);
 
     if (pContext->in_vqs == NULL)
     {
-        TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "ExAllocatePoolZero failed\n");
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "ExAllocatePoolUninitialized failed\n");
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-
-    pContext->out_vqs = (struct virtqueue **)ExAllocatePoolZero(NonPagedPool,
-                                                                nr_ports * sizeof(struct virtqueue *),
-                                                                VIOSERIAL_DRIVER_MEMORY_TAG);
+    memset(pContext->in_vqs, 0, nr_ports * sizeof(struct virtqueue *));
+    pContext->out_vqs = (struct virtqueue **)ExAllocatePoolUninitialized(NonPagedPool,
+                                                                         nr_ports * sizeof(struct virtqueue *),
+                                                                         VIOSERIAL_DRIVER_MEMORY_TAG);
 
     if (pContext->out_vqs == NULL)
     {
-        TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "ExAllocatePoolZero failed\n");
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "ExAllocatePoolUninitialized failed\n");
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    memset(pContext->out_vqs, 0, nr_ports * sizeof(struct virtqueue *));
 
     pContext->DeviceOK = TRUE;
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_HW_ACCESS, "<-- %s\n", __FUNCTION__);
