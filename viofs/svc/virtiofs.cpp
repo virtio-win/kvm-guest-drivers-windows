@@ -2135,6 +2135,12 @@ static NTSTATUS Flush(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext0, FSP_FSCTL
     FUSE_FLUSH_IN flush_in;
     FUSE_FLUSH_OUT flush_out;
 
+    // WinFsp passes no file context when the whole volume is flushed
+    if (FileContext == NULL)
+    {
+        return STATUS_SUCCESS;
+    }
+
     DBG("fh: %I64u nodeid: %I64u", FileContext->FileHandle, FileContext->NodeId);
 
     FUSE_HEADER_INIT(&flush_in.hdr, FUSE_FLUSH, FileContext->NodeId, sizeof(flush_in.flush));
