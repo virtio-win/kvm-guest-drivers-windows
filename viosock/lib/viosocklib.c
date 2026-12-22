@@ -727,6 +727,7 @@ int WSPAPI VIOSockGetSockOpt(_In_ SOCKET s,
 {
     int iRes = ERROR_SUCCESS;
     VIRTIO_VSOCK_OPT Opt = {0};
+    VIRTIO_VSOCK_SOCKET_INFO Info;
     DWORD dwBytesReturned;
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_SOCKET, "--> %s, socket: %p\n", __FUNCTION__, (PVOID)s);
@@ -743,7 +744,7 @@ int WSPAPI VIOSockGetSockOpt(_In_ SOCKET s,
         return WSP_ERROR(WSAEFAULT);
     }
 
-    if (!VIOSockIsVsockSocket(s))
+    if (VIOSockGetSocketInfo(s, &Info) == WSAENOTSOCK)
     {
         TraceEvents(TRACE_LEVEL_INFORMATION, DBG_SOCKET, "%s: not a vsock socket\n", __FUNCTION__);
         return WSP_ERROR(WSAENOTSOCK);
