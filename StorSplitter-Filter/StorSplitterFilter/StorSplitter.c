@@ -1,10 +1,20 @@
 /**
  * StorSplitter.c
- * * A WDF Storage Filter Driver that intercepts Read/Write requests.
- * If a request exceeds the maximum transfer size supported by the underlying
- * hardware (queried dynamically via SCSI VPD), the driver splits the request
+ * * A WDF storage filter driver that intercepts Read/Write requests.
+ * If a request exceeds the maximum transfer size the underlying LUN advertises
+ * (queried dynamically via SCSI VPD page 0xB0), the driver splits the request
  * into smaller, safe-sized chunks, dispatches them asynchronously, and
  * reconstructs the final completion status for the OS.
+ *
+ * It installs as a BOOT-START disk-class UPPER filter (see StorSplitterFilter.inf).
+ * That placement is deliberate and required by the target scenario:
+ *   - virtio-scsi (vioscsi) pass-through LUNs carry the backend's SCSI inquiry,
+ *     so there is no stable per-device hardware ID to match in an INF. A disk
+ *     class filter attaches regardless of inquiry, covering every LUN.
+ *   - The affected disk can be the BOOT/system disk, so the filter must load at
+ *     boot-start and attach as the storage stack comes up, not on demand later.
+ * Because it attaches to EVERY disk, it must be transparent on disks that do not
+ * advertise a per-LUN limit (see NO_TRANSFER_LIMIT below).
  */
 
 #include <ntddk.h>
@@ -17,12 +27,28 @@
 #include <wdmsec.h>
 #pragma comment(lib, "wdmsec.lib")
 
-// Default fallback size (63 pages = ~252KB) if hardware querying fails
-#define DEFAULT_MAX_TRANSFER_SIZE (63 * PAGE_SIZE)
+// Sentinel "no limit". As a disk-class upper filter we attach to EVERY disk
+// (needed to cover virtio-scsi pass-through LUNs and the boot disk, neither of
+// which can be matched by a stable per-device hardware ID). On a disk that does
+// not advertise a per-LUN transfer limit we must stay completely transparent
+// rather than impose an artificial cap, or we would throttle ordinary disks.
+// We clamp to a finite value only when SCSI VPD page 0xB0 reports a real per-LUN
+// MaximumTransferLength.
+#define NO_TRANSFER_LIMIT ((size_t)-1)
 
 // Master Switch: 1 = Enabled (Default), 0 = Disabled system-wide.
 // Can be toggled dynamically from user-mode via IOCTLs.
 LONG g_SplitterEnabled = 1;
+
+// Lifetime management for the single, shared control device. A mixed PnP driver
+// must delete its control device itself (the framework does not do it), otherwise
+// the driver can never unload. We therefore create the control device lazily for
+// the first filtered disk and delete it when the last filtered disk is removed.
+// g_FilterDeviceCollection tracks the attached filter devices; the wait lock
+// serializes access to both the collection and g_ControlDevice.
+WDFWAITLOCK g_FilterDeviceCollectionLock = NULL;
+WDFCOLLECTION g_FilterDeviceCollection = NULL;
+WDFDEVICE g_ControlDevice = NULL;
 
 // Point this to the header that is shared between user and kernel
 #include "../StorSplitterFilter/SharedIoctls.h"
@@ -70,6 +96,7 @@ EVT_WDF_DEVICE_PREPARE_HARDWARE EvtDevicePrepareHardware;
 EVT_WDF_IO_QUEUE_IO_READ EvtIoRead;
 EVT_WDF_IO_QUEUE_IO_WRITE EvtIoWrite;
 EVT_WDF_REQUEST_COMPLETION_ROUTINE EvtChildRequestCompleted;
+EVT_WDF_OBJECT_CONTEXT_CLEANUP FilterEvtDeviceContextCleanup;
 
 // Handles IOCTLs sent from user-mode applications (e.g., a GUI or CLI tool)
 VOID EvtControlDeviceIoControl(WDFQUEUE Queue,
@@ -176,7 +203,20 @@ NTSTATUS CreateControlDevice(WDFDRIVER Driver)
     }
 
     WdfControlFinishInitializing(controlDevice);
+
+    g_ControlDevice = controlDevice;
     return STATUS_SUCCESS;
+}
+
+// Deletes the shared control device, if one exists.
+// The caller must hold g_FilterDeviceCollectionLock.
+VOID DeleteControlDevice(VOID)
+{
+    if (g_ControlDevice != NULL)
+    {
+        WdfObjectDelete(g_ControlDevice);
+        g_ControlDevice = NULL;
+    }
 }
 
 // The absolute entry point for the kernel driver.
@@ -187,20 +227,41 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     WDFDRIVER driver;
     NTSTATUS status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, &driver);
-
-    if (NT_SUCCESS(status))
+    if (!NT_SUCCESS(status))
     {
-        // Create the Control Device endpoint for user-mode apps
-        CreateControlDevice(driver);
+        return status;
     }
 
-    return status;
+    // Create the collection + lock used to track attached filter devices and to
+    // manage the shared control device lifetime. Both are parented to the driver so
+    // the framework frees them automatically on unload. The control device itself is
+    // NOT created here: it is created with the first filtered device (EvtDeviceAdd)
+    // and deleted with the last (FilterEvtDeviceContextCleanup) so the driver can
+    // unload cleanly.
+    WDF_OBJECT_ATTRIBUTES collectionAttributes;
+    WDF_OBJECT_ATTRIBUTES_INIT(&collectionAttributes);
+    collectionAttributes.ParentObject = driver;
+    status = WdfCollectionCreate(&collectionAttributes, &g_FilterDeviceCollection);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+
+    WDF_OBJECT_ATTRIBUTES lockAttributes;
+    WDF_OBJECT_ATTRIBUTES_INIT(&lockAttributes);
+    lockAttributes.ParentObject = driver;
+    status = WdfWaitLockCreate(&lockAttributes, &g_FilterDeviceCollectionLock);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+
+    return STATUS_SUCCESS;
 }
 
 // Called every time the Plug-and-Play manager discovers a storage device in the driver stack.
 NTSTATUS EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 {
-    UNREFERENCED_PARAMETER(Driver);
     NTSTATUS status;
 
     // Tell WDF that we are acting as a Filter driver, not a Function driver.
@@ -212,9 +273,11 @@ NTSTATUS EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     pnpCallbacks.EvtDevicePrepareHardware = EvtDevicePrepareHardware;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCallbacks);
 
-    // Allocate our per-device context space
+    // Allocate our per-device context space and hook a cleanup callback so we can
+    // tear down the shared control device when the last filter device is removed.
     WDF_OBJECT_ATTRIBUTES deviceAttributes;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&deviceAttributes, FILTER_DEVICE_CONTEXT);
+    deviceAttributes.EvtCleanupCallback = FilterEvtDeviceContextCleanup;
 
     WDFDEVICE device;
     status = WdfDeviceCreate(&DeviceInit, &deviceAttributes, &device);
@@ -229,7 +292,53 @@ NTSTATUS EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     queueConfig.EvtIoRead = EvtIoRead;
     queueConfig.EvtIoWrite = EvtIoWrite;
 
-    return WdfIoQueueCreate(device, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    status = WdfIoQueueCreate(device, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+
+    // Track this device and, if it is the first one, create the shared control
+    // device. The matching teardown happens in FilterEvtDeviceContextCleanup.
+    WdfWaitLockAcquire(g_FilterDeviceCollectionLock, NULL);
+
+    status = WdfCollectionAdd(g_FilterDeviceCollection, device);
+    if (NT_SUCCESS(status) && WdfCollectionGetCount(g_FilterDeviceCollection) == 1)
+    {
+        // Control device failure is not fatal to the filtering path; it only means
+        // the user-mode enable/disable interface is unavailable. Log and continue.
+        NTSTATUS controlStatus = CreateControlDevice(Driver);
+        if (!NT_SUCCESS(controlStatus))
+        {
+            DbgPrint("[STOR-SPLIT] Control device creation failed: 0x%08X\n", controlStatus);
+        }
+    }
+
+    WdfWaitLockRelease(g_FilterDeviceCollectionLock);
+
+    return status;
+}
+
+// Runs (at PASSIVE_LEVEL) when a filter device object is being deleted, i.e. when the
+// device is removed. If this is the last filter device we own, delete the shared
+// control device first so the driver can unload. The lock serializes this against
+// concurrent EvtDeviceAdd calls.
+VOID FilterEvtDeviceContextCleanup(WDFOBJECT Object)
+{
+    WDFDEVICE device = (WDFDEVICE)Object;
+
+    WdfWaitLockAcquire(g_FilterDeviceCollectionLock, NULL);
+
+    // The device being cleaned up is still in the collection, so a count of 1 means
+    // this is the last one. Delete the control device before removing ourselves.
+    if (WdfCollectionGetCount(g_FilterDeviceCollection) == 1)
+    {
+        DeleteControlDevice();
+    }
+
+    WdfCollectionRemove(g_FilterDeviceCollection, device);
+
+    WdfWaitLockRelease(g_FilterDeviceCollectionLock);
 }
 
 // Called after the device is powered up. Perfect time to query hardware limits.
@@ -241,9 +350,21 @@ NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw, W
     PFILTER_DEVICE_CONTEXT devCtx = GetDeviceContext(Device);
     WDFIOTARGET target = WdfDeviceGetIoTarget(Device);
 
-    // Set safe defaults just in case the hardware queries fail
-    devCtx->MaxSafeTransferSizeBytes = DEFAULT_MAX_TRANSFER_SIZE;
-    devCtx->SectorSize = 512; // Fallback default
+    // Default: no limit -> stay transparent (pass everything through) unless this
+    // device advertises a real per-LUN limit via VPD 0xB0 below. This keeps the
+    // class-wide filter inert on disks that do not need splitting (the boot disk
+    // and ordinary local disks), and active only on LUNs that report a constraint.
+    devCtx->MaxSafeTransferSizeBytes = NO_TRANSFER_LIMIT;
+    devCtx->SectorSize = 512; // Fallback default (overwritten by geometry below)
+
+    // Bound both synchronous IOCTLs with a finite WDF timeout. spt.TimeOutValue only
+    // limits the SCSI command inside the port driver; it does not limit the WDF send.
+    // Without this, a lower stack that never completes the request would block the
+    // PnP start of the disk indefinitely. On timeout the send returns a non-success
+    // status and we simply keep the safe defaults set above.
+    WDF_REQUEST_SEND_OPTIONS sendOptions;
+    WDF_REQUEST_SEND_OPTIONS_INIT(&sendOptions, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&sendOptions, WDF_REL_TIMEOUT_IN_SEC(5));
 
     // Step 1: Get actual logical sector size via IOCTL_DISK_GET_DRIVE_GEOMETRY
     DISK_GEOMETRY geometry = {0};
@@ -255,7 +376,7 @@ NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw, W
                                                         IOCTL_DISK_GET_DRIVE_GEOMETRY,
                                                         NULL,
                                                         &geometryDescriptor,
-                                                        NULL,
+                                                        &sendOptions,
                                                         NULL);
 
     if (NT_SUCCESS(status) && geometry.BytesPerSector != 0)
@@ -307,7 +428,7 @@ NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw, W
                                                IOCTL_SCSI_PASS_THROUGH,
                                                &inputDescriptor,
                                                &outputDescriptor,
-                                               NULL,
+                                               &sendOptions,
                                                NULL);
 
     if (NT_SUCCESS(status))
@@ -323,7 +444,10 @@ NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw, W
         {
             PCUSTOM_VPD_BLOCK_LIMITS_PAGE pVpd = (PCUSTOM_VPD_BLOCK_LIMITS_PAGE)(buffer + sizeof(SCSI_PASS_THROUGH));
 
-            if (pVpd->PageCode == 0xB0)
+            // PageLength counts the bytes that follow the 4-byte page header. Require
+            // the page itself to declare that it carries MaximumTransferLength, so a
+            // truncated or legacy page is not misread.
+            if (pVpd->PageCode == 0xB0 && (ULONG)_byteswap_ushort(pVpd->PageLength) + 4 >= requiredLength)
             {
                 // SCSI returns big-endian values, we must byte-swap to Windows little-endian
                 ULONG maxTransferBlocks = _byteswap_ulong(pVpd->MaximumTransferLength);
@@ -331,11 +455,18 @@ NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw, W
                 if (maxTransferBlocks > 0)
                 {
                     // Use dynamically retrieved logical sector size instead of hardcoded 512.
-                    // Compute in 64-bit to avoid 32-bit overflow when the hardware reports
-                    // a very large maximum transfer length (blocks * sectorSize can exceed 4GB).
-                    size_t maxBytes = (size_t)maxTransferBlocks * devCtx->SectorSize;
-                    DbgPrint("[SCSI INQUIRY] HW Max Transfer: %u blocks (%Iu bytes)\n", maxTransferBlocks, maxBytes);
-                    devCtx->MaxSafeTransferSizeBytes = maxBytes;
+                    // Compute in 64-bit: on the x86 build size_t is 32-bit, so blocks *
+                    // sectorSize can wrap to zero for a large hardware maximum. A zero
+                    // MaxSafeTransferSizeBytes would make the split loops clamp chunkSize to
+                    // zero and never advance memoryOffset. Only accept a result that is at
+                    // least one sector and still fits a single transfer (MAXULONG);
+                    // otherwise keep the safe default set above.
+                    ULONGLONG maxBytes = (ULONGLONG)maxTransferBlocks * devCtx->SectorSize;
+                    DbgPrint("[SCSI INQUIRY] HW Max Transfer: %u blocks (%I64u bytes)\n", maxTransferBlocks, maxBytes);
+                    if (maxBytes >= devCtx->SectorSize && maxBytes <= MAXULONG)
+                    {
+                        devCtx->MaxSafeTransferSizeBytes = (size_t)maxBytes;
+                    }
                 }
             }
         }
