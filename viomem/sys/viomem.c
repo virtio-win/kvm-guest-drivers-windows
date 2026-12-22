@@ -1201,12 +1201,16 @@ BOOLEAN VirtioMemAddPhysicalMemory(IN WDFOBJECT Device, virtio_mem_config *Confi
     //
     // Find the free block of memory that is less or equal to the size difference.
     //
+    // The nb_blocks field of a plug request is 16 bits wide, so limit the range
+    // to 65535 blocks. The device's response wakes the worker thread again and
+    // the rest of the size difference is added by the following requests.
+    //
 
     result = FindFreeMemoryRangeInBitmap(&devCtx->memoryBitmapHandle,
                                          address.QuadPart,
                                          Configuration->block_size,
                                          Configuration->usable_region_size,
-                                         (ULONG)(sizeDifference / Configuration->block_size),
+                                         (ULONG)min(sizeDifference / Configuration->block_size, MAXUSHORT),
                                          &range);
 
     if (!result)
