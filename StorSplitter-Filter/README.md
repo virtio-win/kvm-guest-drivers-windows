@@ -68,12 +68,20 @@ SplitterCtrl.exe disable
 
 Splitting is **enabled by default**. When enabled, oversized reads/writes are sliced automatically — no per-application changes needed. `SplitterCtrl.exe` returns a non-zero exit code on failure.
 
-**Uninstall:** remove the driver from the disk class `UpperFilters` and delete the
-service, then reboot:
-```
-reg delete "HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e967-e325-11ce-bfc1-08002be10318}" /v UpperFilters /f
-sc delete StorSplitterFilter
+**Uninstall:** remove `StorSplitterFilter` from the disk class `UpperFilters` value,
+delete the service, then reboot. Run this in an elevated **PowerShell** prompt:
+```powershell
+$key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e967-e325-11ce-bfc1-08002be10318}'
+$filters = @((Get-ItemProperty -Path $key -Name UpperFilters).UpperFilters | Where-Object { $_ -ne 'StorSplitterFilter' })
+if ($filters.Count -gt 0) {
+    Set-ItemProperty -Path $key -Name UpperFilters -Value ([string[]]$filters) -Type MultiString
+} else {
+    Remove-ItemProperty -Path $key -Name UpperFilters
+}
+sc.exe delete StorSplitterFilter
 shutdown /r /t 0
 ```
-(If other upper filters exist on the disk class, edit the `UpperFilters` multi-string
-to remove only `StorSplitterFilter` instead of deleting the whole value.)
+> **Do not delete the whole `UpperFilters` value.** It normally also lists `partmgr`,
+> which Windows needs on every disk; removing it can leave the system unbootable.
+> Remove the `UpperFilters` entry **before** deleting the service: a disk class that
+> still names a filter whose service is gone fails to start its disks.
