@@ -1789,7 +1789,7 @@ BOOLEAN SendStateRequest(IN WDFOBJECT WdfDevice, __virtio64 Address, __virtio16 
 //		if (state == STATE_MIXED)
 //		{
 //			process_recursive(address, blockCount / 2);
-//			process_recursive(address + (blockCount / 2), (blockCount / 2));
+//			process_recursive(address + (blockCount / 2), blockCount - (blockCount / 2));
 //		}
 // }
 //
@@ -1800,8 +1800,8 @@ BOOLEAN SendStateRequest(IN WDFOBJECT WdfDevice, __virtio64 Address, __virtio16 
 // of only one state : plugged or unplugged.Then, the function plugs block(s)
 // and returns.The operation is similar to tree traversal.
 //
-// Since recurrency can't be used in kernel mode, the function has been
-// modified to use iteration by introducing 'stack' to emulate recurrency:
+// Recursion could use too much of the small kernel stack, so the function
+// uses iteration and keeps the ranges still to be processed on a 'stack':
 //
 // void process_iterative(int address, int blockCount)
 // {
@@ -1824,14 +1824,13 @@ BOOLEAN SendStateRequest(IN WDFOBJECT WdfDevice, __virtio64 Address, __virtio16 
 //
 //			address = p.first;
 //			blockCount = p.second;
-//
-//			address = address + blockCount;
 //		}//
 //		else
 //			if (state == STATE_MIXED)
 //			{
-//				blockCount = blockCount / 2;
-//				private_stack.push({ address, blockCount });
+//				int lower = blockCount / 2;
+//				private_stack.push({ address + lower, blockCount - lower });
+//				blockCount = lower;
 //			}
 //	}
 // }
@@ -1851,7 +1850,14 @@ BOOLEAN SynchronizeDeviceAndDriverMemory(IN WDFOBJECT Device, virtio_mem_config 
     if (devCtx)
     {
         ULONG Top = 0;
-        stack *st = NULL;
+
+        //
+        // Each split halves the range and pushes one entry, so the 'stack' never
+        // holds more than 32 entries for a 32-bit number of blocks, plus the
+        // placeholder and one spare.
+        //
+
+        stack st[34];
         __virtio64 startBlockAddr = 0;
         __virtio16 state = 0;
         PHYSICAL_ADDRESS address = {0};
@@ -1873,16 +1879,6 @@ BOOLEAN SynchronizeDeviceAndDriverMemory(IN WDFOBJECT Device, virtio_mem_config 
         //
 
         ULONG NumberOfBlocks = (ULONG)(min(Config->region_size, Config->usable_region_size) / Config->block_size);
-
-        //
-        // Currently synchronization of up to 65535 blocks is possible
-        // (member virtio_mem_req_state::nb_blocks is type of DWORD)
-        //
-
-        if (NumberOfBlocks > 65535)
-        {
-            return FALSE;
-        }
 
         address.QuadPart = (LONGLONG)Config->addr;
 
@@ -1941,17 +1937,6 @@ BOOLEAN SynchronizeDeviceAndDriverMemory(IN WDFOBJECT Device, virtio_mem_config 
         if (NumberOfBlocks)
         {
             //
-            // Allocate memory for the 'stack' used for emulating recurrency.
-            //
-
-            st = (stack *)ExAllocatePoolZero(NonPagedPool, NumberOfBlocks * sizeof(stack), VIRTIO_MEM_POOL_TAG);
-
-            if (!st)
-            {
-                return FALSE;
-            }
-
-            //
             // The correct start address is needed if an odd remaining block
             // has already been processed.
             //
@@ -1959,7 +1944,8 @@ BOOLEAN SynchronizeDeviceAndDriverMemory(IN WDFOBJECT Device, virtio_mem_config 
             startBlockAddr = Config->addr + remaining * Config->block_size;
 
             //
-            // Push on the top of the 'stack' address and number of blocks.
+            // Push a placeholder. It is never processed: popping it sets Top to 0,
+            // which ends the loop below.
             //
 
             st[Top].address.QuadPart = startBlockAddr;
@@ -1980,8 +1966,13 @@ BOOLEAN SynchronizeDeviceAndDriverMemory(IN WDFOBJECT Device, virtio_mem_config 
                 // reflect the state. For VIRTIO_MEM_STATE_UNPLUGGED, there is no need
                 // to do anything (the bitmap representation is filled with zeros already).
                 //
+                // The nb_blocks field of the request is 16 bits wide, so split a bigger range
+                // without a request.
+                //
 
-                if (SendStateRequest(Device, startBlockAddr, (__virtio16)NumberOfBlocks, &state))
+                state = VIRTIO_MEM_STATE_MIXED;
+                if (NumberOfBlocks > MAXUSHORT ||
+                    SendStateRequest(Device, startBlockAddr, (__virtio16)NumberOfBlocks, &state))
                 {
                     if (state == VIRTIO_MEM_STATE_PLUGGED || state == VIRTIO_MEM_STATE_UNPLUGGED)
                     {
@@ -2005,13 +1996,6 @@ BOOLEAN SynchronizeDeviceAndDriverMemory(IN WDFOBJECT Device, virtio_mem_config 
 
                         NumberOfBlocks = st[--Top].numberOfBlocks;
                         startBlockAddr = st[Top].address.QuadPart;
-
-                        //
-                        // Update address with number of recently processed
-                        // blocks.
-                        //
-
-                        startBlockAddr = startBlockAddr + NumberOfBlocks * Config->block_size;
                     }
                     else
                     {
@@ -2020,27 +2004,31 @@ BOOLEAN SynchronizeDeviceAndDriverMemory(IN WDFOBJECT Device, virtio_mem_config 
                         // block range consists of both plugged and unplugged blocks.
                         //
 
-                        if (state == VIRTIO_MEM_STATE_MIXED)
+                        if (state == VIRTIO_MEM_STATE_MIXED && NumberOfBlocks > 1)
                         {
                             //
-                            // Split number of blocks, push this information
-                            // on 'stack' for subsequent processing.
+                            // Split number of blocks, push the upper part (with the
+                            // odd block, if any) on 'stack' for subsequent processing.
                             //
 
-                            NumberOfBlocks = NumberOfBlocks / 2;
+                            ULONG lower = NumberOfBlocks / 2;
 
-                            st[Top].address.QuadPart = startBlockAddr;
-                            st[Top++].numberOfBlocks = NumberOfBlocks;
+                            st[Top].address.QuadPart = startBlockAddr + lower * Config->block_size;
+                            st[Top++].numberOfBlocks = NumberOfBlocks - lower;
+                            NumberOfBlocks = lower;
+                        }
+                        else
+                        {
+                            //
+                            // A single block cannot be mixed, and there are no other states.
+                            //
+
+                            return FALSE;
                         }
                     }
                 }
                 else
                 {
-                    if (st)
-                    {
-                        ExFreePoolWithTag(st, VIRTIO_MEM_POOL_TAG);
-                    }
-
                     //
                     // It should not happen because a device will always respond.
                     //
@@ -2048,10 +2036,6 @@ BOOLEAN SynchronizeDeviceAndDriverMemory(IN WDFOBJECT Device, virtio_mem_config 
                     return FALSE;
                 }
             }
-        }
-        if (st)
-        {
-            ExFreePoolWithTag(st, VIRTIO_MEM_POOL_TAG);
         }
 
         return TRUE;
