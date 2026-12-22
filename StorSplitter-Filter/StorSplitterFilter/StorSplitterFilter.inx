@@ -1,6 +1,30 @@
 ;
 ; StorSplitterFilter.inf
-; Class Upper Filter for Disk Drives
+;
+; BOOT-START disk-class UPPER filter for VirtIO storage.
+;
+; Why a class filter (and not a per-device Extension INF):
+;   The target scenario (RHEL-56722) is a virtio-scsi (vioscsi) pass-through LUN
+;   whose SCSI inquiry comes from the host backend (e.g. an FC array), so there is
+;   NO stable per-device hardware ID to match in an INF. A disk-class upper filter
+;   attaches to every disk regardless of inquiry, which is the only way to cover
+;   arbitrary vioscsi LUNs. (virtio-blk / viostor disks are covered too.)
+;
+; Why boot-start:
+;   The constrained disk can be the BOOT/system disk. A demand-start PnP filter
+;   loads too late to cover it. StartType = 0 (SERVICE_BOOT_START) makes the driver
+;   load with the storage stack so it attaches as the boot disk comes up. (The very
+;   earliest winload reads, before the Windows storage stack exists, still rely on
+;   the device/firmware honoring its own limits; the filter covers the running OS.)
+;
+; The driver is transparent on disks that advertise no per-LUN limit (it reads each
+; LUN's VPD page 0xB0 and only splits when a real MaximumTransferLength is reported),
+; so attaching class-wide does not throttle ordinary disks.
+;
+; TRADE-OFF: a class-wide UpperFilters registration is a legacy (DefaultInstall)
+; install, not a Universal/PnP driver package, and is not HLK "Universal INF"
+; compliant. That is an intentional cost of covering arbitrary LUNs + the boot disk.
+; See README.md for the install command.
 ;
 
 [Version]
@@ -13,8 +37,8 @@ DriverVer   = 01/01/2008,0.0.0.1 ; this line will be replaced with stampinf
 PnpLockdown = 1
 
 [DestinationDirs]
-DefaultDestDir = INX_PLATFORM_DRIVERS_DIR
-StorSplitterFilter.CopyFiles = INX_PLATFORM_DRIVERS_DIR
+DefaultDestDir               = 12 ; %windir%\System32\drivers (required for boot-start)
+StorSplitterFilter.CopyFiles = 12
 
 [SourceDisksNames]
 1 = %DiskName%,,,""
@@ -22,23 +46,23 @@ StorSplitterFilter.CopyFiles = INX_PLATFORM_DRIVERS_DIR
 [SourceDisksFiles]
 StorSplitterFilter.sys = 1,,
 
+; -------------------------------------------------------------------------------
+; Legacy class-filter install. Apply with (elevated):
+;   rundll32.exe setupapi.dll,InstallHinfSection DefaultInstall 128 <path>\StorSplitterFilter.inf
+; then reboot. See README.md.
+; -------------------------------------------------------------------------------
 [DefaultInstall.NT$ARCH$]
 CopyFiles = StorSplitterFilter.CopyFiles
-AddReg    = StorSplitterFilter_AddReg
+AddReg    = StorSplitterFilter_ClassFilter_AddReg
 
 [DefaultInstall.NT$ARCH$.Services]
 AddService = StorSplitterFilter, , StorSplitterFilter_Service_Inst
 
-[DefaultInstall.NT$ARCH$.Wdf]
-KmdfService = StorSplitterFilter, StorSplitterFilter_wdfsect
-
-[StorSplitterFilter_wdfsect]
-KmdfLibraryVersion = $KMDFVERSION$
-
-[StorSplitterFilter_AddReg]
-; 0x00010008 = REG_MULTI_SZ (0x00010000) | APPEND (0x0008)
-; Safely appends our filter without overwriting 'partmgr'
-HKLM, System\CurrentControlSet\Control\Class\{4d36e967-e325-11ce-bfc1-08002be10318}, UpperFilters, 0x00010008, "StorSplitterFilter"
+; Register as a disk-class UPPER filter (HKLM class key). 0x00010008 =
+; REG_MULTI_SZ (0x00010000) | FLG_ADDREG_APPEND (0x0008) so we append to, rather
+; than clobber, any existing disk upper filters.
+[StorSplitterFilter_ClassFilter_AddReg]
+HKLM, System\CurrentControlSet\Control\Class\{4d36e967-e325-11ce-bfc1-08002be10318}, UpperFilters, 0x00010008, %SERVICE_KEY%
 
 [StorSplitterFilter.CopyFiles]
 StorSplitterFilter.sys
@@ -46,12 +70,21 @@ StorSplitterFilter.sys
 [StorSplitterFilter_Service_Inst]
 DisplayName    = %ServiceName%
 ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
-StartType      = 0               ; SERVICE_BOOT_START (Required to intercept boot drives!)
+StartType      = 0               ; SERVICE_BOOT_START (load with the storage stack)
 ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
-ServiceBinary  = %INX_PLATFORM_DRIVERS_DIR%\StorSplitterFilter.sys
-LoadOrderGroup = PnP Filter
+ServiceBinary  = %12%\StorSplitterFilter.sys
+LoadOrderGroup = "Filter"
+AddReg         = StorSplitterFilter_Wdf_AddReg
+
+; KMDF boot-start binding. The normal [DDInstall.Wdf] KmdfService directive runs via
+; the WDF co-installer, which is not available early enough for a boot-start driver.
+; Bind to the inbox KMDF library version directly in the service key so Wdf01000
+; (itself boot-start) can load us. $KMDFVERSION$ is substituted at build time.
+[StorSplitterFilter_Wdf_AddReg]
+HKR, "Parameters\Wdf", "KmdfLibraryVersion", 0x00000000, "$KMDFVERSION$"
 
 [Strings]
 VENDOR      = "INX_COMPANY"
+SERVICE_KEY = "StorSplitterFilter"
 DiskName    = "StorSplitterFilter Installation Disk"
 ServiceName = "StorSplitterFilter Upper I/O Filter"
