@@ -1319,9 +1319,6 @@ VioScsiUnitControl(IN PVOID DeviceExtension, IN SCSI_UNIT_CONTROL_TYPE ControlTy
                         if (SRB_PATH_ID(currSrb) == stor_addr->Path && SRB_TARGET_ID(currSrb) == stor_addr->Target &&
                             SRB_LUN(currSrb) == stor_addr->Lun)
                         {
-                            SRB_SET_SRB_STATUS(currSrb, SRB_STATUS_NO_DEVICE);
-                            SRB_SET_DATA_TRANSFER_LENGTH(currSrb, 0);
-                            CompleteRequest(DeviceExtension, (PSRB_TYPE)currSrb);
                             RhelDbgPrint(TRACE_LEVEL_INFORMATION,
                                          " Complete pending I/Os on Path %d Target %d Lun %d \n",
                                          SRB_PATH_ID(currSrb),
@@ -1329,6 +1326,9 @@ VioScsiUnitControl(IN PVOID DeviceExtension, IN SCSI_UNIT_CONTROL_TYPE ControlTy
                                          SRB_LUN(currSrb));
                             RemoveEntryList(entry);
                             element->srb_cnt--;
+                            SRB_SET_SRB_STATUS(currSrb, SRB_STATUS_NO_DEVICE);
+                            SRB_SET_DATA_TRANSFER_LENGTH(currSrb, 0);
+                            CompleteRequest(DeviceExtension, (PSRB_TYPE)currSrb);
                         }
                         entry = next;
                     }
