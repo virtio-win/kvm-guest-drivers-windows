@@ -82,6 +82,9 @@ typedef struct _DEVICE_CONTEXT
     WDFSPINLOCK InfDefQueueLock;
 
     KEVENT HostAckEvent;
+    /* the queue with the one request that the host owns, or NULL; changed under InfDefQueueLock while the queues are
+     * active */
+    PVIOQUEUE PendingQueue;
 
     volatile ULONG num_pages;
     ULONG num_pfns;
@@ -155,6 +158,13 @@ NTSTATUS
 BalloonInit(IN WDFOBJECT WdfDevice);
 
 VOID BalloonTerm(IN WDFOBJECT WdfDevice);
+
+VOID BalloonFreePages(IN PDEVICE_CONTEXT ctx);
+
+VOID BalloonReapRequest(IN PDEVICE_CONTEXT devCtx);
+
+NTSTATUS
+BalloonWaitForHost(IN PDEVICE_CONTEXT devCtx);
 
 NTSTATUS
 BalloonFill(IN WDFOBJECT WdfDevice, IN size_t num);

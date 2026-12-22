@@ -147,6 +147,72 @@ static VOID BalloonCopyPfns(IN PDEVICE_CONTEXT ctx, IN PMDL pPageMdl)
     }
 }
 
+/*
+ * Takes the pending inflate or deflate request from its queue if the host has completed it.
+ */
+VOID BalloonReapRequest(IN PDEVICE_CONTEXT devCtx)
+{
+    unsigned int len;
+
+    WdfSpinLockAcquire(devCtx->InfDefQueueLock);
+    if (devCtx->PendingQueue && virtqueue_get_buf(devCtx->PendingQueue, &len))
+    {
+        devCtx->PendingQueue = NULL;
+        KeSetEvent(&devCtx->HostAckEvent, EVENT_INCREMENT, FALSE);
+    }
+    WdfSpinLockRelease(devCtx->InfDefQueueLock);
+}
+
+/*
+ * Waits up to one second until the host has completed the pending request.
+ *
+ * The host may read pfns_table and discard the pages listed there until the
+ * request is completed. Before that, the table can't be used for another
+ * request and the pages of the balloon can't be returned to the system.
+ */
+NTSTATUS
+BalloonWaitForHost(IN PDEVICE_CONTEXT devCtx)
+{
+    LARGE_INTEGER timeout = {0};
+    NTSTATUS status;
+
+    if (!devCtx->PendingQueue)
+    {
+        return STATUS_SUCCESS;
+    }
+
+    timeout.QuadPart = Int32x32To64(1000, -10000);
+    status = KeWaitForSingleObject(&devCtx->HostAckEvent, Executive, KernelMode, FALSE, &timeout);
+
+    /* Check the queue as well, in case the interrupt was not delivered. */
+    BalloonReapRequest(devCtx);
+
+    if (devCtx->PendingQueue)
+    {
+        TraceEvents(TRACE_LEVEL_WARNING, DBG_HW_ACCESS, "<--> TimeOut\n");
+        return STATUS_TIMEOUT;
+    }
+
+    if (status == STATUS_TIMEOUT)
+    {
+        /* There was no interrupt to wake up the thread for the rest of the operation. */
+        KeSetEvent(&devCtx->WakeUpThread, IO_NO_INCREMENT, FALSE);
+    }
+
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Returns the pages of one list entry to the system and frees the entry.
+ */
+static VOID BalloonReleaseEntry(IN PDEVICE_CONTEXT ctx, IN PPAGE_LIST_ENTRY pPageListEntry)
+{
+    ctx->num_pages -= MmGetMdlByteCount(pPageListEntry->PageMdl) / PAGE_SIZE;
+    MmFreePagesFromMdl(pPageListEntry->PageMdl);
+    ExFreePool(pPageListEntry->PageMdl);
+    ExFreeToNPagedLookasideList(&ctx->LookAsideList, pPageListEntry);
+}
+
 NTSTATUS
 BalloonFill(IN WDFOBJECT WdfDevice, IN size_t num)
 {
@@ -250,13 +316,10 @@ BalloonLeak(IN WDFOBJECT WdfDevice, IN size_t num)
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_HW_ACCESS, "Deflate balloon with %d pages.\n", num);
 
     ctx->num_pfns = (ULONG)num;
-    ctx->num_pages -= ctx->num_pfns;
 
     BalloonCopyPfns(ctx, pPageMdl);
 
-    MmFreePagesFromMdl(pPageMdl);
-    ExFreePool(pPageMdl);
-    ExFreeToNPagedLookasideList(&ctx->LookAsideList, pPageListEntry);
+    BalloonReleaseEntry(ctx, pPageListEntry);
 
     status = BalloonTellHost(WdfDevice, ctx->DefVirtQueue);
 
@@ -270,8 +333,6 @@ BalloonTellHost(IN WDFOBJECT WdfDevice, IN PVIOQUEUE vq)
 {
     VIO_SG sg;
     PDEVICE_CONTEXT devCtx = GetDeviceContext(WdfDevice);
-    NTSTATUS status;
-    LARGE_INTEGER timeout = {0};
     bool do_notify;
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_HW_ACCESS, "--> %s\n", __FUNCTION__);
@@ -291,6 +352,8 @@ BalloonTellHost(IN WDFOBJECT WdfDevice, IN PVIOQUEUE vq)
         WdfSpinLockRelease(devCtx->InfDefQueueLock);
         return STATUS_NO_MORE_ENTRIES;
     }
+    devCtx->PendingQueue = vq;
+    KeClearEvent(&devCtx->HostAckEvent);
     do_notify = virtqueue_kick_prepare(vq);
     WdfSpinLockRelease(devCtx->InfDefQueueLock);
 
@@ -299,14 +362,21 @@ BalloonTellHost(IN WDFOBJECT WdfDevice, IN PVIOQUEUE vq)
         virtqueue_notify(vq);
     }
 
-    timeout.QuadPart = Int32x32To64(1000, -10000);
-    status = KeWaitForSingleObject(&devCtx->HostAckEvent, Executive, KernelMode, FALSE, &timeout);
-    if (STATUS_TIMEOUT == status)
-    {
-        TraceEvents(TRACE_LEVEL_WARNING, DBG_HW_ACCESS, "<--> TimeOut\n");
-    }
+    return BalloonWaitForHost(devCtx);
+}
 
-    return status;
+/*
+ * Returns the remaining pages of the balloon to the system without telling the
+ * host. The device must be reset or gone, so that the host does not own a request.
+ */
+VOID BalloonFreePages(IN PDEVICE_CONTEXT ctx)
+{
+    PPAGE_LIST_ENTRY pPageListEntry;
+
+    while ((pPageListEntry = (PPAGE_LIST_ENTRY)PopEntryList(&ctx->PageListHead)) != NULL)
+    {
+        BalloonReleaseEntry(ctx, pPageListEntry);
+    }
 }
 
 VOID BalloonTerm(IN WDFOBJECT WdfDevice)
@@ -319,6 +389,11 @@ VOID BalloonTerm(IN WDFOBJECT WdfDevice)
 
     VirtIOWdfDestroyQueues(&devCtx->VDevice);
     devCtx->StatVirtQueue = NULL;
+    /*
+     * The device was reset, so the host does not own the last request any more. If this was an inflate request that
+     * the host has not processed, its pages stay in the balloon, but the host has not reclaimed them.
+     */
+    devCtx->PendingQueue = NULL;
 
     WdfObjectReleaseLock(WdfDevice);
 
