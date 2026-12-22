@@ -35,7 +35,8 @@ Run an elevated (Administrator) command prompt. The driver must be test-signed a
 the target in test mode (`bcdedit /set testsigning on`) unless production-signed,
 because a boot-start driver is signature-checked at boot.
 
-**Install** (boot-start disk-class upper filter — applies to all disks, reboot to load):
+**Install** (boot-start disk-class upper filter — applies to all disks, reboot to load).
+Change to the directory that contains `StorSplitterFilter.inf` and `StorSplitterFilter.sys` first:
 ```
 rundll32.exe setupapi.dll,InstallHinfSection DefaultInstall 128 %CD%\StorSplitterFilter.inf
 shutdown /r /t 0
@@ -57,10 +58,14 @@ and only splits LUNs that report a real limit, so it is inert on ordinary disks.
 
 **Control at runtime** with `SplitterCtrl.exe`:
 ```
-SplitterCtrl.exe status      # show whether splitting is ENABLED or DISABLED
-SplitterCtrl.exe enable      # turn splitting on (system-wide)
-SplitterCtrl.exe disable     # turn splitting off (pass-through)
+SplitterCtrl.exe status
+SplitterCtrl.exe enable
+SplitterCtrl.exe disable
 ```
+* `status` shows whether splitting is ENABLED or DISABLED.
+* `enable` turns splitting on (system-wide).
+* `disable` turns splitting off (pass-through).
+
 Splitting is **enabled by default**. When enabled, oversized reads/writes are sliced automatically — no per-application changes needed. `SplitterCtrl.exe` returns a non-zero exit code on failure.
 
 **Uninstall:** remove the driver from the disk class `UpperFilters` and delete the

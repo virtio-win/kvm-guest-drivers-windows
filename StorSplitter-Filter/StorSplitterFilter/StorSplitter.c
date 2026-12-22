@@ -76,6 +76,7 @@ typedef struct _FILTER_DEVICE_CONTEXT
 {
     size_t MaxSafeTransferSizeBytes; // Calculated max size we are allowed to send
     ULONG SectorSize;                // Added to track logical sector size dynamically
+    BOOLEAN Registered;              // TRUE once the device is in g_FilterDeviceCollection
 } FILTER_DEVICE_CONTEXT, *PFILTER_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FILTER_DEVICE_CONTEXT, GetDeviceContext)
@@ -303,6 +304,14 @@ NTSTATUS EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     WdfWaitLockAcquire(g_FilterDeviceCollectionLock, NULL);
 
     status = WdfCollectionAdd(g_FilterDeviceCollection, device);
+    if (NT_SUCCESS(status))
+    {
+        // Remember the membership: the cleanup callback also runs for a device whose
+        // EvtDeviceAdd failed before this point, and such a device must not tear down
+        // state it never joined.
+        GetDeviceContext(device)->Registered = TRUE;
+    }
+
     if (NT_SUCCESS(status) && WdfCollectionGetCount(g_FilterDeviceCollection) == 1)
     {
         // Control device failure is not fatal to the filtering path; it only means
@@ -326,6 +335,13 @@ NTSTATUS EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 VOID FilterEvtDeviceContextCleanup(WDFOBJECT Object)
 {
     WDFDEVICE device = (WDFDEVICE)Object;
+
+    // A device whose EvtDeviceAdd failed before it joined the collection has nothing
+    // to undo, and must not delete the control device that other disks still use.
+    if (!GetDeviceContext(device)->Registered)
+    {
+        return;
+    }
 
     WdfWaitLockAcquire(g_FilterDeviceCollectionLock, NULL);
 
@@ -382,6 +398,14 @@ NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw, W
     if (NT_SUCCESS(status) && geometry.BytesPerSector != 0)
     {
         devCtx->SectorSize = geometry.BytesPerSector; // Will properly detect 4Kn drives
+    }
+    else
+    {
+        // The VPD limit is expressed in logical blocks. Without a verified sector
+        // size it cannot be converted to bytes safely: assuming 512 on a 4Kn disk
+        // would produce children that are not sector-aligned. Stay transparent.
+        DbgPrint("[STOR-SPLIT] Sector size query failed (0x%08X); splitting stays off for this disk\n", status);
+        return STATUS_SUCCESS;
     }
 
     // Step 2: Query SCSI VPD Page 0xB0 (Block Limits)
