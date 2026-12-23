@@ -1342,13 +1342,14 @@ static NTSTATUS VirtFsLookupFileName(VIRTFS *VirtFs, PWSTR FileName, FUSE_LOOKUP
     char *filename;
     uint64_t parent;
 
-    if (lstrcmp(FileName, TEXT("\\")) == 0)
+    if (lstrcmp(FileName, TEXT("\\")) == 0 || lstrcmp(FileName, TEXT("/")) == 0)
     {
         FileName = (PWSTR)L".";
     }
-    else if (FileName[0] == TEXT('\\'))
+    else if (FileName[0] == TEXT('\\') || FileName[0] == TEXT('/'))
     {
-        // Skip backslash if exist.
+        // Skip the leading separator if present. A POSIX absolute symlink
+        // target (leading '/') is relative to the export root.
         FileName += 1;
     }
 
