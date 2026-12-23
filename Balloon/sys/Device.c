@@ -199,6 +199,8 @@ VOID BalloonEvtDeviceContextCleanup(IN WDFOBJECT Device)
 
     if (devCtx->bListInitialized)
     {
+        /* pages that are still in the balloon, for example if the device did not start again after sleep */
+        BalloonFreePages(devCtx);
         ExDeleteNPagedLookasideList(&devCtx->LookAsideList);
         devCtx->bListInitialized = FALSE;
     }
@@ -470,7 +472,8 @@ BalloonEvtDeviceD0ExitPreInterruptsDisabled(IN WDFDEVICE Device, IN WDF_POWER_DE
     BalloonCloseWorkerThread(Device);
     if (TargetState == WdfPowerDeviceD3Final)
     {
-        while (devCtx->num_pages)
+        /* If the host does not complete a request, the remaining pages are freed when the device is removed. */
+        while (devCtx->num_pages && BalloonWaitForHost(devCtx) == STATUS_SUCCESS)
         {
             BalloonLeak(Device, devCtx->num_pages);
         }
@@ -522,26 +525,11 @@ VOID BalloonInterruptDpc(IN WDFINTERRUPT WdfInterrupt, IN WDFOBJECT WdfDevice)
     PDEVICE_CONTEXT devCtx = GetDeviceContext(WdfDevice);
     PVOID buffer;
 
-    BOOLEAN bHostAck = FALSE;
     UNREFERENCED_PARAMETER(WdfInterrupt);
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_DPC, "--> %s\n", __FUNCTION__);
 
-    WdfSpinLockAcquire(devCtx->InfDefQueueLock);
-    if (virtqueue_get_buf(devCtx->InfVirtQueue, &len))
-    {
-        bHostAck = TRUE;
-    }
-    if (virtqueue_get_buf(devCtx->DefVirtQueue, &len))
-    {
-        bHostAck = TRUE;
-    }
-    WdfSpinLockRelease(devCtx->InfDefQueueLock);
-
-    if (bHostAck)
-    {
-        KeSetEvent(&devCtx->HostAckEvent, EVENT_INCREMENT, FALSE);
-    }
+    BalloonReapRequest(devCtx);
 
     if (devCtx->StatVirtQueue)
     {
@@ -686,6 +674,11 @@ VOID BalloonRoutine(IN PVOID pContext)
         status = KeWaitForSingleObject(&devCtx->WakeUpThread, Executive, KernelMode, FALSE, NULL);
         if (STATUS_WAIT_0 == status)
         {
+            /* The host can change the target size during the wait, so read it afterwards. */
+            while (!devCtx->bShutDown && BalloonWaitForHost(devCtx) == STATUS_TIMEOUT)
+            {
+            }
+
             if (devCtx->bShutDown)
             {
                 TraceEvents(TRACE_LEVEL_INFORMATION, DBG_PNP, "Exiting Thread!\n");
