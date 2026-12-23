@@ -12,7 +12,8 @@ ViosndCreateDevice(_In_ PDEVICE_OBJECT DeviceObject,
 VOID ViosndReferenceDevice(_Inout_ PVIOSND_DEVICE Device);
 VOID ViosndDereferenceDevice(_Inout_ PVIOSND_DEVICE Device);
 VOID ViosndStopTransport(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRemoved);
-VOID ViosndDestroyDevice(_In_opt_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRemoved = FALSE);
+// FALSE keeps the context attached until REMOVE_DEVICE can finish DMA cleanup.
+BOOLEAN ViosndDestroyDevice(_In_opt_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRemoved = FALSE);
 
 NTSTATUS
 ViosndInitializeDevice(_Inout_ PVIOSND_DEVICE Device);

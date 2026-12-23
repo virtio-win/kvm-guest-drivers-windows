@@ -10,9 +10,10 @@ static NTSTATUS ViosndDispatchPnp(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP
     if (minor == IRP_MN_STOP_DEVICE || minor == IRP_MN_SURPRISE_REMOVAL || minor == IRP_MN_REMOVE_DEVICE)
     {
         PVIOSND_DEVICE_EXTENSION extension = (PVIOSND_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
-        PVIOSND_DEVICE device = extension->Device;
-        extension->Device = NULL;
-        ViosndDestroyDevice(device, minor == IRP_MN_SURPRISE_REMOVAL);
+        if (ViosndDestroyDevice(extension->Device, minor == IRP_MN_SURPRISE_REMOVAL))
+        {
+            extension->Device = NULL;
+        }
     }
     return PcDispatchIrp(DeviceObject, Irp);
 }

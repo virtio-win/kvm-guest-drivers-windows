@@ -61,6 +61,8 @@ struct _VIOSND_DEVICE
     VirtIODevice Vdev;
     BOOLEAN VirtioInitialized;
     struct virtqueue *Queues[VIRTIO_SND_VQ_MAX];
+    KSPIN_LOCK NotifyLock;
+    KEVENT SurpriseRemoval;
     KMUTEX ControlQueueMutex;
     KMUTEX TxQueueMutex;
     KMUTEX RxQueueMutex;
@@ -437,13 +439,27 @@ static VOID ViosndFreeControlBuffer(_Inout_ PVIOSND_DEVICE Device, _In_opt_ PVOI
 
 static NTSTATUS ViosndInitializeEventQueue(_Inout_ PVIOSND_DEVICE Device);
 
-static VOID ViosndKickPcmQueue(_Inout_ struct virtqueue *Queue)
+// Serialize the last queue doorbell with surprise removal. The worker cannot
+// take Streams.Mutex because the PnP path holds it while joining the worker.
+static VOID ViosndKickQueue(_Inout_ PVIOSND_DEVICE Device, _In_ ULONG Index, _In_ BOOLEAN Force)
 {
 #if defined(_ARM64_) || defined(ARM64)
-    virtqueue_kick_always(Queue);
-#else
-    virtqueue_kick(Queue);
+    Force = Force || Index == VIRTIO_SND_VQ_TX || Index == VIRTIO_SND_VQ_RX;
 #endif
+    KIRQL irql;
+    KeAcquireSpinLock(&Device->NotifyLock, &irql);
+    if (!KeReadStateEvent(&Device->SurpriseRemoval))
+    {
+        if (Force)
+        {
+            virtqueue_kick_always(Device->Queues[Index]);
+        }
+        else
+        {
+            virtqueue_kick(Device->Queues[Index]);
+        }
+    }
+    KeReleaseSpinLock(&Device->NotifyLock, irql);
 }
 
 static VOID ViosndPublishDmaWrites()
@@ -473,19 +489,11 @@ static NTSTATUS ViosndAcquireTxQueue(_Inout_ PVIOSND_DEVICE Device, _In_z_ PCSTR
 
 VOID ViosndNotifyPcm(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLEAN Capture, _In_ BOOLEAN Force)
 {
-    struct virtqueue *queue = Device->Queues[Capture ? VIRTIO_SND_VQ_RX : VIRTIO_SND_VQ_TX];
     PKMUTEX mutex = Capture ? &Device->RxQueueMutex : &Device->TxQueueMutex;
 
     KeWaitForSingleObject(mutex, Executive, KernelMode, FALSE, NULL);
     ViosndPublishDmaWrites();
-    if (Force)
-    {
-        virtqueue_kick_always(queue);
-    }
-    else
-    {
-        ViosndKickPcmQueue(queue);
-    }
+    ViosndKickQueue(Device, Capture ? VIRTIO_SND_VQ_RX : VIRTIO_SND_VQ_TX, Force);
     KeReleaseMutex(mutex, FALSE);
 }
 
@@ -772,7 +780,7 @@ static NTSTATUS ViosndInitializeEventQueue(_Inout_ PVIOSND_DEVICE Device)
 
     if (NT_SUCCESS(status))
     {
-        virtqueue_kick(Device->Queues[VIRTIO_SND_VQ_EVENT]);
+        ViosndKickQueue(Device, VIRTIO_SND_VQ_EVENT, FALSE);
     }
 
     KeReleaseMutex(&Device->EventQueueMutex, FALSE);
@@ -849,7 +857,7 @@ VOID ViosndPollEvents(_Inout_ PVIOSND_DEVICE Device)
 
         if (NT_SUCCESS(ViosndPostEventBufferLocked(Device, buffer)))
         {
-            virtqueue_kick(Device->Queues[VIRTIO_SND_VQ_EVENT]);
+            ViosndKickQueue(Device, VIRTIO_SND_VQ_EVENT, FALSE);
         }
     }
 
@@ -885,7 +893,6 @@ _Success_(return >= 0) static NTSTATUS ViosndControlCommand(_Inout_ PVIOSND_DEVI
     PVOID used;
     int result;
     BOOLEAN lockHeld = FALSE;
-    BOOLEAN queued = FALSE;
     NTSTATUS status = STATUS_SUCCESS;
 
     if (Device->Queues[VIRTIO_SND_VQ_CONTROL] == NULL)
@@ -921,6 +928,12 @@ _Success_(return >= 0) static NTSTATUS ViosndControlCommand(_Inout_ PVIOSND_DEVI
     KeWaitForSingleObject(&Device->ControlQueueMutex, Executive, KernelMode, FALSE, NULL);
     lockHeld = TRUE;
 
+    if (KeReadStateEvent(&Device->SurpriseRemoval))
+    {
+        status = STATUS_DEVICE_REMOVED;
+        goto Exit;
+    }
+
     // A late START may have succeeded. Keep the request and its DMA buffers
     // until reset, and never issue another command against an unknown state.
     if (Device->PendingControl != NULL)
@@ -935,11 +948,10 @@ _Success_(return >= 0) static NTSTATUS ViosndControlCommand(_Inout_ PVIOSND_DEVI
         status = STATUS_DEVICE_BUSY;
         goto Exit;
     }
-    queued = TRUE;
 
     started = KeQueryInterruptTimePrecise(&qpc);
     ViosndPublishDmaWrites();
-    virtqueue_kick_always(Device->Queues[VIRTIO_SND_VQ_CONTROL]);
+    ViosndKickQueue(Device, VIRTIO_SND_VQ_CONTROL, TRUE);
 
     do
     {
@@ -981,30 +993,39 @@ _Success_(return >= 0) static NTSTATUS ViosndControlCommand(_Inout_ PVIOSND_DEVI
         }
         if (elapsedUs >= nextNotifyUs)
         {
-            virtqueue_kick_always(Device->Queues[VIRTIO_SND_VQ_CONTROL]);
+            ViosndKickQueue(Device, VIRTIO_SND_VQ_CONTROL, TRUE);
             nextNotifyUs = elapsedUs + VIOSND_CONTROL_RENOTIFY_US;
         }
         LARGE_INTEGER interval;
         interval.QuadPart = -(10LL * VIOSND_CONTROL_POLL_DELAY_US);
-        KeDelayExecutionThread(KernelMode, FALSE, &interval);
+        if (KeWaitForSingleObject(&Device->SurpriseRemoval, Executive, KernelMode, FALSE, &interval) == STATUS_SUCCESS)
+        {
+            status = STATUS_DEVICE_REMOVED;
+            break;
+        }
     } while (TRUE);
 
-    VIOSND_LOG(DPFLTR_IHVDRIVER_ID,
-               DPFLTR_ERROR_LEVEL,
-               "viosnd: control command timeout code=0x%x request=%u response=%u elapsedUs=%u\n",
-               ((const VIRTIO_SND_HDR *)Request)->code,
-               RequestLength,
-               ResponseLength,
-               elapsedUs);
+    if (status != STATUS_DEVICE_REMOVED)
+    {
+        VIOSND_LOG(DPFLTR_IHVDRIVER_ID,
+                   DPFLTR_ERROR_LEVEL,
+                   "viosnd: control command timeout code=0x%x request=%u response=%u elapsedUs=%u\n",
+                   ((const VIRTIO_SND_HDR *)Request)->code,
+                   RequestLength,
+                   ResponseLength,
+                   elapsedUs);
+        status = STATUS_IO_TIMEOUT;
+    }
+    // Cancelling the wait does not return the descriptor to the driver.
     Device->PendingControl = message;
-    status = STATUS_IO_TIMEOUT;
+    message = NULL;
 
 Exit:
     if (lockHeld)
     {
         KeReleaseMutex(&Device->ControlQueueMutex, FALSE);
     }
-    if (message != NULL && (!queued || status != STATUS_IO_TIMEOUT))
+    if (message != NULL)
     {
         ViosndFreeControlMessage(Device, message);
     }
@@ -1120,6 +1141,8 @@ ViosndCreateDevice(_In_ PDEVICE_OBJECT DeviceObject,
     device->References = 1;
     KeInitializeMutex(&device->Streams.Mutex, 0);
     KeInitializeSpinLock(&device->DmaLock);
+    KeInitializeSpinLock(&device->NotifyLock);
+    KeInitializeEvent(&device->SurpriseRemoval, NotificationEvent, FALSE);
     KeInitializeMutex(&device->ControlQueueMutex, 0);
     KeInitializeMutex(&device->TxQueueMutex, 0);
     KeInitializeMutex(&device->RxQueueMutex, 0);
@@ -1188,10 +1211,31 @@ VOID ViosndStopTransport(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRem
     if (Device->VirtioInitialized)
     {
         VirtIOSystemOps offlineOps;
-        if (SurpriseRemoved)
+        if (KeReadStateEvent(&Device->SurpriseRemoval))
         {
+            if (!Device->Streams.Removed)
+            {
+                // A stream error raced PnP. Leave reset and DMA cleanup to PnP.
+                return;
+            }
+            if (SurpriseRemoved)
+            {
+                // A logical surprise removal can leave the device bus-mastering.
+                // Probe PCI configuration through the bus before touching a BAR.
+                USHORT vendor;
+                if (ViosndReadPciConfig(Device, 0, &vendor, sizeof(vendor)) != 0)
+                {
+                    // Unknown presence. Keep DMA until the bus has processed
+                    // SURPRISE_REMOVAL and PnP sends REMOVE_DEVICE.
+                    return;
+                }
+                if (vendor == Device->PciHeader.VendorID)
+                {
+                    virtio_device_reset(&Device->Vdev);
+                }
+            }
             // Queue deletion normally writes the queue selector and legacy PFN.
-            // The BARs are no longer accessible after surprise removal.
+            // Suppress these writes even if the device was present at reset.
             offlineOps = ViosndSystemOps;
             offlineOps.vdev_write_word = [](ULONG_PTR, u16) {};
             offlineOps.vdev_write_dword = [](ULONG_PTR, u32) {};
@@ -1235,13 +1279,21 @@ VOID ViosndStopTransport(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRem
     Device->EventBufferCount = 0;
 }
 
-VOID ViosndDestroyDevice(_In_opt_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRemoved)
+BOOLEAN ViosndDestroyDevice(_In_opt_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRemoved)
 {
     if (Device == NULL)
     {
-        return;
+        return TRUE;
     }
 
+    if (SurpriseRemoved)
+    {
+        // A control wait may hold Streams.Mutex. Wake it before waiting for the mutex.
+        KIRQL irql;
+        KeAcquireSpinLock(&Device->NotifyLock, &irql);
+        KeSetEvent(&Device->SurpriseRemoval, IO_NO_INCREMENT, FALSE);
+        KeReleaseSpinLock(&Device->NotifyLock, irql);
+    }
     KeWaitForSingleObject(&Device->Streams.Mutex, Executive, KernelMode, FALSE, NULL);
     Device->Streams.Removed = TRUE;
     ViosndStopTransport(Device, SurpriseRemoved);
@@ -1252,7 +1304,13 @@ VOID ViosndDestroyDevice(_In_opt_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRe
         if (Device->Bars[i].BaseVA != NULL)
         {
             MmUnmapIoSpace(Device->Bars[i].BaseVA, Device->Bars[i].Length);
+            Device->Bars[i].BaseVA = NULL;
         }
+    }
+
+    if (Device->VirtioInitialized)
+    {
+        return FALSE;
     }
 
     while (Device->DmaBlocks.Next != NULL)
@@ -1288,11 +1346,16 @@ VOID ViosndDestroyDevice(_In_opt_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRe
 
     // PortCls may still hold miniports. Keep the stopped context, but no hardware resources.
     ViosndDereferenceDevice(Device);
+    return TRUE;
 }
 
 NTSTATUS
 ViosndInitializeDevice(_Inout_ PVIOSND_DEVICE Device)
 {
+    if (KeReadStateEvent(&Device->SurpriseRemoval))
+    {
+        return STATUS_DEVICE_REMOVED;
+    }
     if (Device->VirtioInitialized)
     {
         return STATUS_SUCCESS;
@@ -1558,7 +1621,7 @@ ViosndWritePcm(_Inout_ PVIOSND_DEVICE Device,
     }
     else
     {
-        ViosndKickPcmQueue(Device->Queues[VIRTIO_SND_VQ_TX]);
+        ViosndKickQueue(Device, VIRTIO_SND_VQ_TX, FALSE);
         result = ViosndWaitForUsedBuffer(Device->Queues[VIRTIO_SND_VQ_TX], request, NULL);
         if (NT_SUCCESS(result))
         {
@@ -2044,7 +2107,7 @@ ViosndReadPcm(_Inout_ PVIOSND_DEVICE Device,
     }
     else
     {
-        ViosndKickPcmQueue(Device->Queues[VIRTIO_SND_VQ_RX]);
+        ViosndKickQueue(Device, VIRTIO_SND_VQ_RX, FALSE);
         result = ViosndWaitForUsedBuffer(Device->Queues[VIRTIO_SND_VQ_RX], request, &usedLength);
         if (NT_SUCCESS(result))
         {
