@@ -1304,6 +1304,13 @@ static NTSTATUS PathWalkthough(VIRTFS *VirtFs, CHAR *FullPath, CHAR **FileName, 
     {
         *Separator = '\0';
 
+        // Repeated separators are equivalent to a single one.
+        if (**FileName == '\0')
+        {
+            *FileName = Separator + 1;
+            continue;
+        }
+
         Status = VirtFs->NameAwareRequest(*Parent, *FileName, &VIRTFS::SubmitLookupRequest, &LookupOut);
         if (!NT_SUCCESS(Status))
         {
@@ -1362,7 +1369,11 @@ static NTSTATUS VirtFsLookupFileName(VIRTFS *VirtFs, PWSTR FileName, FUSE_LOOKUP
     Status = PathWalkthough(VirtFs, conv.FullPath(), &filename, &parent);
     if (NT_SUCCESS(Status))
     {
-        Status = VirtFs->NameAwareRequest(parent, filename, &VIRTFS::SubmitLookupRequest, LookupOut);
+        // A trailing separator leaves an empty last component, which refers to
+        // the parent directory itself.
+        const char *name = (*filename != '\0') ? filename : ".";
+
+        Status = VirtFs->NameAwareRequest(parent, name, &VIRTFS::SubmitLookupRequest, LookupOut);
     }
 
     return Status;
