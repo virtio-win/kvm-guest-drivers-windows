@@ -557,9 +557,8 @@ _Requires_lock_not_held_(pSocket->StateLock) static VOID VIOSockRxPktHandleConne
                     }
                     else
                     {
-                        // A transport reset raced the connect: VIOSockConnectedAdd
-                        // refused and rolled the state to CLOSE; fall to the failure
-                        // path below to fail the connect with WSAECONNRESET.
+                        // The close or a transport reset raced the connect: the socket is
+                        // in CLOSE already, never resurrect it; the failure path resets the peer.
                         status = STATUS_CONNECTION_RESET;
                     }
                     WdfSpinLockRelease(pSocket->StateLock);

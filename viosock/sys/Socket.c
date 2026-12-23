@@ -469,19 +469,62 @@ _Requires_lock_not_held_(pContext->ConnectedLock) PSOCKET_CONTEXT VIOSockConnect
     return pSocket;
 }
 
+_Requires_lock_held_(pSocket->StateLock) static BOOLEAN VIOSockStateTransitionValid(IN PSOCKET_CONTEXT pSocket,
+                                                                                    IN VIOSOCK_STATE PrevState,
+                                                                                    IN VIOSOCK_STATE NewState)
+{
+    if (PrevState == NewState)
+    {
+        return TRUE;
+    }
+
+    switch (NewState)
+    {
+        case VIOSOCK_STATE_CLOSE:
+            return TRUE;
+
+        case VIOSOCK_STATE_CONNECTING:
+        case VIOSOCK_STATE_LISTEN:
+            // The cleanup sets SOCK_CLEANUP before it takes this lock to close the socket
+            return PrevState == VIOSOCK_STATE_CLOSE && !VIOSockIsFlag(pSocket, SOCK_CLEANUP);
+
+        case VIOSOCK_STATE_CONNECTED:
+            return PrevState == VIOSOCK_STATE_CONNECTING;
+
+        case VIOSOCK_STATE_CLOSING:
+            return PrevState == VIOSOCK_STATE_CONNECTED;
+
+        default:
+            return FALSE;
+    }
+}
+
+// A refused transition leaves the state as is: the caller acted on a stale state read and lost a race
 _Requires_lock_held_(pSocket->StateLock) VIOSOCK_STATE VIOSockStateSet(IN PSOCKET_CONTEXT pSocket,
                                                                        IN VIOSOCK_STATE NewState)
 {
-    VIOSOCK_STATE PrevState;
+    VIOSOCK_STATE PrevState = VIOSockStateGet(pSocket);
+
+    if (!VIOSockStateTransitionValid(pSocket, PrevState, NewState))
+    {
+        TraceEvents(TRACE_LEVEL_WARNING,
+                    DBG_SOCKET,
+                    "Socket %d, %!State! --> %!State! refused\n",
+                    pSocket->SocketId,
+                    PrevState,
+                    NewState);
+        return PrevState;
+    }
 
     TraceEvents(TRACE_LEVEL_INFORMATION,
                 DBG_SOCKET,
                 "Socket %d, %!State! --> %!State!\n",
                 pSocket->SocketId,
-                pSocket->State,
+                PrevState,
                 NewState);
 
-    PrevState = InterlockedExchange((PLONG)&pSocket->State, NewState);
+    // Full barrier for lock-free readers: fields set before the transition are visible with the new state
+    InterlockedExchange((PLONG)&pSocket->State, NewState);
 
     // Keep the connected list in sync with the socket state: a socket is a member
     // iff its state is CONNECTED. It is added on entry to CONNECTED and removed as
@@ -497,8 +540,6 @@ _Requires_lock_held_(pSocket->StateLock) VIOSOCK_STATE VIOSockStateSet(IN PSOCKE
         switch (NewState)
         {
             case VIOSOCK_STATE_CONNECTED:
-                ASSERT(PrevState == VIOSOCK_STATE_CONNECTING || PrevState == VIOSOCK_STATE_CLOSE ||
-                       PrevState == VIOSOCK_STATE_ACCEPTING);
                 if (!NT_SUCCESS(VIOSockConnectedAdd(pSocket)))
                 {
                     // Add refused (a transport reset raced this connect/accept, or
@@ -724,6 +765,9 @@ static PSOCKET_CONTEXT VIOSockAcceptCreateChild(IN PSOCKET_CONTEXT pListenSocket
         return NULL;
     }
 
+    // CONNECTING without SOCK_CONNECT until the RESPONSE is sent. Without a file it cannot
+    // connect() again, so a child reset to CLOSE never comes back
+    pChild->State = VIOSOCK_STATE_CONNECTING;
     pChild->src_port = pListenSocket->src_port;
     pChild->dst_cid = (ULONG32)pPkt->src_cid;
     pChild->dst_port = pPkt->src_port;
@@ -751,10 +795,16 @@ static PSOCKET_CONTEXT VIOSockAcceptCreateChild(IN PSOCKET_CONTEXT pListenSocket
 }
 
 // From CONNECTED on the Rx path finds the child, so the peer may send data before the accept
-static BOOLEAN VIOSockAcceptEstablish(IN PSOCKET_CONTEXT pChild)
+_Requires_lock_not_held_(pChild->StateLock) static BOOLEAN VIOSockAcceptEstablish(IN PSOCKET_CONTEXT pChild)
 {
-    VIOSockStateSetLocked(pChild, VIOSOCK_STATE_CONNECTED);
-    if (VIOSockStateGet(pChild) != VIOSOCK_STATE_CONNECTED)
+    BOOLEAN bConnected;
+
+    WdfSpinLockAcquire(pChild->StateLock);
+    VIOSockStateSet(pChild, VIOSOCK_STATE_CONNECTED);
+    bConnected = (VIOSockStateGet(pChild) == VIOSOCK_STATE_CONNECTED);
+    WdfSpinLockRelease(pChild->StateLock);
+
+    if (!bConnected)
     {
         return FALSE; // a transport reset raced the connection
     }
@@ -816,13 +866,10 @@ _Requires_lock_not_held_(pListenSocket->RxLock) VOID VIOSockAcceptRequest(IN PSO
         TraceEvents(TRACE_LEVEL_WARNING, DBG_SOCKET, "Accept list is full\n");
     }
 
-    if (pChild)
+    // A conditional-accept child stays CONNECTING until the app accepts it
+    if (pChild && !VIOSockIsFlag(pChild, SOCK_CONDITIONAL_ACCEPT))
     {
-        if (VIOSockIsFlag(pChild, SOCK_CONDITIONAL_ACCEPT))
-        {
-            VIOSockStateSetLocked(pChild, VIOSOCK_STATE_ACCEPTING);
-        }
-        else if (!VIOSockAcceptEstablish(pChild))
+        if (!VIOSockAcceptEstablish(pChild))
         {
             VIOSockAcceptDrop(pChild);
             pChild = NULL;
@@ -869,13 +916,13 @@ _Requires_lock_not_held_(pListenSocket->RxLock) VOID VIOSockAcceptReset(IN PSOCK
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_SOCKET, "--> %s\n", __FUNCTION__);
 
-    // A CONNECTED child is found through ConnectedList, so only an ACCEPTING one gets here
+    // A CONNECTED child is found through ConnectedList, so only a CONNECTING one gets here
     WdfSpinLockAcquire(pListenSocket->RxLock);
     for (pEntry = pListenSocket->AcceptList.Flink; pEntry != &pListenSocket->AcceptList; pEntry = pEntry->Flink)
     {
         PSOCKET_CONTEXT pCurrent = CONTAINING_RECORD(pEntry, SOCKET_CONTEXT, AcceptLink);
 
-        if (VIOSockStateGet(pCurrent) == VIOSOCK_STATE_ACCEPTING && pCurrent->dst_cid == pPkt->src_cid &&
+        if (VIOSockStateGet(pCurrent) == VIOSOCK_STATE_CONNECTING && pCurrent->dst_cid == pPkt->src_cid &&
             pCurrent->dst_port == pPkt->src_port)
         {
             VIOSockAcceptUnlink(pListenSocket, pCurrent);
@@ -952,7 +999,7 @@ static NTSTATUS VIOSockAccept(IN PSOCKET_CONTEXT pListenSocket, IN ULONG32 Seque
     }
 
     // A transport reset took the connection before the peer got a response: the lib waits for the next one
-    if (VIOSockStateGet(pChild) == VIOSOCK_STATE_ACCEPTING && !VIOSockAcceptEstablish(pChild))
+    if (VIOSockStateGet(pChild) == VIOSOCK_STATE_CONNECTING && !VIOSockAcceptEstablish(pChild))
     {
         VIOSockAcceptDrop(pChild);
         return STATUS_CONNECTION_ABORTED;
@@ -972,18 +1019,71 @@ static NTSTATUS VIOSockAccept(IN PSOCKET_CONTEXT pListenSocket, IN ULONG32 Seque
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS VIOSockListenSocketInit(IN PSOCKET_CONTEXT pListenSocket, IN int Backlog)
+// The state check, the accept fields and LISTEN change at once: of concurrent listens one sets the
+// socket up, the others only update the backlog, and the Rx path never sees a half-set listener
+_Requires_lock_not_held_(pListenSocket->StateLock) static NTSTATUS VIOSockListenClaim(IN PSOCKET_CONTEXT pListenSocket,
+                                                                                      IN int Backlog,
+                                                                                      IN WDFQUEUE AcceptQueue)
+{
+    VIOSOCK_STATE State;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    WdfSpinLockAcquire(pListenSocket->StateLock);
+
+    State = VIOSockStateGet(pListenSocket);
+    if (State == VIOSOCK_STATE_LISTEN)
+    {
+        pListenSocket->Backlog = Backlog;
+    }
+    else if (State != VIOSOCK_STATE_CLOSE)
+    {
+        status = STATUS_CONNECTION_ACTIVE;
+    }
+    else if (VIOSockIsFlag(pListenSocket, SOCK_CLEANUP)) // set before the cleanup takes this lock
+    {
+        status = STATUS_INVALID_HANDLE;
+    }
+    else
+    {
+        pListenSocket->Backlog = Backlog;
+        InitializeListHead(&pListenSocket->AcceptList);
+        pListenSocket->AcceptCount = 0;
+        pListenSocket->AcceptReady = 0;
+        pListenSocket->AcceptMatchInProgress = 0;
+        pListenSocket->AcceptQueue = AcceptQueue;
+        AcceptQueue = WDF_NO_HANDLE;
+
+        VIOSockStateSet(pListenSocket, VIOSOCK_STATE_LISTEN);
+    }
+
+    WdfSpinLockRelease(pListenSocket->StateLock);
+
+    if (AcceptQueue != WDF_NO_HANDLE) // the claim consumes the queue: one the socket did not take is dropped here
+    {
+        WdfObjectDelete(AcceptQueue);
+    }
+
+    if (!NT_SUCCESS(status))
+    {
+        TraceEvents(TRACE_LEVEL_WARNING,
+                    DBG_SOCKET,
+                    "Socket %d, listen in state %!State!: 0x%x\n",
+                    pListenSocket->SocketId,
+                    State,
+                    status);
+    }
+
+    return status;
+}
+
+_Requires_lock_not_held_(pListenSocket->StateLock) static NTSTATUS VIOSockListenSocketInit(IN PSOCKET_CONTEXT pListenSocket,
+                                                                                           IN int Backlog)
 {
     WDFDEVICE hDevice = pListenSocket->Device;
     WDF_IO_QUEUE_CONFIG queueConfig;
     WDF_OBJECT_ATTRIBUTES queueAttributes;
+    WDFQUEUE AcceptQueue;
     NTSTATUS status;
-
-    pListenSocket->Backlog = Backlog;
-    InitializeListHead(&pListenSocket->AcceptList);
-    pListenSocket->AcceptCount = 0;
-    pListenSocket->AcceptReady = 0;
-    pListenSocket->AcceptMatchInProgress = 0;
 
     WDF_IO_QUEUE_CONFIG_INIT(&queueConfig, WdfIoQueueDispatchManual);
 
@@ -995,7 +1095,7 @@ static NTSTATUS VIOSockListenSocketInit(IN PSOCKET_CONTEXT pListenSocket, IN int
     queueAttributes.ParentObject = pListenSocket->ThisSocket;
 
     __analysis_assume(queueConfig.EvtIoStop != 0);
-    status = WdfIoQueueCreate(hDevice, &queueConfig, &queueAttributes, &pListenSocket->AcceptQueue);
+    status = WdfIoQueueCreate(hDevice, &queueConfig, &queueAttributes, &AcceptQueue);
     __analysis_assume(queueConfig.EvtIoStop == 0);
 
     if (!NT_SUCCESS(status))
@@ -1004,9 +1104,8 @@ static NTSTATUS VIOSockListenSocketInit(IN PSOCKET_CONTEXT pListenSocket, IN int
         return status;
     }
 
-    VIOSockStateSet(pListenSocket, VIOSOCK_STATE_LISTEN);
-
-    return STATUS_SUCCESS;
+    // The queue is made before the lock (PASSIVE only) and dropped if a concurrent listen won
+    return VIOSockListenClaim(pListenSocket, Backlog, AcceptQueue);
 }
 
 static __inline BOOLEAN VIOSockAcceptDequeueAlreadyActive(IN PSOCKET_CONTEXT pListenSocket)
@@ -1697,7 +1796,8 @@ _IRQL_requires_max_(DISPATCH_LEVEL) static VOID VIOSockSocketAbort(IN PSOCKET_CO
     VIOSockSetFlag(pSocket, SOCK_CLEANUP);
     VIOSockBoundRemove(pSocket);
 
-    if (VIOSockStateGet(pSocket) == VIOSOCK_STATE_CONNECTED || VIOSockStateGet(pSocket) == VIOSOCK_STATE_ACCEPTING)
+    // Only children get here: a CONNECTING one has not sent the RESPONSE yet
+    if (VIOSockStateGet(pSocket) == VIOSOCK_STATE_CONNECTED || VIOSockStateGet(pSocket) == VIOSOCK_STATE_CONNECTING)
     {
         VIOSockSendReset(pSocket, FALSE);
     }
@@ -1782,6 +1882,83 @@ static NTSTATUS VIOSockBind(IN WDFREQUEST Request)
     return status;
 }
 
+// The state check, the connection fields and CONNECTING change at once: a concurrent
+// connect writes nothing, and Rx or a transport reset never see a half-set CONNECTING socket
+_Requires_lock_not_held_(pSocket->StateLock) static NTSTATUS VIOSockConnectClaim(IN PSOCKET_CONTEXT pSocket,
+                                                                                 IN PDEVICE_CONTEXT pContext,
+                                                                                 IN PSOCKADDR_VM pAddr)
+{
+    VIOSOCK_STATE State;
+    NTSTATUS status;
+
+    WdfSpinLockAcquire(pSocket->StateLock);
+
+    State = VIOSockStateGet(pSocket);
+    switch (State)
+    {
+        case VIOSOCK_STATE_CONNECTING:
+            status = STATUS_CONNECTION_ESTABLISHING;
+            break;
+        case VIOSOCK_STATE_CONNECTED:
+        case VIOSOCK_STATE_CLOSING:
+            status = STATUS_CONNECTION_ACTIVE;
+            break;
+        case VIOSOCK_STATE_LISTEN:
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        default:
+            // The cleanup sets the flag before it takes this lock
+            status = VIOSockIsFlag(pSocket, SOCK_CLEANUP) ? STATUS_INVALID_HANDLE : STATUS_SUCCESS;
+    }
+
+    if (NT_SUCCESS(status))
+    {
+        VIOSockEventClearBit(pSocket, FD_CONNECT_BIT);
+
+        // A new peer: getpeername fails until this connect succeeds
+        VIOSockResetFlag(pSocket, SOCK_PEER_KNOWN);
+
+        // Local dst stored as VMADDR_CID_LOCAL: survives Config.guest_cid mutation on migration.
+        pSocket->dst_cid = VIOSockIsLocalCid(pAddr->svm_cid, pContext->Config.guest_cid) ? VMADDR_CID_LOCAL
+                                                                                         : pAddr->svm_cid;
+        pSocket->dst_port = pAddr->svm_port;
+
+        if (VIOSockIsLocalCid(pSocket->dst_cid, pContext->Config.guest_cid))
+        {
+            TraceEvents(TRACE_LEVEL_VERBOSE, DBG_SOCKET, "Connect to local socket (loopback)\n");
+            VIOSockSetFlag(pSocket, SOCK_LOOPBACK);
+        }
+        else
+        {
+            VIOSockResetFlag(pSocket, SOCK_LOOPBACK);
+        }
+
+        // Mark this as an outbound socket: FD_CONNECT applies only to a socket that
+        // issued connect(), never to an accepted one.
+        VIOSockSetFlag(pSocket, SOCK_CONNECT);
+
+        // Capture the reset generation this connect rides; VIOSockConnectedAdd fails
+        // the connect later if a transport reset bumped the generation meanwhile.
+        pSocket->ConnectGeneration = pContext->ResetGeneration;
+
+        VIOSockStateSet(pSocket, VIOSOCK_STATE_CONNECTING);
+    }
+
+    WdfSpinLockRelease(pSocket->StateLock);
+
+    if (!NT_SUCCESS(status))
+    {
+        TraceEvents(TRACE_LEVEL_WARNING,
+                    DBG_SOCKET,
+                    "Socket %d, connect in state %!State!: 0x%x\n",
+                    pSocket->SocketId,
+                    State,
+                    status);
+    }
+
+    return status;
+}
+
 static NTSTATUS VIOSockConnect(IN WDFREQUEST Request)
 {
     PSOCKET_CONTEXT pSocket = GetSocketContextFromRequest(Request);
@@ -1814,28 +1991,7 @@ static NTSTATUS VIOSockConnect(IN WDFREQUEST Request)
         return STATUS_INVALID_ADDRESS_COMPONENT;
     }
 
-    switch (VIOSockStateGet(pSocket))
-    {
-        case VIOSOCK_STATE_CONNECTING:
-            status = STATUS_CONNECTION_ESTABLISHING;
-            break;
-        case VIOSOCK_STATE_CONNECTED:
-        case VIOSOCK_STATE_CLOSING:
-            status = STATUS_CONNECTION_ACTIVE;
-            break;
-        case VIOSOCK_STATE_LISTEN:
-            status = STATUS_INVALID_PARAMETER;
-            break;
-        default:
-            status = STATUS_SUCCESS;
-    }
-
-    if (!NT_SUCCESS(status))
-    {
-        TraceEvents(TRACE_LEVEL_WARNING, DBG_SOCKET, "Invalid socket state: %u\n", pSocket->State);
-        return status;
-    }
-
+    // Only a CLOSE socket can be unbound, the state is checked under the lock below
     if (!VIOSockIsBound(pSocket))
     {
         // autobind
@@ -1852,26 +2008,11 @@ static NTSTATUS VIOSockConnect(IN WDFREQUEST Request)
         }
     }
 
-    VIOSockEventClearBitLocked(pSocket, FD_CONNECT_BIT);
-
-    // A new peer: getpeername fails until this connect succeeds
-    VIOSockResetFlag(pSocket, SOCK_PEER_KNOWN);
-
-    // Local dst stored as VMADDR_CID_LOCAL: survives Config.guest_cid mutation on migration.
-    pSocket->dst_cid = VIOSockIsLocalCid(pAddr->svm_cid, pContext->Config.guest_cid) ? VMADDR_CID_LOCAL
-                                                                                     : pAddr->svm_cid;
-    pSocket->dst_port = pAddr->svm_port;
-
-    // Mark this as an outbound socket: FD_CONNECT applies only to a socket that
-    // issued connect(), never to an accepted one.
-    VIOSockSetFlag(pSocket, SOCK_CONNECT);
-
-    // Capture the reset generation this connect rides; VIOSockConnectedAdd fails
-    // the connect later if a transport reset bumped the generation meanwhile.
-    pSocket->ConnectGeneration = pContext->ResetGeneration;
-
-    // no lock required
-    VIOSockStateSet(pSocket, VIOSOCK_STATE_CONNECTING);
+    status = VIOSockConnectClaim(pSocket, pContext, pAddr);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
 
     if (!VIOSockIsNonBlocking(pSocket))
     {
@@ -1881,27 +2022,16 @@ static NTSTATUS VIOSockConnect(IN WDFREQUEST Request)
                                                VIOSockTimerTimeoutToDeadline(pSocket->ConnectTimeout));
         if (!NT_SUCCESS(status))
         {
-            VIOSockStateSet(pSocket, VIOSOCK_STATE_CLOSE);
+            VIOSockStateSetLocked(pSocket, VIOSOCK_STATE_CLOSE);
             return status;
         }
-    }
-
-    if (VIOSockIsLocalCid(pSocket->dst_cid, pContext->Config.guest_cid))
-    {
-        TraceEvents(TRACE_LEVEL_VERBOSE, DBG_SOCKET, "Connect to local socket (loopback)\n");
-        VIOSockSetFlag(pSocket, SOCK_LOOPBACK);
-    }
-    else
-    {
-        VIOSockResetFlag(pSocket, SOCK_LOOPBACK);
     }
 
     status = VIOSockSendConnect(pSocket);
 
     if (!NT_SUCCESS(status))
     {
-        // no lock required
-        VIOSockStateSet(pSocket, VIOSOCK_STATE_CLOSE);
+        VIOSockStateSetLocked(pSocket, VIOSOCK_STATE_CLOSE);
         if (!VIOSockIsNonBlocking(pSocket))
         {
             if (!NT_SUCCESS(VIOSockPendedRequestGetLocked(pSocket, &Request)))
@@ -2098,21 +2228,20 @@ static NTSTATUS VIOSockListen(IN WDFREQUEST Request)
         Backlog = min(max(*pBacklog, 1), VIOSOCK_BACKLOG_MAX);
     }
 
-    switch (VIOSockStateGet(pSocket))
+    // A listening socket only gets the new backlog
+    if (VIOSockStateGet(pSocket) == VIOSOCK_STATE_LISTEN)
     {
-        case VIOSOCK_STATE_CLOSE:
-            status = VIOSockIsBound(pSocket) ? VIOSockListenSocketInit(pSocket, Backlog) : STATUS_INVALID_PARAMETER;
-            break;
-        case VIOSOCK_STATE_LISTEN:
-            pSocket->Backlog = Backlog;
-            status = STATUS_SUCCESS;
-            break;
-        default:
-            status = STATUS_CONNECTION_ACTIVE;
-            break;
+        pSocket->Backlog = Backlog;
+        return STATUS_SUCCESS;
     }
 
-    return status;
+    // Only a CLOSE socket can be unbound, the state is checked under the lock in the init
+    if (!VIOSockIsBound(pSocket))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    return VIOSockListenSocketInit(pSocket, Backlog);
 }
 
 PKEVENT
@@ -3531,7 +3660,7 @@ VIOSockGetRequestSocket(IN WDFREQUEST Request, IN ULONGLONG uSocket, OUT PSOCKET
 
 // Drop a listener's stale wire pends on a transport reset (OP_REQUEST predates
 // it). Loopback pends and post-reset wire pends (current generation) survive.
-// CONNECTED children are reset through ConnectedList and stay queued; ACCEPTING ones go
+// CONNECTED children are reset through ConnectedList and stay queued; CONNECTING ones go
 _Requires_lock_not_held_(pListenSocket->RxLock) static VOID VIOSockAcceptDrainWire(IN PSOCKET_CONTEXT pListenSocket)
 {
     PDEVICE_CONTEXT pContext = GetDeviceContextFromSocket(pListenSocket);
@@ -3546,7 +3675,7 @@ _Requires_lock_not_held_(pListenSocket->RxLock) static VOID VIOSockAcceptDrainWi
         PSOCKET_CONTEXT pChild = CONTAINING_RECORD(pEntry, SOCKET_CONTEXT, AcceptLink);
 
         pEntry = pEntry->Flink;
-        if (VIOSockStateGet(pChild) == VIOSOCK_STATE_ACCEPTING && !IsLoopbackSocket(pChild) &&
+        if (VIOSockStateGet(pChild) == VIOSOCK_STATE_CONNECTING && !IsLoopbackSocket(pChild) &&
             pChild->ConnectGeneration != pContext->ResetGeneration)
         {
             VIOSockAcceptUnlink(pListenSocket, pChild);

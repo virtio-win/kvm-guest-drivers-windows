@@ -219,7 +219,6 @@ typedef enum _VIOSOCK_STATE
     VIOSOCK_STATE_CONNECTED = 2,
     VIOSOCK_STATE_CLOSING = 3,
     VIOSOCK_STATE_LISTEN = 4,
-    VIOSOCK_STATE_ACCEPTING = 5, // queued child of a conditional-accept listener, no RESPONSE sent yet
 } VIOSOCK_STATE;
 
 // clang-format off
