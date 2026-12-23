@@ -155,8 +155,18 @@
     <FilesToPackage Include="@(Inf->'%(CopyOutput)')" Condition="'@(Inf)'!=''" />
   </ItemGroup>
   <ItemGroup Condition="'$(USE_BALLOON_SERVICE)'!=''">
+    <FilesToPackage Include="..\app\$(OutDir)blnsvr.exe" />
     <PackOne_Files Include="..\app\$(OutDir)blnsvr.exe" />
     <PackOne_Files Include="..\app\$(OutDir)blnsvr.pdb" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Enable INF service entries when USE_BALLOON_SERVICE is set. -->
+    <Substitution Include="%3BINX_BALLOON_SERVICE%20">
+      <ReplaceWith Condition="'$(USE_BALLOON_SERVICE)'==''">%3B</ReplaceWith>
+    </Substitution>
+    <Substitution Include="INX_BALLOON_SERVICE_COPYFILES">
+      <ReplaceWith Condition="'$(USE_BALLOON_SERVICE)'!=''">,BalloonService_CopyFiles</ReplaceWith>
+    </Substitution>
   </ItemGroup>
   <ItemGroup>
     <Inf Include="balloon.inx" />

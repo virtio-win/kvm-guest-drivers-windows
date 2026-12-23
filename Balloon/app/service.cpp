@@ -1,22 +1,18 @@
 #include "stdafx.h"
 
+// Allow for a worker that is blocked in WMI and for notification cleanup.
+#define BALLOON_WORKER_JOIN_TIMEOUT_MS 20000
+#define BALLOON_STOP_WAIT_HINT_MS      (BALLOON_WORKER_JOIN_TIMEOUT_MS + 5000)
+
 CService::CService()
 {
     m_hDevNotify = NULL;
     m_evTerminate = NULL;
-    m_bRunningService = FALSE;
+    m_Stopping = FALSE;
     m_StatusHandle = NULL;
     m_pDev = NULL;
-    m_Status = SERVICE_STOPPED;
-}
 
-CService::~CService()
-{
-    m_evTerminate = NULL;
-    m_bRunningService = FALSE;
-    m_StatusHandle = NULL;
-    m_pDev = NULL;
-    m_Status = SERVICE_STOPPED;
+    InitializeSRWLock(&m_StateLock);
 }
 
 DWORD __stdcall CService::HandlerExThunk(CService *service, DWORD ctlcode, DWORD evtype, PVOID evdata)
@@ -42,33 +38,19 @@ void __stdcall CService::ServiceMainThunk(CService *service, DWORD argc, TCHAR *
     service->ServiceMain(argc, argv);
 }
 
-BOOL CService::InitService()
-{
-    m_bRunningService = TRUE;
-    m_Status = SERVICE_RUNNING;
-    return TRUE;
-}
-
 BOOL CService::SendStatusToSCM(DWORD dwCurrentState,
                                DWORD dwWin32ExitCode,
                                DWORD dwServiceSpecificExitCode,
                                DWORD dwCheckPoint,
                                DWORD dwWaitHint)
 {
-    BOOL res;
     SERVICE_STATUS serviceStatus;
 
     serviceStatus.dwServiceType = SERVICE_WIN32_OWN_PROCESS | SERVICE_INTERACTIVE_PROCESS;
     serviceStatus.dwCurrentState = dwCurrentState;
 
-    if (dwCurrentState == SERVICE_START_PENDING)
-    {
-        serviceStatus.dwControlsAccepted = 0;
-    }
-    else
-    {
-        serviceStatus.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
-    }
+    serviceStatus.dwControlsAccepted = dwCurrentState == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+                                                                         : 0;
 
     if (dwServiceSpecificExitCode == 0)
     {
@@ -83,83 +65,122 @@ BOOL CService::SendStatusToSCM(DWORD dwCurrentState,
     serviceStatus.dwCheckPoint = dwCheckPoint;
     serviceStatus.dwWaitHint = dwWaitHint;
 
-    res = SetServiceStatus(m_StatusHandle, &serviceStatus);
-    if (!res)
-    {
-        StopService();
-    }
-
-    return res;
+    return SetServiceStatus(m_StatusHandle, &serviceStatus);
 }
 
 void CService::StopService()
 {
-    if (m_bRunningService && m_pDev)
+    AcquireSRWLockExclusive(&m_StateLock);
+    if (m_evTerminate && !m_Stopping)
     {
-        m_pDev->Stop();
-        m_bRunningService = FALSE;
-        m_Status = SERVICE_STOPPED;
+        m_Stopping = TRUE;
+        SendStatusToSCM(SERVICE_STOP_PENDING, NO_ERROR, 0, 1, BALLOON_STOP_WAIT_HINT_MS);
+        SetEvent(m_evTerminate);
     }
-    SetEvent(m_evTerminate);
+    ReleaseSRWLockExclusive(&m_StateLock);
 }
 
 void CService::terminate(DWORD error)
 {
-    UnregisterNotification(m_hDevNotify);
+    StopService();
 
-    if (m_evTerminate)
+    // PnP may still need to close a handle the worker is registering.
+    CDevice *dev = m_pDev;
+    if (dev)
     {
-        CloseHandle(m_evTerminate);
-        m_evTerminate = NULL;
+        DWORD shutdownError = dev->Shutdown();
+        if (error == NO_ERROR)
+        {
+            error = shutdownError;
+        }
     }
 
+    // Unregister and join outside the lock so callbacks can finish.
+    if (m_hDevNotify)
+    {
+        DWORD unregisterError = UnregisterNotification(m_hDevNotify);
+        if (error == NO_ERROR)
+        {
+            error = unregisterError;
+        }
+        m_hDevNotify = NULL;
+    }
+
+    DWORD workerError = NO_ERROR;
+    BOOL safeToDelete = !dev || dev->WaitForShutdown(BALLOON_WORKER_JOIN_TIMEOUT_MS, workerError);
+    if (error == NO_ERROR)
+    {
+        error = workerError;
+    }
+
+    if (safeToDelete)
+    {
+        // Detach under the lock so no callback can access the freed device.
+        AcquireSRWLockExclusive(&m_StateLock);
+        m_pDev = NULL;
+        if (m_evTerminate)
+        {
+            CloseHandle(m_evTerminate);
+            m_evTerminate = NULL;
+        }
+        ReleaseSRWLockExclusive(&m_StateLock);
+
+        delete dev;
+    }
+
+    // Incomplete cleanup leaves the device reachable until process exit.
     if (m_StatusHandle)
     {
         SendStatusToSCM(SERVICE_STOPPED, error, 0, 0, 0);
     }
-
-    delete m_pDev;
 }
 
 void CService::ServiceCtrlHandler(DWORD controlCode)
 {
-    switch (controlCode)
+    if (controlCode == SERVICE_CONTROL_STOP || controlCode == SERVICE_CONTROL_SHUTDOWN)
     {
-        case SERVICE_CONTROL_STOP:
-        case SERVICE_CONTROL_SHUTDOWN:
-            m_Status = SERVICE_STOP_PENDING;
-            SendStatusToSCM(m_Status, NO_ERROR, 0, 1, 5000);
-            StopService();
-            return;
-
-        case SERVICE_CONTROL_INTERROGATE:
-            break;
-
-        default:
-            break;
+        StopService();
     }
-    SendStatusToSCM(m_Status, NO_ERROR, 0, 0, 0);
 }
 
 DWORD CService::ServiceHandleDeviceChange(DWORD evtype)
 {
-    switch (evtype)
+    DWORD result = ERROR_SUCCESS;
+    AcquireSRWLockExclusive(&m_StateLock);
+
+    if (m_pDev != NULL)
     {
-        case DBT_DEVICEARRIVAL:
-        case DBT_DEVICEQUERYREMOVEFAILED:
-            m_pDev->Start();
-            break;
+        switch (evtype)
+        {
+            case DBT_DEVICEARRIVAL:
+                m_pDev->Start();
+                break;
 
-        case DBT_DEVICEQUERYREMOVE:
-        case DBT_DEVICEREMOVECOMPLETE:
-            m_pDev->Stop();
-            break;
+            case DBT_DEVICEQUERYREMOVEFAILED:
+                m_pDev->QueryRemoveFailed();
+                break;
 
-        default:
-            break;
+            case DBT_DEVICEQUERYREMOVE:
+                if (m_pDev->Stop(TRUE) != NO_ERROR)
+                {
+                    // An open handle prevents removal.
+                    result = ERROR_CANCELLED;
+                }
+                break;
+
+            case DBT_DEVICEREMOVEPENDING:
+            case DBT_DEVICEREMOVECOMPLETE:
+                m_pDev->Stop(FALSE);
+                break;
+
+            default:
+                break;
+        }
     }
 
-    return NO_ERROR;
+    ReleaseSRWLockExclusive(&m_StateLock);
+
+    return result;
 }
 
 DWORD CService::ServiceHandlePowerEvent(DWORD evtype, DWORD flags)
@@ -170,30 +191,13 @@ DWORD CService::ServiceHandlePowerEvent(DWORD evtype, DWORD flags)
 
 void CService::ServiceMain(DWORD argc, LPTSTR *argv)
 {
-    BOOL res;
-
     if (!m_StatusHandle)
     {
         terminate(GetLastError());
         return;
     }
 
-    res = SendStatusToSCM(SERVICE_START_PENDING, NO_ERROR, 0, 1, 5000);
-    if (!res)
-    {
-        terminate(GetLastError());
-        return;
-    }
-
-    m_pDev = new CDevice();
-    if (!m_pDev || !m_pDev->Init(this) || !m_pDev->Start())
-    {
-        terminate(GetLastError());
-        return;
-    }
-
-    m_hDevNotify = RegisterDeviceInterfaceNotification();
-    if (m_hDevNotify == NULL)
+    if (!SendStatusToSCM(SERVICE_START_PENDING, NO_ERROR, 0, 1, 5000))
     {
         terminate(GetLastError());
         return;
@@ -206,28 +210,42 @@ void CService::ServiceMain(DWORD argc, LPTSTR *argv)
         return;
     }
 
-    res = InitService();
-    if (!res)
+    m_pDev = new CDevice();
+    if (!m_pDev || !m_pDev->Init(this))
     {
         terminate(GetLastError());
         return;
     }
 
-    res = SendStatusToSCM(SERVICE_RUNNING, NO_ERROR, 0, 0, 0);
-    if (!res)
+    // Register before probing so arrivals cannot fall between the two calls.
+    m_hDevNotify = RegisterDeviceInterfaceNotification();
+    if (m_hDevNotify == NULL)
     {
         terminate(GetLastError());
         return;
     }
 
-    WaitForSingleObject(m_evTerminate, INFINITE);
-    terminate(0);
+    if (!m_pDev->Start())
+    {
+        terminate(GetLastError());
+        return;
+    }
+
+    if (!SendStatusToSCM(SERVICE_RUNNING, NO_ERROR, 0, 0, 0))
+    {
+        terminate(GetLastError());
+        return;
+    }
+
+    // Worker failures must reach SCM even when no stop was requested.
+    HANDLE waitfor[] = {m_evTerminate, m_pDev->GetWorkerHandle()};
+    DWORD waitrc = WaitForMultipleObjects(ARRAYSIZE(waitfor), waitfor, FALSE, INFINITE);
+    terminate(waitrc == WAIT_FAILED ? GetLastError() : NO_ERROR);
 }
 
 void CService::GetStatus(SC_HANDLE service)
 {
     SERVICE_STATUS status;
-    DWORD CurrentState;
 
     if (!QueryServiceStatus(service, &status))
     {
@@ -238,29 +256,23 @@ void CService::GetStatus(SC_HANDLE service)
     switch (status.dwCurrentState)
     {
         case SERVICE_RUNNING:
-            CurrentState = SERVICE_RUNNING;
             printf("Service RUNNING.\n");
             break;
         case SERVICE_STOPPED:
-            CurrentState = SERVICE_STOPPED;
             printf("Service STOPPED.\n");
             break;
         case SERVICE_CONTINUE_PENDING:
-            CurrentState = SERVICE_CONTINUE_PENDING;
             printf("Service is resuming...\n");
             break;
         case SERVICE_START_PENDING:
-            CurrentState = SERVICE_START_PENDING;
             printf("Service is starting...\n");
             break;
         case SERVICE_STOP_PENDING:
-            CurrentState = SERVICE_STOP_PENDING;
             printf("Service is stopping...\n");
             break;
         default:
             return;
     }
-    SendStatusToSCM(CurrentState, NO_ERROR, 0, 0, 0);
 }
 
 DWORD WINAPI CService::DeviceNotificationCallback(HCMNOTIFICATION Notify,
@@ -286,6 +298,11 @@ DWORD WINAPI CService::DeviceNotificationCallback(HCMNOTIFICATION Notify,
             event = DBT_DEVICEQUERYREMOVEFAILED;
             break;
 
+        // Surprise removal can skip query-remove.
+        case CM_NOTIFY_ACTION_DEVICEREMOVEPENDING:
+            event = DBT_DEVICEREMOVEPENDING;
+            break;
+
         case CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE:
             event = DBT_DEVICEREMOVECOMPLETE;
             break;
@@ -296,18 +313,10 @@ DWORD WINAPI CService::DeviceNotificationCallback(HCMNOTIFICATION Notify,
 
     if (event > 0)
     {
-        pThis->ServiceHandleDeviceChange(event);
+        return pThis->ServiceHandleDeviceChange(event);
     }
 
     return ERROR_SUCCESS;
-}
-
-VOID WINAPI UnregisterNotificationWork(PTP_CALLBACK_INSTANCE Instance, PVOID Context, PTP_WORK Work)
-{
-    HCMNOTIFICATION Handle = static_cast<HCMNOTIFICATION>(Context);
-
-    CM_Unregister_Notification(Handle);
-    CloseThreadpoolWork(Work);
 }
 
 HCMNOTIFICATION CService::RegisterDeviceInterfaceNotification()
@@ -326,6 +335,7 @@ HCMNOTIFICATION CService::RegisterDeviceInterfaceNotification()
 
     if (cr != CR_SUCCESS)
     {
+        PrintMessage("Failed to register Balloon device interface notification.");
         SetLastError(CM_MapCrToWin32Err(cr, ERROR_NOT_SUPPORTED));
     }
 
@@ -354,22 +364,15 @@ HCMNOTIFICATION CService::RegisterDeviceHandleNotification(HANDLE DeviceHandle)
     return handle;
 }
 
-BOOL CService::UnregisterNotification(HCMNOTIFICATION Handle)
+// CM waits for in-flight callbacks, so call from outside callbacks and locks.
+DWORD CService::UnregisterNotification(HCMNOTIFICATION Handle)
 {
-    BOOL ret = FALSE;
-
-    if (Handle)
+    CONFIGRET cr = CM_Unregister_Notification(Handle);
+    if (cr != CR_SUCCESS)
     {
-        PTP_WORK work;
-
-        work = CreateThreadpoolWork(UnregisterNotificationWork, Handle, NULL);
-        if (work != NULL)
-        {
-            SubmitThreadpoolWork(work);
-        }
-
-        ret = TRUE;
+        PrintMessage("Failed to unregister Balloon device notification.");
+        return CM_MapCrToWin32Err(cr, ERROR_GEN_FAILURE);
     }
 
-    return ret;
+    return NO_ERROR;
 }
