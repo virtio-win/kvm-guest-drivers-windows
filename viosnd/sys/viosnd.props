@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003" TreatAsLocalProperty="Platform">
+  <PropertyGroup>
+    <Feature_AlwaysDefaultVendor>false</Feature_AlwaysDefaultVendor>
+    <Feature_UsingWDF>false</Feature_UsingWDF>
+    <Feature_PackOne>true</Feature_PackOne>
+    <Feature_AdjustInf>true</Feature_AdjustInf>
+    <SourceInfFile>viosnd.inx</SourceInfFile>
+    <PackOne_DestinationPrefix>..\</PackOne_DestinationPrefix>
+    <CopyrightStrings>VioSndCopyrightStrings</CopyrightStrings>
+  </PropertyGroup>
+</Project>

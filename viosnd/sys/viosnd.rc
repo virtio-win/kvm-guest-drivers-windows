@@ -1,0 +1,13 @@
+#include <windows.h>
+#include <ntverp.h>
+
+#include "..\..\build\vendor.ver"
+
+#undef  VER_FILEDESCRIPTION_STR
+#undef  VER_INTERNALNAME_STR
+
+#define VENDOR_VIRTIO_PRODUCT      VENDOR_PRODUCT_PREFIX "VirtIO Audio Device"
+#define VER_FILEDESCRIPTION_STR    VENDOR_DESC_PREFIX "VirtIO Audio Driver" VENDOR_DESC_POSTFIX
+#define VER_INTERNALNAME_STR       "viosnd.sys"
+
+#include "common.ver"

@@ -33,6 +33,7 @@ SDV-default.xml
 smvstats.txt
 netkvmmof.h
 .vs
+.idea
 codeql.build.bat
 codeql_db
 *.sarif
