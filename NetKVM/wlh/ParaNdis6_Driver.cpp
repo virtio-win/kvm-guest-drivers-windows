@@ -233,6 +233,17 @@ static NDIS_STATUS ParaNdis6_Initialize(NDIS_HANDLE miniportAdapterHandle,
 
     if (status == NDIS_STATUS_SUCCESS)
     {
+        // Register first so RSS capabilities can report the allocated message count.
+        status = ParaNdis6_RegisterInterrupts(pContext);
+        if (status != NDIS_STATUS_SUCCESS)
+        {
+            NDIS_ERR(miniportAdapterHandle, DRIVER_FAILURE, status);
+            DPrintf(0, "ERROR: ParaNdis6_RegisterInterrupts failed (%X)", status);
+        }
+    }
+
+    if (status == NDIS_STATUS_SUCCESS)
+    {
         NDIS_PNP_CAPABILITIES power60Caps;
 #if NDIS_SUPPORT_NDIS620
         NDIS_PM_CAPABILITIES power620Caps;

@@ -161,6 +161,10 @@ static VOID MiniportDisableInterruptEx(IN PVOID MiniportInterruptContext)
 {
     DEBUG_ENTRY(0);
     PARANDIS_ADAPTER *pContext = (PARANDIS_ADAPTER *)MiniportInterruptContext;
+    if (!pContext->bDeviceInitialized)
+    {
+        return;
+    }
 
     /* TODO - make sure that interrups are not reenabled by the DPC callback*/
     for (UINT i = 0; i < pContext->nPathBundles; i++)
@@ -183,6 +187,10 @@ static VOID MiniportEnableInterruptEx(IN PVOID MiniportInterruptContext)
 {
     DEBUG_ENTRY(0);
     PARANDIS_ADAPTER *pContext = (PARANDIS_ADAPTER *)MiniportInterruptContext;
+    if (!pContext->bDeviceInitialized)
+    {
+        return;
+    }
 
     for (UINT i = 0; i < pContext->nPathBundles; i++)
     {
@@ -451,17 +459,31 @@ static VOID MiniportMSIInterruptDpc(IN PVOID MiniportInterruptContext,
 static VOID MiniportDisableMSIInterrupt(IN PVOID MiniportInterruptContext, IN ULONG MessageId)
 {
     PARANDIS_ADAPTER *pContext = (PARANDIS_ADAPTER *)MiniportInterruptContext;
+    if (!pContext->bDeviceInitialized)
+    {
+        return;
+    }
     /* TODO - How we prevent DPC procedure from re-enabling interrupt? */
 
     CParaNdisAbstractPath *path = GetPathByMessageId(pContext, MessageId);
-    path->DisableInterrupts();
+    if (path)
+    {
+        path->DisableInterrupts();
+    }
 }
 
 static VOID MiniportEnableMSIInterrupt(IN PVOID MiniportInterruptContext, IN ULONG MessageId)
 {
     PARANDIS_ADAPTER *pContext = (PARANDIS_ADAPTER *)MiniportInterruptContext;
+    if (!pContext->bDeviceInitialized)
+    {
+        return;
+    }
     CParaNdisAbstractPath *path = GetPathByMessageId(pContext, MessageId);
-    path->EnableInterrupts();
+    if (path)
+    {
+        path->EnableInterrupts();
+    }
 }
 
 /**********************************************************
@@ -626,19 +648,11 @@ static void DebugParseOffloadBits()
 }
 
 /**********************************************************
-NDIS6-related final initialization:
-    Installing interrupt handler
-    Allocate buffer list pool
-
-Parameters:
-
-Return value:
-
+Register interrupts before publishing the general/RSS capabilities.
+The device remains inactive until queue initialization is complete.
 ***********************************************************/
-NDIS_STATUS ParaNdis_FinishSpecificInitialization(PARANDIS_ADAPTER *pContext)
+NDIS_STATUS ParaNdis6_RegisterInterrupts(PARANDIS_ADAPTER *pContext)
 {
-    NDIS_STATUS status = NDIS_STATUS_SUCCESS;
-    NET_BUFFER_LIST_POOL_PARAMETERS PoolParams;
     NDIS_MINIPORT_INTERRUPT_CHARACTERISTICS mic;
     DEBUG_ENTRY(0);
 
@@ -659,6 +673,58 @@ NDIS_STATUS ParaNdis_FinishSpecificInitialization(PARANDIS_ADAPTER *pContext)
         mic.MessageInterruptHandler = MiniportMSIInterrupt;
         mic.MessageInterruptDpcHandler = MiniportMSIInterruptDpc;
     }
+
+    NDIS_STATUS status = NdisMRegisterInterruptEx(pContext->MiniportHandle, pContext, &mic, &pContext->InterruptHandle);
+    if (status != NDIS_STATUS_SUCCESS)
+    {
+        DEBUG_EXIT_STATUS(0, status);
+        return status;
+    }
+
+    if (pContext->bUsingMSIX)
+    {
+        DPrintf(0,
+                "MSIX message table %savailable, count = %u",
+                (mic.MessageInfoTable == nullptr ? "not " : ""),
+                (mic.MessageInfoTable == nullptr ? 0 : mic.MessageInfoTable->MessageCount));
+    }
+    else
+    {
+        DPrintf(0, "Not using MSIX");
+    }
+
+    if (NDIS_CONNECT_MESSAGE_BASED == mic.InterruptType)
+    {
+        if (mic.MessageInfoTable && mic.MessageInfoTable->MessageCount)
+        {
+            pContext->pMSIXInfoTable = mic.MessageInfoTable;
+        }
+        else
+        {
+            DPrintf(0, "ERROR: Missing or empty interrupt message table");
+            status = NDIS_STATUS_RESOURCE_CONFLICT;
+        }
+    }
+    else if (pContext->bUsingMSIX)
+    {
+        DPrintf(0, "ERROR: Interrupt type %d, message table %p", mic.InterruptType, mic.MessageInfoTable);
+        status = NDIS_STATUS_RESOURCE_CONFLICT;
+    }
+
+    DEBUG_EXIT_STATUS(0, status);
+    return status;
+}
+
+/**********************************************************
+NDIS6-related final initialization:
+    Allocate buffer list pools and register scatter/gather DMA
+***********************************************************/
+NDIS_STATUS ParaNdis_FinishSpecificInitialization(PARANDIS_ADAPTER *pContext)
+{
+    NDIS_STATUS status = NDIS_STATUS_SUCCESS;
+    NET_BUFFER_LIST_POOL_PARAMETERS PoolParams;
+    DEBUG_ENTRY(0);
+
     PoolParams.Header.Type = NDIS_OBJECT_TYPE_DEFAULT;
     PoolParams.Header.Size = NDIS_SIZEOF_NET_BUFFER_LIST_POOL_PARAMETERS_REVISION_1;
     PoolParams.Header.Revision = NET_BUFFER_LIST_POOL_PARAMETERS_REVISION_1;
@@ -688,23 +754,6 @@ NDIS_STATUS ParaNdis_FinishSpecificInitialization(PARANDIS_ADAPTER *pContext)
 
     if (status == NDIS_STATUS_SUCCESS)
     {
-        status = NdisMRegisterInterruptEx(pContext->MiniportHandle, pContext, &mic, &pContext->InterruptHandle);
-    }
-
-    if (pContext->bUsingMSIX)
-    {
-        DPrintf(0,
-                "MSIX message table %savailable, count = %u",
-                (mic.MessageInfoTable == nullptr ? "not " : ""),
-                (mic.MessageInfoTable == nullptr ? 0 : mic.MessageInfoTable->MessageCount));
-    }
-    else
-    {
-        DPrintf(0, "Not using MSIX");
-    }
-
-    if (status == NDIS_STATUS_SUCCESS)
-    {
         NDIS_SG_DMA_DESCRIPTION sgDesc;
         sgDesc.Header.Type = NDIS_OBJECT_TYPE_SG_DMA_DESCRIPTION;
         sgDesc.Header.Revision = NDIS_SG_DMA_DESCRIPTION_REVISION_1;
@@ -730,15 +779,6 @@ NDIS_STATUS ParaNdis_FinishSpecificInitialization(PARANDIS_ADAPTER *pContext)
 
     if (status == NDIS_STATUS_SUCCESS)
     {
-        if (NDIS_CONNECT_MESSAGE_BASED == mic.InterruptType)
-        {
-            pContext->pMSIXInfoTable = mic.MessageInfoTable;
-        }
-        else if (pContext->bUsingMSIX)
-        {
-            DPrintf(0, "ERROR: Interrupt type %d, message table %p", mic.InterruptType, mic.MessageInfoTable);
-            status = NDIS_STATUS_RESOURCE_CONFLICT;
-        }
         ParaNdis6_ApplyOffloadPersistentConfiguration(pContext);
         DebugParseOffloadBits();
     }
@@ -760,6 +800,7 @@ VOID ParaNdis_FinalizeCleanup(PARANDIS_ADAPTER *pContext)
     {
         NdisMDeregisterInterruptEx(pContext->InterruptHandle);
         pContext->InterruptHandle = NULL;
+        pContext->pMSIXInfoTable = NULL;
     }
     if (pContext->BufferListsPool)
     {
