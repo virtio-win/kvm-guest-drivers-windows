@@ -263,7 +263,11 @@ virtqueue_add_buf_packed(struct virtqueue *_vq,   /* the queue */
             }
         }
 
-        if (i < head) {
+        /*
+         * A chain of exactly vring.num descriptors wraps once and ends
+         * where it started (i == head), so it must flip the counter too.
+         */
+        if (i <= head) {
             vq->packed.avail_wrap_counter ^= 1;
         }
 
