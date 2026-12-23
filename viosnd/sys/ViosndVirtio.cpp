@@ -515,7 +515,10 @@ static NTSTATUS ViosndSendSynchronousPnp(_In_ PDEVICE_OBJECT DeviceObject, _In_ 
     return status;
 }
 
-static NTSTATUS ViosndQueryPciBusInterface(_Inout_ PVIOSND_DEVICE Device)
+static NTSTATUS ViosndQueryBusInterface(_In_ PVIOSND_DEVICE Device,
+                                        _In_ const GUID *Type,
+                                        _In_ USHORT Size,
+                                        _Out_ PINTERFACE Interface)
 {
     PIRP irp;
     PIO_STACK_LOCATION stack;
@@ -536,19 +539,14 @@ static NTSTATUS ViosndQueryPciBusInterface(_Inout_ PVIOSND_DEVICE Device)
     stack = IoGetNextIrpStackLocation(irp);
     stack->MajorFunction = IRP_MJ_PNP;
     stack->MinorFunction = IRP_MN_QUERY_INTERFACE;
-    stack->Parameters.QueryInterface.InterfaceType = (LPGUID)&GUID_BUS_INTERFACE_STANDARD;
-    stack->Parameters.QueryInterface.Size = sizeof(Device->PciBus);
+    stack->Parameters.QueryInterface.InterfaceType = (LPGUID)Type;
+    stack->Parameters.QueryInterface.Size = Size;
     stack->Parameters.QueryInterface.Version = 1;
-    stack->Parameters.QueryInterface.Interface = (PINTERFACE)&Device->PciBus;
+    stack->Parameters.QueryInterface.Interface = Interface;
     stack->Parameters.QueryInterface.InterfaceSpecificData = NULL;
 
     status = ViosndSendSynchronousPnp(Device->PhysicalDeviceObject, irp);
     IoFreeIrp(irp);
-
-    if (NT_SUCCESS(status))
-    {
-        Device->PciBusInterfaceValid = TRUE;
-    }
 
     return status;
 }
@@ -1093,34 +1091,6 @@ static NTSTATUS ViosndPcmCommand(_Inout_ PVIOSND_DEVICE Device, _In_ ULONG Strea
     return status;
 }
 
-static NTSTATUS ViosndWaitForUsedBuffer(_In_ struct virtqueue *Queue, _In_ PVOID Opaque, _Out_opt_ PULONG Length)
-{
-    ULONG elapsedUs = 0;
-    unsigned int usedLength;
-    LARGE_INTEGER interval;
-
-    interval.QuadPart = -(10LL * 1000LL);
-
-    do
-    {
-        PVOID used = virtqueue_get_buf(Queue, &usedLength);
-        if (used == Opaque)
-        {
-            KeMemoryBarrier();
-            if (Length != NULL)
-            {
-                *Length = usedLength;
-            }
-            return STATUS_SUCCESS;
-        }
-
-        KeDelayExecutionThread(KernelMode, FALSE, &interval);
-        elapsedUs += VIOSND_CONTROL_POLL_DELAY_US;
-    } while (elapsedUs < VIOSND_CONTROL_TIMEOUT_MS * 1000u);
-
-    return STATUS_IO_TIMEOUT;
-}
-
 NTSTATUS
 ViosndCreateDevice(_In_ PDEVICE_OBJECT DeviceObject,
                    _In_ PDEVICE_OBJECT PhysicalDeviceObject,
@@ -1154,12 +1124,16 @@ ViosndCreateDevice(_In_ PDEVICE_OBJECT DeviceObject,
         ObReferenceObject(device->PhysicalDeviceObject);
     }
 
-    status = ViosndQueryPciBusInterface(device);
+    status = ViosndQueryBusInterface(device,
+                                     &GUID_BUS_INTERFACE_STANDARD,
+                                     sizeof(device->PciBus),
+                                     (PINTERFACE)&device->PciBus);
     if (!NT_SUCCESS(status))
     {
         ViosndDestroyDevice(device);
         return status;
     }
+    device->PciBusInterfaceValid = TRUE;
 
     status = ViosndReadPciHeader(device);
     if (!NT_SUCCESS(status))
@@ -1204,6 +1178,51 @@ VOID ViosndDereferenceDevice(_Inout_ PVIOSND_DEVICE Device)
     }
 }
 
+static BOOLEAN ViosndStopRemovedDevice(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRemoved)
+{
+    USHORT vendor;
+    int result = ViosndReadPciConfig(Device, 0, &vendor, sizeof(vendor));
+    if (SurpriseRemoved && result != 0)
+    {
+        // Retry a short read while we still own the BARs.
+        result = ViosndReadPciConfig(Device, 0, &vendor, sizeof(vendor));
+    }
+    if (result == 0 && vendor == PCI_INVALID_VENDORID)
+    {
+        return TRUE;
+    }
+
+    if (SurpriseRemoved && result == 0 && vendor == Device->PciHeader.VendorID)
+    {
+        virtio_device_reset(&Device->Vdev);
+        // VirtIO can leave the reset poll early if PCI configuration becomes unreadable.
+        if (ViosndReadPciConfig(Device, 0, &vendor, sizeof(vendor)) != 0)
+        {
+            return FALSE;
+        }
+        return vendor == PCI_INVALID_VENDORID ||
+               (vendor == Device->PciHeader.VendorID && virtio_get_status(&Device->Vdev) == 0);
+    }
+
+    // The BARs are no longer ours on REMOVE_DEVICE. Only the bus can reset
+    // the function if presence or completion of the first reset was uncertain.
+    DEVICE_RESET_INTERFACE_STANDARD reset = {};
+    NTSTATUS status = ViosndQueryBusInterface(Device,
+                                              &GUID_DEVICE_RESET_INTERFACE_STANDARD,
+                                              sizeof(reset),
+                                              (PINTERFACE)&reset);
+    if (!NT_SUCCESS(status))
+    {
+        return FALSE;
+    }
+
+    BOOLEAN stopped = reset.DeviceReset != NULL &&
+                      (reset.SupportedResetTypes & (1u << FunctionLevelDeviceReset)) != 0 &&
+                      reset.DeviceReset(reset.Context, FunctionLevelDeviceReset, 0, NULL) == STATUS_SUCCESS;
+    reset.InterfaceDereference(reset.Context);
+    return stopped;
+}
+
 // Called with Streams.Mutex held. A reset affects both directions.
 VOID ViosndStopTransport(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRemoved)
 {
@@ -1218,21 +1237,10 @@ VOID ViosndStopTransport(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRem
                 // A stream error raced PnP. Leave reset and DMA cleanup to PnP.
                 return;
             }
-            if (SurpriseRemoved)
+            if (!ViosndStopRemovedDevice(Device, SurpriseRemoved))
             {
-                // A logical surprise removal can leave the device bus-mastering.
-                // Probe PCI configuration through the bus before touching a BAR.
-                USHORT vendor;
-                if (ViosndReadPciConfig(Device, 0, &vendor, sizeof(vendor)) != 0)
-                {
-                    // Unknown presence. Keep DMA until the bus has processed
-                    // SURPRISE_REMOVAL and PnP sends REMOVE_DEVICE.
-                    return;
-                }
-                if (vendor == Device->PciHeader.VendorID)
-                {
-                    virtio_device_reset(&Device->Vdev);
-                }
+                // Neither a completed reset nor absence has been confirmed.
+                return;
             }
             // Queue deletion normally writes the queue selector and legacy PFN.
             // Suppress these writes even if the device was present at reset.
@@ -1310,28 +1318,38 @@ BOOLEAN ViosndDestroyDevice(_In_opt_ PVIOSND_DEVICE Device, _In_ BOOLEAN Surpris
 
     if (Device->VirtioInitialized)
     {
-        return FALSE;
-    }
+        if (SurpriseRemoved)
+        {
+            // Retry through the bus on REMOVE_DEVICE, after releasing the BARs.
+            return FALSE;
+        }
 
-    while (Device->DmaBlocks.Next != NULL)
+        // No further PnP callback is guaranteed. Leave the DMA adapter and
+        // outstanding buffers pinned rather than recycle memory still owned by hardware.
+        VIOSND_LOG(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "viosnd: DMA stop unconfirmed on removal\n");
+    }
+    else
     {
-        PSINGLE_LIST_ENTRY entry = PopEntryList(&Device->DmaBlocks);
-        PVIOSND_DMA_BLOCK block = CONTAINING_RECORD(entry, VIOSND_DMA_BLOCK, Entry);
+        while (Device->DmaBlocks.Next != NULL)
+        {
+            PSINGLE_LIST_ENTRY entry = PopEntryList(&Device->DmaBlocks);
+            PVIOSND_DMA_BLOCK block = CONTAINING_RECORD(entry, VIOSND_DMA_BLOCK, Entry);
+            if (Device->DmaAdapter != NULL)
+            {
+                Device->DmaAdapter->DmaOperations->FreeCommonBuffer(Device->DmaAdapter,
+                                                                    (ULONG)block->Size,
+                                                                    block->LogicalAddress,
+                                                                    block->Va,
+                                                                    FALSE);
+            }
+            ExFreePoolWithTag(block, VIOSND_POOL_TAG);
+        }
+
         if (Device->DmaAdapter != NULL)
         {
-            Device->DmaAdapter->DmaOperations->FreeCommonBuffer(Device->DmaAdapter,
-                                                                (ULONG)block->Size,
-                                                                block->LogicalAddress,
-                                                                block->Va,
-                                                                FALSE);
+            Device->DmaAdapter->DmaOperations->PutDmaAdapter(Device->DmaAdapter);
+            Device->DmaAdapter = NULL;
         }
-        ExFreePoolWithTag(block, VIOSND_POOL_TAG);
-    }
-
-    if (Device->DmaAdapter != NULL)
-    {
-        Device->DmaAdapter->DmaOperations->PutDmaAdapter(Device->DmaAdapter);
-        Device->DmaAdapter = NULL;
     }
 
     if (Device->PciBusInterfaceValid && Device->PciBus.InterfaceDereference != NULL)
@@ -1344,7 +1362,7 @@ BOOLEAN ViosndDestroyDevice(_In_opt_ PVIOSND_DEVICE Device, _In_ BOOLEAN Surpris
         ObDereferenceObject(Device->PhysicalDeviceObject);
     }
 
-    // PortCls may still hold miniports. Keep the stopped context, but no hardware resources.
+    // PortCls may still hold references to the stopped context.
     ViosndDereferenceDevice(Device);
     return TRUE;
 }
@@ -1566,76 +1584,6 @@ NTSTATUS
 ViosndReleasePcm(_Inout_ PVIOSND_DEVICE Device, _In_ ULONG StreamId)
 {
     return ViosndPcmCommand(Device, StreamId, VIRTIO_SND_R_PCM_RELEASE);
-}
-
-NTSTATUS
-ViosndWritePcm(_Inout_ PVIOSND_DEVICE Device,
-               _In_ ULONG StreamId,
-               _In_reads_bytes_(Length) const VOID *Buffer,
-               _In_ ULONG Length,
-               _Out_opt_ PULONG BytesWritten)
-{
-    struct _WRITE_MESSAGE
-    {
-        VIRTIO_SND_PCM_XFER Header;
-    } *request;
-    VIRTIO_SND_PCM_STATUS *status;
-    PHYSICAL_ADDRESS requestPa;
-    PHYSICAL_ADDRESS statusPa;
-    VirtIOBufferDescriptor sg[2];
-    ULONG requestLength;
-    NTSTATUS result;
-
-    if (BytesWritten != NULL)
-    {
-        *BytesWritten = 0;
-    }
-
-    if (Device->Queues[VIRTIO_SND_VQ_TX] == NULL)
-    {
-        return STATUS_DEVICE_NOT_READY;
-    }
-
-    requestLength = sizeof(*request) + Length;
-    request = (struct _WRITE_MESSAGE *)ViosndAllocControlBuffer(Device, requestLength, &requestPa);
-    status = (VIRTIO_SND_PCM_STATUS *)ViosndAllocControlBuffer(Device, sizeof(*status), &statusPa);
-    if (request == NULL || status == NULL)
-    {
-        ViosndFreeControlBuffer(Device, request);
-        ViosndFreeControlBuffer(Device, status);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    request->Header.stream_id = StreamId;
-    RtlCopyMemory((PUCHAR)request + sizeof(*request), Buffer, Length);
-    KeMemoryBarrier();
-
-    sg[0].physAddr = requestPa;
-    sg[0].length = requestLength;
-    sg[1].physAddr = statusPa;
-    sg[1].length = sizeof(*status);
-
-    if (virtqueue_add_buf(Device->Queues[VIRTIO_SND_VQ_TX], sg, 1, 1, request, NULL, 0) < 0)
-    {
-        result = STATUS_DEVICE_BUSY;
-    }
-    else
-    {
-        ViosndKickQueue(Device, VIRTIO_SND_VQ_TX, FALSE);
-        result = ViosndWaitForUsedBuffer(Device->Queues[VIRTIO_SND_VQ_TX], request, NULL);
-        if (NT_SUCCESS(result))
-        {
-            result = status->status == VIRTIO_SND_S_OK ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
-            if (NT_SUCCESS(result) && BytesWritten != NULL)
-            {
-                *BytesWritten = Length;
-            }
-        }
-    }
-
-    ViosndFreeControlBuffer(Device, request);
-    ViosndFreeControlBuffer(Device, status);
-    return result;
 }
 
 NTSTATUS
@@ -2055,95 +2003,4 @@ ViosndReclaimWritePcm(_Inout_ PVIOSND_DEVICE Device, _Out_opt_ PULONG BytesWritt
         ViosndFreeWritePcmIo(Device, io);
     }
     return status;
-}
-
-NTSTATUS
-ViosndReadPcm(_Inout_ PVIOSND_DEVICE Device,
-              _In_ ULONG StreamId,
-              _Out_writes_bytes_(Length) VOID *Buffer,
-              _In_ ULONG Length,
-              _Out_opt_ PULONG BytesRead)
-{
-    VIRTIO_SND_PCM_XFER *request;
-    PVOID response;
-    VIRTIO_SND_PCM_STATUS status;
-    PHYSICAL_ADDRESS requestPa;
-    PHYSICAL_ADDRESS responsePa;
-    VirtIOBufferDescriptor sg[2];
-    ULONG responseLength;
-    NTSTATUS result;
-    ULONG usedLength = 0;
-
-    if (BytesRead != NULL)
-    {
-        *BytesRead = 0;
-    }
-
-    if (Device->Queues[VIRTIO_SND_VQ_RX] == NULL)
-    {
-        return STATUS_DEVICE_NOT_READY;
-    }
-
-    responseLength = Length + sizeof(VIRTIO_SND_PCM_STATUS);
-    request = (VIRTIO_SND_PCM_XFER *)ViosndAllocControlBuffer(Device, sizeof(*request), &requestPa);
-    response = ViosndAllocControlBuffer(Device, responseLength, &responsePa);
-    if (request == NULL || response == NULL)
-    {
-        ViosndFreeControlBuffer(Device, request);
-        ViosndFreeControlBuffer(Device, response);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    request->stream_id = StreamId;
-    KeMemoryBarrier();
-    sg[0].physAddr = requestPa;
-    sg[0].length = sizeof(*request);
-    sg[1].physAddr = responsePa;
-    sg[1].length = responseLength;
-
-    if (virtqueue_add_buf(Device->Queues[VIRTIO_SND_VQ_RX], sg, 1, 1, request, NULL, 0) < 0)
-    {
-        result = STATUS_DEVICE_BUSY;
-    }
-    else
-    {
-        ViosndKickQueue(Device, VIRTIO_SND_VQ_RX, FALSE);
-        result = ViosndWaitForUsedBuffer(Device->Queues[VIRTIO_SND_VQ_RX], request, &usedLength);
-        if (NT_SUCCESS(result))
-        {
-            if (usedLength < sizeof(status) || usedLength > responseLength)
-            {
-                result = STATUS_IO_DEVICE_ERROR;
-            }
-            else
-            {
-                ULONG audioBytes = usedLength - sizeof(status);
-                RtlCopyMemory(&status, (PUCHAR)response + audioBytes, sizeof(status));
-                result = status.status == VIRTIO_SND_S_OK ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
-                if (NT_SUCCESS(result))
-                {
-                    RtlCopyMemory(Buffer, response, min(audioBytes, Length));
-                    if (BytesRead != NULL)
-                    {
-                        *BytesRead = min(audioBytes, Length);
-                    }
-                }
-            }
-        }
-    }
-
-    if (!NT_SUCCESS(result))
-    {
-        VIOSND_LOG(DPFLTR_IHVDRIVER_ID,
-                   DPFLTR_ERROR_LEVEL,
-                   "viosnd: read pcm stream=%u length=%u failed 0x%08x used=%u\n",
-                   StreamId,
-                   Length,
-                   result,
-                   usedLength);
-    }
-
-    ViosndFreeControlBuffer(Device, request);
-    ViosndFreeControlBuffer(Device, response);
-    return result;
 }

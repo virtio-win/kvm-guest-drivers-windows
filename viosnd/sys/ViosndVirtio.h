@@ -44,13 +44,6 @@ NTSTATUS
 ViosndReleasePcm(_Inout_ PVIOSND_DEVICE Device, _In_ ULONG StreamId);
 
 NTSTATUS
-ViosndWritePcm(_Inout_ PVIOSND_DEVICE Device,
-               _In_ ULONG StreamId,
-               _In_reads_bytes_(Length) const VOID *Buffer,
-               _In_ ULONG Length,
-               _Out_opt_ PULONG BytesWritten);
-
-NTSTATUS
 ViosndSubmitWritePcm(_Inout_ PVIOSND_DEVICE Device,
                      _In_ ULONG StreamId,
                      _In_reads_bytes_(Length) const VOID *Buffer,
@@ -105,10 +98,3 @@ ViosndGetPcmIoPacketNumber(_In_ PVIOSND_PCM_IO Io);
 
 ULONG
 ViosndGetPcmIoSourceLength(_In_ PVIOSND_PCM_IO Io);
-
-NTSTATUS
-ViosndReadPcm(_Inout_ PVIOSND_DEVICE Device,
-              _In_ ULONG StreamId,
-              _Out_writes_bytes_(Length) VOID *Buffer,
-              _In_ ULONG Length,
-              _Out_opt_ PULONG BytesRead);
