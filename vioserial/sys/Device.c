@@ -53,7 +53,7 @@ static VOID VIOSerialShutDownAllQueues(IN WDFOBJECT WdfDevice);
 
 #endif
 
-static UINT gDeviceCount = 0;
+static volatile LONG gDeviceCount = 0;
 
 static NTSTATUS VIOSerialInitInterruptHandling(IN WDFDEVICE hDevice)
 {
@@ -152,7 +152,7 @@ VIOSerialEvtDeviceAdd(IN WDFDRIVER Driver, IN PWDFDEVICE_INIT DeviceInit)
     }
 
     pContext = GetPortsDevice(hDevice);
-    pContext->DeviceId = gDeviceCount++;
+    pContext->DeviceId = (UINT)InterlockedExchangeAdd(&gDeviceCount, 1);
     pContext->ControlDmaBlock = NULL;
 
     busInfo.BusTypeGuid = GUID_DEVCLASS_PORT_DEVICE;
