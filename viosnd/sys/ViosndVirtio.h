@@ -9,7 +9,10 @@ ViosndCreateDevice(_In_ PDEVICE_OBJECT DeviceObject,
                    _In_ PRESOURCELIST ResourceList,
                    _Outptr_ PVIOSND_DEVICE *Device);
 
-VOID ViosndDestroyDevice(_In_opt_ PVIOSND_DEVICE Device);
+VOID ViosndReferenceDevice(_Inout_ PVIOSND_DEVICE Device);
+VOID ViosndDereferenceDevice(_Inout_ PVIOSND_DEVICE Device);
+VOID ViosndStopTransport(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRemoved);
+VOID ViosndDestroyDevice(_In_opt_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRemoved = FALSE);
 
 NTSTATUS
 ViosndInitializeDevice(_Inout_ PVIOSND_DEVICE Device);

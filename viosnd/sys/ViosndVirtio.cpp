@@ -46,6 +46,8 @@ typedef struct _VIOSND_EVENT_BUFFER
 
 struct _VIOSND_DEVICE
 {
+    LONG References;
+    VIOSND_STREAMS Streams;
     PDEVICE_OBJECT DeviceObject;
     PDEVICE_OBJECT PhysicalDeviceObject;
     BUS_INTERFACE_STANDARD PciBus;
@@ -658,7 +660,8 @@ static NTSTATUS ViosndInitVirtio(_Inout_ PVIOSND_DEVICE Device)
 
     features = virtio_get_features(&Device->Vdev);
     VIOSND_LOG(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "viosnd: host features=0x%llx\n", features);
-    features &= (1ULL << VIRTIO_F_VERSION_1);
+    // Both vrings and payloads use logical addresses from AllocateCommonBuffer.
+    features &= (1ULL << VIRTIO_F_VERSION_1) | (1ULL << VIRTIO_F_ACCESS_PLATFORM);
     VIOSND_LOG(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "viosnd: driver features=0x%llx\n", features);
 
     status = virtio_set_features(&Device->Vdev, features);
@@ -918,17 +921,12 @@ _Success_(return >= 0) static NTSTATUS ViosndControlCommand(_Inout_ PVIOSND_DEVI
     KeWaitForSingleObject(&Device->ControlQueueMutex, Executive, KernelMode, FALSE, NULL);
     lockHeld = TRUE;
 
-    // A timed-out command still owns its descriptor and DMA buffers.
+    // A late START may have succeeded. Keep the request and its DMA buffers
+    // until reset, and never issue another command against an unknown state.
     if (Device->PendingControl != NULL)
     {
-        used = virtqueue_get_buf(Device->Queues[VIRTIO_SND_VQ_CONTROL], &usedLength);
-        if (used != Device->PendingControl)
-        {
-            status = STATUS_DEVICE_BUSY;
-            goto Exit;
-        }
-        ViosndFreeControlMessage(Device, Device->PendingControl);
-        Device->PendingControl = NULL;
+        status = STATUS_IO_TIMEOUT;
+        goto Exit;
     }
 
     result = virtqueue_add_buf(Device->Queues[VIRTIO_SND_VQ_CONTROL], sg, 1, 1, message, NULL, 0);
@@ -1119,6 +1117,8 @@ ViosndCreateDevice(_In_ PDEVICE_OBJECT DeviceObject,
     }
 
     RtlZeroMemory(device, sizeof(*device));
+    device->References = 1;
+    KeInitializeMutex(&device->Streams.Mutex, 0);
     KeInitializeSpinLock(&device->DmaLock);
     KeInitializeMutex(&device->ControlQueueMutex, 0);
     KeInitializeMutex(&device->TxQueueMutex, 0);
@@ -1163,17 +1163,45 @@ ViosndCreateDevice(_In_ PDEVICE_OBJECT DeviceObject,
     return STATUS_SUCCESS;
 }
 
-VOID ViosndDestroyDevice(_In_opt_ PVIOSND_DEVICE Device)
+VIOSND_STREAMS *ViosndGetStreams(_In_ PVIOSND_DEVICE Device)
 {
-    if (Device == NULL)
-    {
-        return;
-    }
+    return &Device->Streams;
+}
 
+VOID ViosndReferenceDevice(_Inout_ PVIOSND_DEVICE Device)
+{
+    InterlockedIncrement(&Device->References);
+}
+
+VOID ViosndDereferenceDevice(_Inout_ PVIOSND_DEVICE Device)
+{
+    if (InterlockedDecrement(&Device->References) == 0)
+    {
+        ExFreePoolWithTag(Device, VIOSND_POOL_TAG);
+    }
+}
+
+// Called with Streams.Mutex held. A reset affects both directions.
+VOID ViosndStopTransport(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRemoved)
+{
+    ViosndQuiesceStreams(&Device->Streams);
     if (Device->VirtioInitialized)
     {
-        virtio_device_reset(&Device->Vdev);
-        // Only reset revokes device ownership of descriptors still on a live queue.
+        VirtIOSystemOps offlineOps;
+        if (SurpriseRemoved)
+        {
+            // Queue deletion normally writes the queue selector and legacy PFN.
+            // The BARs are no longer accessible after surprise removal.
+            offlineOps = ViosndSystemOps;
+            offlineOps.vdev_write_word = [](ULONG_PTR, u16) {};
+            offlineOps.vdev_write_dword = [](ULONG_PTR, u32) {};
+            Device->Vdev.system = &offlineOps;
+        }
+        else
+        {
+            virtio_device_reset(&Device->Vdev);
+        }
+        // Once the device is reset or gone, it no longer owns the descriptors.
         for (ULONG i = VIRTIO_SND_VQ_TX; i <= VIRTIO_SND_VQ_RX; ++i)
         {
             PVIOSND_PCM_IO io;
@@ -1190,8 +1218,13 @@ VOID ViosndDestroyDevice(_In_opt_ PVIOSND_DEVICE Device)
             }
         }
         ViosndFreeControlMessage(Device, Device->PendingControl);
+        Device->PendingControl = NULL;
         virtio_delete_queues(&Device->Vdev);
         virtio_device_shutdown(&Device->Vdev);
+        Device->Vdev.system = &ViosndSystemOps;
+        RtlZeroMemory(Device->Queues, sizeof(Device->Queues));
+        RtlZeroMemory(Device->PendingPcm, sizeof(Device->PendingPcm));
+        Device->VirtioInitialized = FALSE;
     }
 
     for (ULONG i = 0; i < VIOSND_EVENT_BUFFER_COUNT; ++i)
@@ -1199,6 +1232,20 @@ VOID ViosndDestroyDevice(_In_opt_ PVIOSND_DEVICE Device)
         ViosndFreeControlBuffer(Device, Device->EventBuffers[i].EventVa);
         Device->EventBuffers[i].EventVa = NULL;
     }
+    Device->EventBufferCount = 0;
+}
+
+VOID ViosndDestroyDevice(_In_opt_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRemoved)
+{
+    if (Device == NULL)
+    {
+        return;
+    }
+
+    KeWaitForSingleObject(&Device->Streams.Mutex, Executive, KernelMode, FALSE, NULL);
+    Device->Streams.Removed = TRUE;
+    ViosndStopTransport(Device, SurpriseRemoved);
+    KeReleaseMutex(&Device->Streams.Mutex, FALSE);
 
     for (ULONG i = 0; i < VIOSND_MAX_BARS; ++i)
     {
@@ -1239,12 +1286,17 @@ VOID ViosndDestroyDevice(_In_opt_ PVIOSND_DEVICE Device)
         ObDereferenceObject(Device->PhysicalDeviceObject);
     }
 
-    ExFreePoolWithTag(Device, VIOSND_POOL_TAG);
+    // PortCls may still hold miniports. Keep the stopped context, but no hardware resources.
+    ViosndDereferenceDevice(Device);
 }
 
 NTSTATUS
 ViosndInitializeDevice(_Inout_ PVIOSND_DEVICE Device)
 {
+    if (Device->VirtioInitialized)
+    {
+        return STATUS_SUCCESS;
+    }
     NTSTATUS status = ViosndInitVirtio(Device);
 
     if (NT_SUCCESS(status))

@@ -384,6 +384,7 @@ class CViosndMiniportWaveRTStream : public IMiniportWaveRTStreamNotification,
                                     public IMiniportWaveRTOutputStream
 {
     friend VOID ViosndRenderThread(_In_ PVOID Context);
+    friend VOID ViosndQuiesceStreams(_Inout_ VIOSND_STREAMS *Streams);
 
   public:
     CViosndMiniportWaveRTStream(_In_ CViosndMiniportWaveRT *Miniport,
@@ -445,7 +446,13 @@ class CViosndMiniportWaveRTStream : public IMiniportWaveRTStreamNotification,
     LONGLONG m_QpcFrequency;
     ULONGLONG m_FallbackMonitorStartPosition;
     LONGLONG m_FallbackMonitorStartQpc;
-    PKEVENT m_NotificationEvent;
+    struct Notification
+    {
+        LIST_ENTRY Link;
+        PKEVENT Event;
+    };
+    LIST_ENTRY m_Notifications;
+    Notification *FindNotification(_In_ PKEVENT Event);
     KEVENT m_StopEvent;
     KEVENT m_KickEvent;
     HANDLE m_ThreadHandle;
@@ -458,6 +465,8 @@ class CViosndMiniportWaveRTStream : public IMiniportWaveRTStreamNotification,
                             _Out_ ULONG *ActualSize,
                             _Out_ ULONG *OffsetFromFirstPage,
                             _Out_ MEMORY_CACHING_TYPE *CacheType);
+    NTSTATUS SetStateLocked(_In_ KSSTATE State);
+    VOID ResetStream();
     NTSTATUS ConfigurePcm();
     NTSTATUS StopPcm();
     NTSTATUS QueueRenderPackets(_In_ BOOLEAN AllowSilence);
@@ -518,9 +527,10 @@ CViosndMiniportWaveRTStream::CViosndMiniportWaveRTStream(_In_ CViosndMiniportWav
       m_CaptureInFlight(0), m_CaptureOverflows(0), m_CaptureStallLoops(0), m_RenderPositionQueries(0),
       m_CapturePositionQueries(0), m_CaptureReadPackets(0), m_RenderIoFreeCount(0), m_RenderFallbackBuffer(NULL),
       m_CaptureIoFreeCount(0), m_Position(0), m_RunStartPosition(0), m_RunStartQpc(0), m_QpcFrequency(0),
-      m_FallbackMonitorStartPosition(0), m_FallbackMonitorStartQpc(0), m_NotificationEvent(NULL), m_ThreadHandle(NULL),
+      m_FallbackMonitorStartPosition(0), m_FallbackMonitorStartQpc(0), m_ThreadHandle(NULL),
       m_RenderFallbackActive(FALSE), m_RenderFallbackAttempted(FALSE)
 {
+    InitializeListHead(&m_Notifications);
     KeInitializeSpinLock(&m_PacketLock);
     KeInitializeEvent(&m_StopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&m_KickEvent, SynchronizationEvent, FALSE);
@@ -577,6 +587,11 @@ CViosndMiniportWaveRTStream::Release()
         {
             FreeAudioBuffer(m_Mdl, m_BufferSize);
         }
+        while (!IsListEmpty(&m_Notifications))
+        {
+            PLIST_ENTRY entry = RemoveHeadList(&m_Notifications);
+            ExFreePoolWithTag(CONTAINING_RECORD(entry, Notification, Link), VIOSND_POOL_TAG);
+        }
         m_Miniport->Release();
         this->~CViosndMiniportWaveRTStream();
         ExFreePoolWithTag(this, VIOSND_POOL_TAG);
@@ -603,9 +618,9 @@ VOID CViosndMiniportWaveRTStream::SignalNotification()
 {
     KIRQL irql;
     KeAcquireSpinLock(&m_PacketLock, &irql);
-    if (m_NotificationEvent != NULL)
+    for (PLIST_ENTRY entry = m_Notifications.Flink; entry != &m_Notifications; entry = entry->Flink)
     {
-        KeSetEvent(m_NotificationEvent, IO_NO_INCREMENT, FALSE);
+        KeSetEvent(CONTAINING_RECORD(entry, Notification, Link)->Event, IO_NO_INCREMENT, FALSE);
     }
     KeReleaseSpinLock(&m_PacketLock, irql);
 }
@@ -1259,9 +1274,13 @@ CViosndMiniportWaveRTStream::ConfigurePcm()
         m_RunStartQpc = KeQueryPerformanceCounter(&frequency).QuadPart;
         m_QpcFrequency = frequency.QuadPart;
     }
-    else if (m_Prepared)
+    else if (m_Prepared && status != STATUS_IO_TIMEOUT)
     {
-        (VOID) StopPcm();
+        NTSTATUS cleanup = StopPcm();
+        if (!NT_SUCCESS(cleanup))
+        {
+            return cleanup;
+        }
     }
     return status;
 }
@@ -1458,8 +1477,48 @@ static VOID ViosndRenderThread(_In_ PVOID Context)
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
+VOID ViosndQuiesceStreams(_Inout_ VIOSND_STREAMS *Streams)
+{
+    for (auto stream : Streams->Active)
+    {
+        if (stream != NULL)
+        {
+            KeSetEvent(&stream->m_StopEvent, IO_NO_INCREMENT, FALSE);
+        }
+    }
+    for (auto &stream : Streams->Active)
+    {
+        if (stream == NULL)
+        {
+            continue;
+        }
+        stream->StopRenderWorker();
+        // Only free unused pool entries here. Reset returns the in-flight I/O.
+        stream->FreeRenderIoPool();
+        stream->FreeCaptureIoPool();
+        stream->ResetStream();
+        stream->m_StreamStatus = Streams->Removed ? STATUS_DEVICE_REMOVED : STATUS_DEVICE_NOT_READY;
+        stream->SignalNotification();
+        stream = NULL;
+    }
+}
+
 STDMETHODIMP_(NTSTATUS)
 CViosndMiniportWaveRTStream::SetState(_In_ KSSTATE State)
+{
+    VIOSND_STREAMS *streams = ViosndGetStreams(m_Device);
+    KeWaitForSingleObject(&streams->Mutex, Executive, KernelMode, FALSE, NULL);
+    NTSTATUS status = streams->Removed ? STATUS_DEVICE_REMOVED : SetStateLocked(State);
+    if (status == STATUS_IO_TIMEOUT)
+    {
+        // START may complete after a timeout. Reset before any stream can reuse the queues.
+        ViosndStopTransport(m_Device, FALSE);
+    }
+    KeReleaseMutex(&streams->Mutex, FALSE);
+    return status;
+}
+
+NTSTATUS CViosndMiniportWaveRTStream::SetStateLocked(_In_ KSSTATE State)
 {
     NTSTATUS status;
     if (State == KSSTATE_RUN)
@@ -1474,6 +1533,18 @@ CViosndMiniportWaveRTStream::SetState(_In_ KSSTATE State)
             return STATUS_INVALID_DEVICE_STATE;
         }
 
+        auto &owner = ViosndGetStreams(m_Device)->Active[m_Capture ? VIRTIO_SND_D_INPUT : VIRTIO_SND_D_OUTPUT];
+        if (owner != NULL && owner != this)
+        {
+            return STATUS_DEVICE_BUSY;
+        }
+        // Rebuild the transport on the first RUN after error recovery.
+        status = ViosndInitializeDevice(m_Device);
+        if (!NT_SUCCESS(status))
+        {
+            return status;
+        }
+        owner = this;
         status = m_Capture ? AllocateCaptureIoPool() : AllocateRenderIoPool();
         if (!NT_SUCCESS(status))
         {
@@ -1491,9 +1562,9 @@ CViosndMiniportWaveRTStream::SetState(_In_ KSSTATE State)
         status = StartRenderWorker();
         if (!NT_SUCCESS(status))
         {
-            (VOID) StopPcm();
+            NTSTATUS cleanup = StopPcm();
             m_State = oldState;
-            return status;
+            return NT_SUCCESS(cleanup) ? status : cleanup;
         }
         KeSetEvent(&m_KickEvent, IO_NO_INCREMENT, FALSE);
         return STATUS_SUCCESS;
@@ -1501,6 +1572,11 @@ CViosndMiniportWaveRTStream::SetState(_In_ KSSTATE State)
 
     // Stop submissions before STOP, then RELEASE to return all queued buffers.
     StopRenderWorker();
+    if (m_StreamStatus == STATUS_IO_TIMEOUT)
+    {
+        // The worker can also time out while switching render formats.
+        return STATUS_IO_TIMEOUT;
+    }
     if (m_Prepared || m_CaptureInFlight != 0 || (!m_Capture && m_OutstandingWrites != 0))
     {
         status = StopPcm();
@@ -1514,24 +1590,34 @@ CViosndMiniportWaveRTStream::SetState(_In_ KSSTATE State)
     m_State = State;
     if (State == KSSTATE_STOP)
     {
-        KIRQL irql;
-        KeAcquireSpinLock(&m_PacketLock, &irql);
-        m_PacketNumber = 0;
-        m_LastOsWritePacket = MAXULONG;
-        m_WritePacketSeen = FALSE;
-        m_EosSet = FALSE;
-        m_NextSubmitPacket = 0;
-        m_NextReadPacket = 0;
-        m_EosPacketNumber = MAXULONG;
-        m_EosPacketLength = 0;
-        m_OutstandingWrites = 0;
-        m_RenderFallbackActive = FALSE;
-        m_RenderFallbackAttempted = FALSE;
-        m_StreamStatus = STATUS_SUCCESS;
-        m_Position = 0;
-        KeReleaseSpinLock(&m_PacketLock, irql);
+        ResetStream();
     }
     return STATUS_SUCCESS;
+}
+
+VOID CViosndMiniportWaveRTStream::ResetStream()
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&m_PacketLock, &irql);
+    m_State = KSSTATE_STOP;
+    m_Started = FALSE;
+    m_Prepared = FALSE;
+    m_CaptureInFlight = 0;
+    m_PacketNumber = 0;
+    m_LastOsWritePacket = MAXULONG;
+    m_WritePacketSeen = FALSE;
+    m_EosSet = FALSE;
+    m_NextSubmitPacket = 0;
+    m_NextReadPacket = 0;
+    m_EosPacketNumber = MAXULONG;
+    m_EosPacketLength = 0;
+    m_OutstandingWrites = 0;
+    m_RenderFallbackActive = FALSE;
+    m_RenderFallbackAttempted = FALSE;
+    m_StreamStatus = STATUS_SUCCESS;
+    m_Position = 0;
+    m_RunStartQpc = 0;
+    KeReleaseSpinLock(&m_PacketLock, irql);
 }
 
 STDMETHODIMP_(NTSTATUS)
@@ -1677,14 +1763,27 @@ CViosndMiniportWaveRTStream::FreeAudioBuffer(_In_opt_ PMDL AudioBufferMdl, _In_ 
 
     if (AudioBufferMdl == m_Mdl)
     {
-        (VOID) SetState(KSSTATE_STOP);
-        FreeRenderIoPool();
-        FreeCaptureIoPool();
+        VIOSND_STREAMS *streams = ViosndGetStreams(m_Device);
+        KeWaitForSingleObject(&streams->Mutex, Executive, KernelMode, FALSE, NULL);
+        auto &owner = streams->Active[m_Capture ? VIRTIO_SND_D_INPUT : VIRTIO_SND_D_OUTPUT];
+        if (owner == this)
+        {
+            if (!NT_SUCCESS(SetStateLocked(KSSTATE_STOP)))
+            {
+                // FreeAudioBuffer cannot report a failed STOP/RELEASE. Revoke DMA
+                // ownership before letting the last stream reference go.
+                ViosndStopTransport(m_Device, FALSE);
+            }
+            FreeRenderIoPool();
+            FreeCaptureIoPool();
+            owner = NULL;
+        }
         m_Mdl = NULL;
         m_Buffer = NULL;
         m_BufferSize = 0;
         m_NotificationCount = 0;
         m_PacketSize = 0;
+        KeReleaseMutex(&streams->Mutex, FALSE);
     }
 
     if (AudioBufferMdl != NULL)
@@ -1736,12 +1835,43 @@ CViosndMiniportWaveRTStream::FreeBufferWithNotification(_In_ PMDL AudioBufferMdl
     FreeAudioBuffer(AudioBufferMdl, BufferSize);
 }
 
+// Caller holds m_PacketLock, also used while signaling to serialize unregistration.
+CViosndMiniportWaveRTStream::Notification *CViosndMiniportWaveRTStream::FindNotification(_In_ PKEVENT Event)
+{
+    for (PLIST_ENTRY entry = m_Notifications.Flink; entry != &m_Notifications; entry = entry->Flink)
+    {
+        Notification *item = CONTAINING_RECORD(entry, Notification, Link);
+        if (item->Event == Event)
+        {
+            return item;
+        }
+    }
+    return NULL;
+}
+
 STDMETHODIMP_(NTSTATUS)
 CViosndMiniportWaveRTStream::RegisterNotificationEvent(_In_ PKEVENT NotificationEvent)
 {
+    if (NotificationEvent == NULL)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Notification *item = (Notification *)ExAllocatePoolUninitialized(NonPagedPoolNx, sizeof(*item), VIOSND_POOL_TAG);
+    if (item == NULL)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    item->Event = NotificationEvent;
+
     KIRQL irql;
     KeAcquireSpinLock(&m_PacketLock, &irql);
-    m_NotificationEvent = NotificationEvent;
+    if (FindNotification(NotificationEvent) != NULL)
+    {
+        KeReleaseSpinLock(&m_PacketLock, irql);
+        ExFreePoolWithTag(item, VIOSND_POOL_TAG);
+        return STATUS_OBJECT_NAME_COLLISION;
+    }
+    InsertTailList(&m_Notifications, &item->Link);
     KeReleaseSpinLock(&m_PacketLock, irql);
     return STATUS_SUCCESS;
 }
@@ -1751,11 +1881,17 @@ CViosndMiniportWaveRTStream::UnregisterNotificationEvent(_In_ PKEVENT Notificati
 {
     KIRQL irql;
     KeAcquireSpinLock(&m_PacketLock, &irql);
-    if (m_NotificationEvent == NotificationEvent)
+    Notification *item = FindNotification(NotificationEvent);
+    if (item != NULL)
     {
-        m_NotificationEvent = NULL;
+        RemoveEntryList(&item->Link);
     }
     KeReleaseSpinLock(&m_PacketLock, irql);
+    if (item == NULL)
+    {
+        return STATUS_NOT_FOUND;
+    }
+    ExFreePoolWithTag(item, VIOSND_POOL_TAG);
     return STATUS_SUCCESS;
 }
 
@@ -1895,6 +2031,7 @@ _IRQL_requires_max_(PASSIVE_LEVEL) STDMETHODIMP_(NTSTATUS) CViosndMiniportWaveRT
 CViosndMiniportWaveRT::CViosndMiniportWaveRT(_In_ PVIOSND_DEVICE Device, _In_ ULONG StreamId, _In_ BOOLEAN Capture)
     : m_RefCount(1), m_Device(Device), m_StreamId(StreamId), m_Capture(Capture), m_Port(NULL), m_RenderPins{}
 {
+    ViosndReferenceDevice(m_Device);
     m_Descriptor = Capture ? ViosndCaptureFilterDescriptor : ViosndRenderFilterDescriptor;
     if (ViosndSupportsRate(Device, Capture, VIOSND_CD_SAMPLE_RATE))
     {
@@ -1940,6 +2077,7 @@ CViosndMiniportWaveRT::Release()
     LONG count = InterlockedDecrement(&m_RefCount);
     if (count == 0)
     {
+        ViosndDereferenceDevice(m_Device);
         this->~CViosndMiniportWaveRT();
         ExFreePoolWithTag(this, VIOSND_POOL_TAG);
     }

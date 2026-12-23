@@ -1,7 +1,5 @@
 #include "precomp.h"
 
-static PVIOSND_DEVICE g_ViosndDevice;
-
 #define VIOSND_ENDPOINT_ROLE_RENDER  0u
 #define VIOSND_ENDPOINT_ROLE_CAPTURE 1u
 #define VIOSND_ENDPOINT_ROLE_BOTH    2u
@@ -270,6 +268,12 @@ extern "C" NTSTATUS XcbVirtioAudioStartDevice(_In_ PDEVICE_OBJECT DeviceObject,
     BOOLEAN enableRender;
     BOOLEAN enableCapture;
 
+    PVIOSND_DEVICE_EXTENSION extension = (PVIOSND_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
+    if (extension->Device != NULL)
+    {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
     status = PcGetPhysicalDeviceObject(DeviceObject, &physicalDeviceObject);
     if (!NT_SUCCESS(status))
     {
@@ -315,13 +319,14 @@ extern "C" NTSTATUS XcbVirtioAudioStartDevice(_In_ PDEVICE_OBJECT DeviceObject,
         return status;
     }
 
-    if (NT_SUCCESS(status) && enableRender && !streams.HasRender)
+    // BOTH exposes every supported direction. Only an explicit role requires a particular stream.
+    if (endpointRole == VIOSND_ENDPOINT_ROLE_RENDER && !streams.HasRender)
     {
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         ViosndWriteDeviceInitDiag(physicalDeviceObject, L"MissingRenderStream", status);
     }
 
-    if (NT_SUCCESS(status) && enableCapture && !streams.HasCapture)
+    if (endpointRole == VIOSND_ENDPOINT_ROLE_CAPTURE && !streams.HasCapture)
     {
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         ViosndWriteDeviceInitDiag(physicalDeviceObject, L"MissingCaptureStream", status);
@@ -386,7 +391,7 @@ extern "C" NTSTATUS XcbVirtioAudioStartDevice(_In_ PDEVICE_OBJECT DeviceObject,
         return status;
     }
 
-    g_ViosndDevice = device;
+    extension->Device = device;
     ViosndWriteDeviceInitDiag(physicalDeviceObject, L"Started", status);
     return status;
 }
