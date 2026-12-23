@@ -130,10 +130,6 @@ class VioGpuAdapter : IVioGpuPCI
     {
         return m_PciResources.GetPciBar(0)->GetPA();
     }
-    SIZE_T GetFrameSegmentSize(void)
-    {
-        return m_FrameSegment.GetSize();
-    }
     PDXGKRNL_INTERFACE GetDxgkInterface(void);
 
     PVIDEO_MODE_INFORMATION GetModeInfo(UINT idx)
@@ -179,7 +175,10 @@ class VioGpuAdapter : IVioGpuPCI
     NTSTATUS UpdateChildStatus(BOOLEAN connect);
     void SetCustomDisplay(_In_ USHORT xres, _In_ USHORT yres);
     BOOLEAN CreateFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, CURRENT_MODE *pCurrentMode);
+    BOOLEAN CreateFrameBufferObjSync(PVIDEO_MODE_INFORMATION pModeInfo, CURRENT_MODE *pCurrentMode);
     void DestroyFrameBufferObj(BOOLEAN bReset, BOOLEAN bKeepBuffer);
+    void DestroyFrameBufferObjSync(BOOLEAN bReset, BOOLEAN bKeepBuffer);
+    BOOLEAN AllocateFrameSegment(_In_ UINT requiredSize);
     BOOLEAN CreateCursor(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape, _In_ CONST CURRENT_MODE *pCurrentMode);
     BOOLEAN UpdateCursor(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape, _In_ CONST CURRENT_MODE *pCurrentMode);
     void DestroyCursor(void);
@@ -229,6 +228,7 @@ class VioGpuAdapter : IVioGpuPCI
     UINT m_CursorHotY;
     VioGpuMemSegment m_CursorSegment;
     VioGpuMemSegment m_FrameSegment;
+    SIZE_T m_InitialFrameSegmentSize;
     volatile ULONG m_PendingWorks;
     // The ISR and the DPC use the device and the queues only while this is set. It changes only in
     // SwitchInterrupts, under the interrupt lock of each message whenever one can be taken, so an ISR never touches a
