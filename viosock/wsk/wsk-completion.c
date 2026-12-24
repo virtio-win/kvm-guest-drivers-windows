@@ -81,6 +81,12 @@ static NTSTATUS WskGeneralIrpCompletion(_In_ PDEVICE_OBJECT DeviceObject, _In_ P
                 memcpy(Irp->UserBuffer, Irp->AssociatedIrp.SystemBuffer, Irp->IoStatus.Information);
                 opState = wsksFinished;
                 break;
+            case wsksGetOption:
+                // The driver returns the whole VIRTIO_VSOCK_OPT; the caller wants the option length.
+                Ctx->IOSBInformation = ((PVIRTIO_VSOCK_OPT)Irp->AssociatedIrp.SystemBuffer)->optlen;
+                Ctx->UseIOSBInformation = 1;
+                opState = wsksFinished;
+                break;
             case wsksBind:
                 if (Ctx->Socket->Type == WSK_FLAG_LISTEN_SOCKET)
                 {
@@ -138,7 +144,7 @@ static NTSTATUS WskGeneralIrpCompletion(_In_ PDEVICE_OBJECT DeviceObject, _In_ P
                     {
                         Irp->IoStatus.Status = NextIrpStatus;
                         Ctx->MasterIrp = NULL;
-                        IoFreeIrp(NextIrp);
+                        VioWskIrpFree(NextIrp, NULL, FALSE);
                     }
                 }
                 else
@@ -224,13 +230,14 @@ static NTSTATUS WskGeneralIrpCompletion(_In_ PDEVICE_OBJECT DeviceObject, _In_ P
                 break;
             case wsksSend:
             case wsksDisconnect:
-                if (Ctx->Specific.Transfer.NextMdl &&
+                if (Ctx->Specific.Transfer.NextMdl && Ctx->Specific.Transfer.RemainingSize > 0 &&
                     (Irp->IoStatus.Information == Ctx->Specific.Transfer.CurrentMdlSize))
                 {
                     PMDL NextMdl = Ctx->Specific.Transfer.NextMdl;
 
-                    Ctx->Specific.Transfer.CurrentMdlSize = NextMdl->Next ? MmGetMdlByteCount(NextMdl)
-                                                                          : Ctx->Specific.Transfer.LastMdlSize;
+                    Ctx->Specific.Transfer.CurrentMdlSize = (ULONG)min(MmGetMdlByteCount(NextMdl),
+                                                                       Ctx->Specific.Transfer.RemainingSize);
+                    Ctx->Specific.Transfer.RemainingSize -= Ctx->Specific.Transfer.CurrentMdlSize;
                     Irp->IoStatus.Status = VioWskSocketBuildReadWriteSingleMdl(Ctx->Socket,
                                                                                NextMdl,
                                                                                0,
@@ -253,7 +260,7 @@ static NTSTATUS WskGeneralIrpCompletion(_In_ PDEVICE_OBJECT DeviceObject, _In_ P
                 }
                 else if (opState == wsksDisconnect)
                 {
-                    ULONG How = 2; // SD_BOTH
+                    ULONG How = 1; // SD_SEND: a graceful disconnect leaves receive open
 
                     Irp->IoStatus.Status = VioWskSocketBuildIOCTL(Ctx->Socket,
                                                                   IOCTL_SOCKET_SHUTDOWN,
