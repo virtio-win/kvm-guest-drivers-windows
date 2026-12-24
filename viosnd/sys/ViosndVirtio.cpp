@@ -68,6 +68,7 @@ struct _VIOSND_DEVICE
     struct virtqueue *Queues[VIRTIO_SND_VQ_MAX];
     KSPIN_LOCK NotifyLock;
     KEVENT SurpriseRemoval;
+    BOOLEAN FunctionResetPending;
     KMUTEX ControlQueueMutex;
     KMUTEX TxQueueMutex;
     KMUTEX RxQueueMutex;
@@ -1264,11 +1265,17 @@ VOID ViosndDereferenceDevice(_Inout_ PVIOSND_DEVICE Device)
     }
 }
 
-static BOOLEAN ViosndStopRemovedDevice(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRemoved)
+static BOOLEAN ViosndStopRemovedDevice(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLEAN BarsAvailable)
 {
+    // Do not overlap a pending FLR or mistake temporary loss of PCI access for removal.
+    if (Device->FunctionResetPending)
+    {
+        return FALSE;
+    }
+
     USHORT vendor;
     int result = ViosndReadPciConfig(Device, 0, &vendor, sizeof(vendor));
-    if (SurpriseRemoved && result != 0)
+    if (BarsAvailable && result != 0)
     {
         // Retry a short read while we still own the BARs.
         result = ViosndReadPciConfig(Device, 0, &vendor, sizeof(vendor));
@@ -1278,7 +1285,12 @@ static BOOLEAN ViosndStopRemovedDevice(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLE
         return TRUE;
     }
 
-    if (SurpriseRemoved && result == 0 && vendor == Device->PciHeader.VendorID)
+    if (result == 0 && vendor != Device->PciHeader.VendorID)
+    {
+        return FALSE;
+    }
+
+    if (BarsAvailable && result == 0)
     {
         // The shared modern reset polls indefinitely. Bound the wait on the PnP thread.
         ULONG_PTR statusRegister = Device->Vdev.common != NULL ? (ULONG_PTR)&Device->Vdev.common->device_status
@@ -1289,7 +1301,7 @@ static BOOLEAN ViosndStopRemovedDevice(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLE
         {
             if (ViosndReadPciConfig(Device, 0, &vendor, sizeof(vendor)) != 0)
             {
-                return FALSE;
+                break;
             }
             if (vendor == PCI_INVALID_VENDORID)
             {
@@ -1305,14 +1317,14 @@ static BOOLEAN ViosndStopRemovedDevice(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLE
             }
             if (KeQueryInterruptTime() - started >= VIOSND_RESET_TIMEOUT_MS * 10000ULL)
             {
-                return FALSE;
+                break;
             }
             ViosndSleep(Device, 1);
         }
     }
 
-    // The BARs are no longer ours on REMOVE_DEVICE. Only the bus can reset
-    // the function if presence or completion of the first reset was uncertain.
+    // Try FLR before handing the device back to the bus. After surprise
+    // removal, REMOVE_DEVICE can retry through the PDO without touching BARs.
     DEVICE_RESET_INTERFACE_STANDARD reset = {};
     NTSTATUS status = ViosndQueryBusInterface(Device,
                                               &GUID_DEVICE_RESET_INTERFACE_STANDARD,
@@ -1323,11 +1335,14 @@ static BOOLEAN ViosndStopRemovedDevice(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLE
         return FALSE;
     }
 
-    BOOLEAN stopped = reset.DeviceReset != NULL &&
-                      (reset.SupportedResetTypes & (1u << FunctionLevelDeviceReset)) != 0 &&
-                      reset.DeviceReset(reset.Context, FunctionLevelDeviceReset, 0, NULL) == STATUS_SUCCESS;
+    status = STATUS_NOT_SUPPORTED;
+    if (reset.DeviceReset != NULL && (reset.SupportedResetTypes & (1u << FunctionLevelDeviceReset)) != 0)
+    {
+        status = reset.DeviceReset(reset.Context, FunctionLevelDeviceReset, 0, NULL);
+        Device->FunctionResetPending = status == STATUS_PENDING;
+    }
     reset.InterfaceDereference(reset.Context);
-    return stopped;
+    return status == STATUS_SUCCESS;
 }
 
 // Called with Streams.Mutex held after reset or confirmed device absence.
@@ -1336,10 +1351,10 @@ static VOID ViosndFreeTransport(_Inout_ PVIOSND_DEVICE Device)
     if (Device->VirtioInitialized)
     {
         VirtIOSystemOps offlineOps;
-        if (KeReadStateEvent(&Device->SurpriseRemoval))
+        if (Device->Streams.Removed || KeReadStateEvent(&Device->SurpriseRemoval))
         {
-            // Queue deletion normally writes the queue selector and legacy PFN.
-            // Suppress these writes even if the device was present at reset.
+            // Queue deletion must not write the queue selector or legacy PFN
+            // after a bus reset, device disappearance or BAR unmapping.
             offlineOps = ViosndSystemOps;
             offlineOps.vdev_write_word = [](ULONG_PTR, u16) {};
             offlineOps.vdev_write_dword = [](ULONG_PTR, u32) {};
@@ -1409,18 +1424,19 @@ VOID ViosndStopTransport(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRem
     ViosndQuiesceStreams(&Device->Streams);
     if (Device->VirtioInitialized)
     {
-        if (KeReadStateEvent(&Device->SurpriseRemoval))
+        if (Device->Streams.Removed)
         {
-            if (!Device->Streams.Removed)
-            {
-                // A stream error raced PnP. Leave reset and DMA cleanup to PnP.
-                return;
-            }
-            if (!ViosndStopRemovedDevice(Device, SurpriseRemoved))
+            BOOLEAN barsAvailable = SurpriseRemoved || !KeReadStateEvent(&Device->SurpriseRemoval);
+            if (!ViosndStopRemovedDevice(Device, barsAvailable))
             {
                 // Neither a completed reset nor absence has been confirmed.
                 return;
             }
+        }
+        else if (KeReadStateEvent(&Device->SurpriseRemoval))
+        {
+            // A stream error raced PnP. Leave reset and DMA cleanup to PnP.
+            return;
         }
         else
         {
@@ -1512,7 +1528,9 @@ BOOLEAN ViosndDestroyDevice(_In_opt_ PVIOSND_DEVICE Device, _In_ BOOLEAN Surpris
 
     if (Device->VirtioInitialized)
     {
-        // Transfer the FDO's reference to the driver before PortCls deletes the FDO.
+        // Transfer the FDO's reference before PortCls deletes it. Unloading the
+        // driver cannot stop DMA. Without a confirmed reset, these buffers may
+        // have to stay pinned until reboot to prevent DMA into recycled memory.
         VIOSND_LOG(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "viosnd: DMA stop unconfirmed on removal\n");
         Device->DeviceObject = NULL;
         Device->PhysicalDeviceObject = NULL;
