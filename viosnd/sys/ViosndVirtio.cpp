@@ -11,6 +11,7 @@ extern "C"
 
 #define VIOSND_MAX_BARS                PCI_TYPE0_ADDRESSES
 #define VIOSND_CONTROL_TIMEOUT_MS      5000u
+#define VIOSND_RESET_TIMEOUT_MS        1000u
 #define VIOSND_CONTROL_POLL_DELAY_US   1000u
 #define VIOSND_CONTROL_RENOTIFY_US     100000u
 #define VIOSND_MAX_PCM_STREAMS         64u
@@ -1194,14 +1195,35 @@ static BOOLEAN ViosndStopRemovedDevice(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLE
 
     if (SurpriseRemoved && result == 0 && vendor == Device->PciHeader.VendorID)
     {
-        virtio_device_reset(&Device->Vdev);
-        // VirtIO can leave the reset poll early if PCI configuration becomes unreadable.
-        if (ViosndReadPciConfig(Device, 0, &vendor, sizeof(vendor)) != 0)
+        // The shared modern reset polls indefinitely. Bound the wait on the PnP thread.
+        ULONG_PTR statusRegister = Device->Vdev.common != NULL ? (ULONG_PTR)&Device->Vdev.common->device_status
+                                                               : Device->Vdev.addr + VIRTIO_PCI_STATUS;
+        ViosndWriteByte(statusRegister, 0);
+        ULONGLONG started = KeQueryInterruptTime();
+        for (;;)
         {
-            return FALSE;
+            if (ViosndReadPciConfig(Device, 0, &vendor, sizeof(vendor)) != 0)
+            {
+                return FALSE;
+            }
+            if (vendor == PCI_INVALID_VENDORID)
+            {
+                return TRUE;
+            }
+            if (vendor != Device->PciHeader.VendorID)
+            {
+                return FALSE;
+            }
+            if (virtio_get_status(&Device->Vdev) == 0)
+            {
+                return TRUE;
+            }
+            if (KeQueryInterruptTime() - started >= VIOSND_RESET_TIMEOUT_MS * 10000ULL)
+            {
+                return FALSE;
+            }
+            ViosndSleep(Device, 1);
         }
-        return vendor == PCI_INVALID_VENDORID ||
-               (vendor == Device->PciHeader.VendorID && virtio_get_status(&Device->Vdev) == 0);
     }
 
     // The BARs are no longer ours on REMOVE_DEVICE. Only the bus can reset
