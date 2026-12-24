@@ -1,0 +1,152 @@
+;/*++
+;
+;INX_COPYRIGHT_1
+;INX_COPYRIGHT_2
+;
+;Module Name:
+;    viosnd.inf
+;
+;Abstract:
+;    VirtIO Audio driver installation file.
+;
+;--*/
+
+[Version]
+Signature       = "$WINDOWS NT$"
+Class           = MEDIA
+ClassGuid       = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider        = %VENDOR%
+CatalogFile     = viosnd.cat
+PnpLockdown     = 1
+DriverVer       = 01/01/2008,0.0.0.1 ; this line will be replaced with stampinf
+
+[DestinationDirs]
+DefaultDestDir = INX_PLATFORM_DRIVERS_DIR
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+viosnd.sys = 1,,
+
+[Manufacturer]
+%VENDOR% = Standard,NT$ARCH$
+
+[Standard.NT$ARCH$]
+; Virtualization.framework's virtio-snd (PCI subsystem id 0x0059) has playback streams only
+; unless the host adds an input stream, so it gets a render-only endpoint role.
+%XcbVirtioAudio.DeviceDesc% = XcbVirtioAudio_Apple_Device, PCI\VEN_1AF4&DEV_1059&SUBSYS_00591AF4
+%XcbVirtioAudio.DeviceDesc% = XcbVirtioAudio_Device, PCI\VEN_1AF4&DEV_1059&SUBSYS_1100_INX_SUBSYS_VENDOR_ID&REV_01, PCI\VEN_1AF4&DEV_1059
+
+[XcbVirtioAudio_Device.NT]
+CopyFiles = XcbVirtioAudio_CopyFiles
+
+[XcbVirtioAudio_Device.NT.HW]
+AddReg = XcbVirtioAudio_AddReg, XcbVirtioAudio_Role_Both
+
+[XcbVirtioAudio_Apple_Device.NT]
+CopyFiles = XcbVirtioAudio_CopyFiles
+
+[XcbVirtioAudio_Apple_Device.NT.HW]
+AddReg = XcbVirtioAudio_AddReg, XcbVirtioAudio_Role_Render
+
+[XcbVirtioAudio_Device.NT.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_WaveOut%,     XcbVirtioAudio.I.WaveOut
+AddInterface = %KSCATEGORY_RENDER%,   %KSNAME_WaveOut%,     XcbVirtioAudio.I.WaveOut
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_WaveOut%,     XcbVirtioAudio.I.WaveOut
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_TopologyOut%, XcbVirtioAudio.I.TopologyOut
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME_TopologyOut%, XcbVirtioAudio.I.TopologyOut
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_WaveIn%,      XcbVirtioAudio.I.WaveIn
+AddInterface = %KSCATEGORY_CAPTURE%,  %KSNAME_WaveIn%,      XcbVirtioAudio.I.WaveIn
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_WaveIn%,      XcbVirtioAudio.I.WaveIn
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_TopologyIn%,  XcbVirtioAudio.I.TopologyIn
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME_TopologyIn%,  XcbVirtioAudio.I.TopologyIn
+
+[XcbVirtioAudio_Apple_Device.NT.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_WaveOut%,     XcbVirtioAudio.I.WaveOut
+AddInterface = %KSCATEGORY_RENDER%,   %KSNAME_WaveOut%,     XcbVirtioAudio.I.WaveOut
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_WaveOut%,     XcbVirtioAudio.I.WaveOut
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_TopologyOut%, XcbVirtioAudio.I.TopologyOut
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME_TopologyOut%, XcbVirtioAudio.I.TopologyOut
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_WaveIn%,      XcbVirtioAudio.I.WaveIn
+AddInterface = %KSCATEGORY_CAPTURE%,  %KSNAME_WaveIn%,      XcbVirtioAudio.I.WaveIn
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_WaveIn%,      XcbVirtioAudio.I.WaveIn
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_TopologyIn%,  XcbVirtioAudio.I.TopologyIn
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME_TopologyIn%,  XcbVirtioAudio.I.TopologyIn
+
+[XcbVirtioAudio_CopyFiles]
+viosnd.sys
+
+[XcbVirtioAudio_AddReg]
+HKR,Interrupt Management,,0x00000010
+HKR,Interrupt Management\MessageSignaledInterruptProperties,,0x00000010
+HKR,Interrupt Management\MessageSignaledInterruptProperties,MSISupported,0x00010001,1
+HKR,Interrupt Management\MessageSignaledInterruptProperties,MessageNumberLimit,0x00010001,4
+
+[XcbVirtioAudio_Role_Both]
+HKR,,EndpointRole,0x00010001,2
+
+[XcbVirtioAudio_Role_Render]
+HKR,,EndpointRole,0x00010001,0
+
+[XcbVirtioAudio.I.WaveOut]
+AddReg = XcbVirtioAudio.I.WaveOut.AddReg
+
+[XcbVirtioAudio.I.WaveOut.AddReg]
+HKR,,FriendlyName,,%XcbVirtioAudio.WaveOut%
+
+[XcbVirtioAudio.I.TopologyOut]
+AddReg = XcbVirtioAudio.I.TopologyOut.AddReg
+
+[XcbVirtioAudio.I.TopologyOut.AddReg]
+HKR,,FriendlyName,,%XcbVirtioAudio.TopologyOut%
+
+[XcbVirtioAudio.I.WaveIn]
+AddReg = XcbVirtioAudio.I.WaveIn.AddReg
+
+[XcbVirtioAudio.I.WaveIn.AddReg]
+HKR,,FriendlyName,,%XcbVirtioAudio.WaveIn%
+
+[XcbVirtioAudio.I.TopologyIn]
+AddReg = XcbVirtioAudio.I.TopologyIn.AddReg
+
+[XcbVirtioAudio.I.TopologyIn.AddReg]
+HKR,,FriendlyName,,%XcbVirtioAudio.TopologyIn%
+HKR,EP\0,%PKEY_AudioEndpoint_Default_VolumeInDb%,0x00010001,0x00000000
+
+[XcbVirtioAudio_Device.NT.Services]
+AddService = viosnd,0x00000002,XcbVirtioAudio_Service_Install
+
+[XcbVirtioAudio_Apple_Device.NT.Services]
+AddService = viosnd,0x00000002,XcbVirtioAudio_Service_Install
+
+[XcbVirtioAudio_Service_Install]
+DisplayName    = %XcbVirtioAudio.Service%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %INX_PLATFORM_DRIVERS_DIR%\viosnd.sys
+AddReg         = DmaRemappingCompatible.Reg
+
+[DmaRemappingCompatible.Reg]
+HKR,Parameters,DmaRemappingCompatible,0x00010001,0
+
+[Strings]
+VENDOR                    = "INX_COMPANY"
+DiskName                  = "INX_PREFIX_VIRTIOVirtIO Audio Installation Disk"
+XcbVirtioAudio.DeviceDesc = "INX_PREFIX_VIRTIOVirtIO Audio Device"
+XcbVirtioAudio.Service    = "INX_PREFIX_VIRTIOVirtIO Audio Service"
+XcbVirtioAudio.WaveOut    = "INX_PREFIX_VIRTIOVirtIO Audio Speaker Wave"
+XcbVirtioAudio.TopologyOut = "INX_PREFIX_VIRTIOVirtIO Audio Speaker"
+XcbVirtioAudio.WaveIn     = "INX_PREFIX_VIRTIOVirtIO Audio Microphone Wave"
+XcbVirtioAudio.TopologyIn = "INX_PREFIX_VIRTIOVirtIO Audio Microphone"
+PKEY_AudioEndpoint_Default_VolumeInDb = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},9"
+KSNAME_WaveOut            = "XCBVirtioAudioWaveOut"
+KSNAME_TopologyOut        = "XCBVirtioAudioTopologyOut"
+KSNAME_WaveIn             = "XCBVirtioAudioWaveIn"
+KSNAME_TopologyIn         = "XCBVirtioAudioTopologyIn"
+KSCATEGORY_AUDIO          = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER         = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_CAPTURE        = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_REALTIME       = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+KSCATEGORY_TOPOLOGY       = "{DDA54A40-1E4C-11D1-A050-405705C10000}"

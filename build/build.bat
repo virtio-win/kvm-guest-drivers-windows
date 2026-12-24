@@ -41,6 +41,7 @@ set BUILD_SPEC=
 set BUILD_ARCH=
 set BUILD_INFO=
 set BUILD_FAILED=
+set ANY_BUILD_FAILED=
 
 rem Analysis Build specific variables
 set CODEQL_FAILED=
@@ -125,6 +126,7 @@ if "%BUILD_SPEC%"=="" (
 ) else (
   call :build_target %BUILD_SPEC%
 )
+if defined ANY_BUILD_FAILED exit /B 1
 goto :eof
 
 rem Figure out which archs we're building
@@ -253,8 +255,11 @@ if /I "!TAG!"=="SDV" (
 :build_arch_done
 popd
 :build_arch_skip
-if not "!BUILD_FAILED!"=="" (
-  goto :fail
+if defined BUILD_FAILED (
+  rem Keep failures across targets without carrying the per-arch flag into the next build.
+  endlocal
+  set ANY_BUILD_FAILED=1
+  exit /B 1
 )
 endlocal
 goto :eof
@@ -361,6 +366,3 @@ for /f "tokens=1,2 delims=_" %%i in (%BUILD_INFO%) do @(
   )
 )
 goto :eof
-
-:fail
-exit /B 1
