@@ -206,6 +206,15 @@ VIOSerialEvtDevicePrepareHardware(IN WDFDEVICE Device,
             TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "Invalid max_nr_ports from device config: 0, using 1\n");
             pContext->consoleConfig.max_nr_ports = 1;
         }
+        else if (pContext->consoleConfig.max_nr_ports > VIOSERIAL_MAX_NR_PORTS)
+        {
+            TraceEvents(TRACE_LEVEL_ERROR,
+                        DBG_INIT,
+                        "max_nr_ports from device config too large: %u, clamping to %u\n",
+                        pContext->consoleConfig.max_nr_ports,
+                        VIOSERIAL_MAX_NR_PORTS);
+            pContext->consoleConfig.max_nr_ports = VIOSERIAL_MAX_NR_PORTS;
+        }
         TraceEvents(TRACE_LEVEL_INFORMATION,
                     DBG_PNP,
                     "VirtIOConsoleConfig->max_nr_ports %d\n",
