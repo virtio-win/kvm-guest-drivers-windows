@@ -875,6 +875,40 @@ static VOID ViosndFreeControlMessage(_Inout_ PVIOSND_DEVICE Device, _In_opt_ PVI
     ExFreePoolWithTag(Message, VIOSND_POOL_TAG);
 }
 
+// QEMU 8.2.2 writes every PCM_INFO record but reports only the status header.
+// Accept this quirk only for an exact match of its initial stream configuration.
+static BOOLEAN ViosndIsQemu82PcmInfo(_In_ const VIRTIO_SND_QUERY_INFO *Query,
+                                     _In_reads_bytes_(Length) const VIRTIO_SND_HDR *Response,
+                                     _In_ ULONG Length)
+{
+    if (Response->code != VIRTIO_SND_S_OK || Query->start_id != 0 || Query->size != sizeof(VIRTIO_SND_PCM_INFO) ||
+        Query->count == 0 || Query->count > VIOSND_MAX_PCM_STREAMS ||
+        Length != sizeof(*Response) + Query->count * sizeof(VIRTIO_SND_PCM_INFO))
+    {
+        return FALSE;
+    }
+
+    VIRTIO_SND_PCM_INFO expected = {};
+    expected.formats = (1ULL << VIRTIO_SND_PCM_FMT_S8) | (1ULL << VIRTIO_SND_PCM_FMT_U8) |
+                       (1ULL << VIRTIO_SND_PCM_FMT_S16) | (1ULL << VIRTIO_SND_PCM_FMT_U16) |
+                       (1ULL << VIRTIO_SND_PCM_FMT_S32) | (1ULL << VIRTIO_SND_PCM_FMT_U32) |
+                       (1ULL << VIRTIO_SND_PCM_FMT_FLOAT);
+    expected.rates = (1ULL << (VIRTIO_SND_PCM_RATE_384000 + 1)) - 1;
+    expected.channels_min = 1;
+    expected.channels_max = 2;
+
+    const u8 *records = (const u8 *)(Response + 1);
+    for (ULONG i = 0; i < Query->count; ++i)
+    {
+        expected.direction = i < (Query->count + 1) / 2 ? VIRTIO_SND_D_OUTPUT : VIRTIO_SND_D_INPUT;
+        if (!RtlEqualMemory(records + i * sizeof(expected), &expected, sizeof(expected)))
+        {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
 _Success_(return >= 0) static NTSTATUS ViosndControlCommand(_Inout_ PVIOSND_DEVICE Device,
                                                             _In_reads_bytes_(RequestLength) const VOID *Request,
                                                             _In_ ULONG RequestLength,
@@ -917,6 +951,15 @@ _Success_(return >= 0) static NTSTATUS ViosndControlCommand(_Inout_ PVIOSND_DEVI
     message->RequestLength = RequestLength;
     message->ResponseLength = ResponseLength;
     RtlCopyMemory(message->RequestVa, Request, RequestLength);
+    BOOLEAN pcmInfo = RequestLength == sizeof(VIRTIO_SND_QUERY_INFO) &&
+                      ((const VIRTIO_SND_HDR *)Request)->code == VIRTIO_SND_R_PCM_INFO;
+    if (pcmInfo)
+    {
+        // A partial write must not match the zero padding of a complete record.
+        RtlFillMemory((PUCHAR)message->ResponseVa + sizeof(VIRTIO_SND_HDR),
+                      ResponseLength - sizeof(VIRTIO_SND_HDR),
+                      0xA5);
+    }
     KeMemoryBarrier();
 
     sg[0].physAddr = message->RequestPa;
@@ -957,13 +1000,21 @@ _Success_(return >= 0) static NTSTATUS ViosndControlCommand(_Inout_ PVIOSND_DEVI
         used = virtqueue_get_buf(Device->Queues[VIRTIO_SND_VQ_CONTROL], &usedLength);
         if (used != NULL)
         {
-            if (used != message || usedLength != ResponseLength)
+            BOOLEAN shortPcmInfo = pcmInfo && usedLength == sizeof(VIRTIO_SND_HDR);
+            if (used != message || (usedLength != ResponseLength && !shortPcmInfo))
             {
                 status = STATUS_DEVICE_PROTOCOL_ERROR;
                 goto Exit;
             }
             KeMemoryBarrier();
             RtlCopyMemory(Response, message->ResponseVa, ResponseLength);
+            if (shortPcmInfo && !ViosndIsQemu82PcmInfo((const VIRTIO_SND_QUERY_INFO *)Request,
+                                                       (const VIRTIO_SND_HDR *)Response,
+                                                       ResponseLength))
+            {
+                status = STATUS_DEVICE_PROTOCOL_ERROR;
+                goto Exit;
+            }
             if (((const VIRTIO_SND_HDR *)Request)->code >= VIRTIO_SND_R_PCM_INFO)
             {
                 VIOSND_LOG(DPFLTR_IHVDRIVER_ID,
