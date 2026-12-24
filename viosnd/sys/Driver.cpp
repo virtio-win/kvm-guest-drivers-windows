@@ -23,6 +23,7 @@ extern "C" NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_
     NTSTATUS status;
 
     ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
+    ViosndInitializeDeferredDevices();
 
     status = PcInitializeAdapterDriver(DriverObject, RegistryPath, XcbVirtioAudioAddDevice);
 

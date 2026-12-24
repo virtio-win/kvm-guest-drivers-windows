@@ -7,6 +7,7 @@ extern "C"
 #include "VirtIO.h"
 }
 
+#include <devpkey.h>
 #include <wdmguid.h>
 
 #define VIOSND_MAX_BARS                PCI_TYPE0_ADDRESSES
@@ -48,6 +49,9 @@ typedef struct _VIOSND_EVENT_BUFFER
 struct _VIOSND_DEVICE
 {
     LONG References;
+    PVIOSND_DEVICE DeferredNext;
+    WCHAR InstanceId[200]; // MAX_DEVICE_ID_LEN, including the terminator.
+    ULONG InstanceIdSize;
     VIOSND_STREAMS Streams;
     PDEVICE_OBJECT DeviceObject;
     PDEVICE_OBJECT PhysicalDeviceObject;
@@ -75,6 +79,16 @@ struct _VIOSND_DEVICE
     VIOSND_EVENT_BUFFER EventBuffers[VIOSND_EVENT_BUFFER_COUNT];
     ULONG EventBufferCount;
 };
+
+static FAST_MUTEX ViosndDeferredLock;
+static PVIOSND_DEVICE ViosndDeferredDevices;
+
+VOID ViosndInitializeDeferredDevices()
+{
+    ExInitializeFastMutex(&ViosndDeferredLock);
+}
+
+static VOID ViosndReclaimDeferredDevices(_Inout_ PVIOSND_DEVICE Device);
 
 static NTSTATUS ViosndPnpCompletion(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp, _In_ PVOID Context)
 {
@@ -662,6 +676,10 @@ static NTSTATUS ViosndInitVirtio(_Inout_ PVIOSND_DEVICE Device)
     }
 
     virtio_device_reset(&Device->Vdev);
+    if (Device->InstanceIdSize != 0 && virtio_get_status(&Device->Vdev) == 0)
+    {
+        ViosndReclaimDeferredDevices(Device);
+    }
     virtio_add_status(&Device->Vdev, VIRTIO_CONFIG_S_ACKNOWLEDGE);
     virtio_add_status(&Device->Vdev, VIRTIO_CONFIG_S_DRIVER);
 
@@ -1174,6 +1192,22 @@ ViosndCreateDevice(_In_ PDEVICE_OBJECT DeviceObject,
     if (device->PhysicalDeviceObject != NULL)
     {
         ObReferenceObject(device->PhysicalDeviceObject);
+
+        // Cache the instance ID while the PDO is live. Never match on a reused pointer.
+        DEVPROPTYPE type;
+        ULONG size;
+        if (NT_SUCCESS(IoGetDevicePropertyData(PhysicalDeviceObject,
+                                               &DEVPKEY_Device_InstanceId,
+                                               LOCALE_NEUTRAL,
+                                               0,
+                                               sizeof(device->InstanceId),
+                                               device->InstanceId,
+                                               &size,
+                                               &type)) &&
+            type == DEVPROP_TYPE_STRING && size > sizeof(WCHAR) && size <= sizeof(device->InstanceId))
+        {
+            device->InstanceIdSize = size;
+        }
     }
 
     status = ViosndQueryBusInterface(device,
@@ -1296,35 +1330,20 @@ static BOOLEAN ViosndStopRemovedDevice(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLE
     return stopped;
 }
 
-// Called with Streams.Mutex held. A reset affects both directions.
-VOID ViosndStopTransport(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRemoved)
+// Called with Streams.Mutex held after reset or confirmed device absence.
+static VOID ViosndFreeTransport(_Inout_ PVIOSND_DEVICE Device)
 {
-    ViosndQuiesceStreams(&Device->Streams);
     if (Device->VirtioInitialized)
     {
         VirtIOSystemOps offlineOps;
         if (KeReadStateEvent(&Device->SurpriseRemoval))
         {
-            if (!Device->Streams.Removed)
-            {
-                // A stream error raced PnP. Leave reset and DMA cleanup to PnP.
-                return;
-            }
-            if (!ViosndStopRemovedDevice(Device, SurpriseRemoved))
-            {
-                // Neither a completed reset nor absence has been confirmed.
-                return;
-            }
             // Queue deletion normally writes the queue selector and legacy PFN.
             // Suppress these writes even if the device was present at reset.
             offlineOps = ViosndSystemOps;
             offlineOps.vdev_write_word = [](ULONG_PTR, u16) {};
             offlineOps.vdev_write_dword = [](ULONG_PTR, u32) {};
             Device->Vdev.system = &offlineOps;
-        }
-        else
-        {
-            virtio_device_reset(&Device->Vdev);
         }
         // Once the device is reset or gone, it no longer owns the descriptors.
         for (ULONG i = VIRTIO_SND_VQ_TX; i <= VIRTIO_SND_VQ_RX; ++i)
@@ -1358,6 +1377,92 @@ VOID ViosndStopTransport(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRem
         Device->EventBuffers[i].EventVa = NULL;
     }
     Device->EventBufferCount = 0;
+
+    if (Device->Streams.Removed)
+    {
+        while (Device->DmaBlocks.Next != NULL)
+        {
+            PSINGLE_LIST_ENTRY entry = PopEntryList(&Device->DmaBlocks);
+            PVIOSND_DMA_BLOCK block = CONTAINING_RECORD(entry, VIOSND_DMA_BLOCK, Entry);
+            if (Device->DmaAdapter != NULL)
+            {
+                Device->DmaAdapter->DmaOperations->FreeCommonBuffer(Device->DmaAdapter,
+                                                                    (ULONG)block->Size,
+                                                                    block->LogicalAddress,
+                                                                    block->Va,
+                                                                    FALSE);
+            }
+            ExFreePoolWithTag(block, VIOSND_POOL_TAG);
+        }
+
+        if (Device->DmaAdapter != NULL)
+        {
+            Device->DmaAdapter->DmaOperations->PutDmaAdapter(Device->DmaAdapter);
+            Device->DmaAdapter = NULL;
+        }
+    }
+}
+
+// Called with Streams.Mutex held. A reset affects both directions.
+VOID ViosndStopTransport(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRemoved)
+{
+    ViosndQuiesceStreams(&Device->Streams);
+    if (Device->VirtioInitialized)
+    {
+        if (KeReadStateEvent(&Device->SurpriseRemoval))
+        {
+            if (!Device->Streams.Removed)
+            {
+                // A stream error raced PnP. Leave reset and DMA cleanup to PnP.
+                return;
+            }
+            if (!ViosndStopRemovedDevice(Device, SurpriseRemoved))
+            {
+                // Neither a completed reset nor absence has been confirmed.
+                return;
+            }
+        }
+        else
+        {
+            virtio_device_reset(&Device->Vdev);
+        }
+    }
+    ViosndFreeTransport(Device);
+}
+
+// Only a confirmed reset of this same instance can retire its old queues.
+// Detach under the list lock, then clean up without touching the old BARs.
+static VOID ViosndReclaimDeferredDevices(_Inout_ PVIOSND_DEVICE Device)
+{
+    PVIOSND_DEVICE retired = NULL;
+    ExAcquireFastMutex(&ViosndDeferredLock);
+    PVIOSND_DEVICE *link = &ViosndDeferredDevices;
+    while (*link != NULL)
+    {
+        PVIOSND_DEVICE entry = *link;
+        if (entry->InstanceIdSize != 0 && entry->InstanceIdSize == Device->InstanceIdSize &&
+            RtlEqualMemory(entry->InstanceId, Device->InstanceId, entry->InstanceIdSize))
+        {
+            *link = entry->DeferredNext;
+            entry->DeferredNext = retired;
+            retired = entry;
+        }
+        else
+        {
+            link = &entry->DeferredNext;
+        }
+    }
+    ExReleaseFastMutex(&ViosndDeferredLock);
+
+    while (retired != NULL)
+    {
+        PVIOSND_DEVICE entry = retired;
+        retired = entry->DeferredNext;
+        KeWaitForSingleObject(&entry->Streams.Mutex, Executive, KernelMode, FALSE, NULL);
+        ViosndFreeTransport(entry);
+        KeReleaseMutex(&entry->Streams.Mutex, FALSE);
+        ViosndDereferenceDevice(entry);
+    }
 }
 
 BOOLEAN ViosndDestroyDevice(_In_opt_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRemoved)
@@ -1389,40 +1494,10 @@ BOOLEAN ViosndDestroyDevice(_In_opt_ PVIOSND_DEVICE Device, _In_ BOOLEAN Surpris
         }
     }
 
-    if (Device->VirtioInitialized)
+    if (Device->VirtioInitialized && SurpriseRemoved)
     {
-        if (SurpriseRemoved)
-        {
-            // Retry through the bus on REMOVE_DEVICE, after releasing the BARs.
-            return FALSE;
-        }
-
-        // No further PnP callback is guaranteed. Leave the DMA adapter and
-        // outstanding buffers pinned rather than recycle memory still owned by hardware.
-        VIOSND_LOG(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "viosnd: DMA stop unconfirmed on removal\n");
-    }
-    else
-    {
-        while (Device->DmaBlocks.Next != NULL)
-        {
-            PSINGLE_LIST_ENTRY entry = PopEntryList(&Device->DmaBlocks);
-            PVIOSND_DMA_BLOCK block = CONTAINING_RECORD(entry, VIOSND_DMA_BLOCK, Entry);
-            if (Device->DmaAdapter != NULL)
-            {
-                Device->DmaAdapter->DmaOperations->FreeCommonBuffer(Device->DmaAdapter,
-                                                                    (ULONG)block->Size,
-                                                                    block->LogicalAddress,
-                                                                    block->Va,
-                                                                    FALSE);
-            }
-            ExFreePoolWithTag(block, VIOSND_POOL_TAG);
-        }
-
-        if (Device->DmaAdapter != NULL)
-        {
-            Device->DmaAdapter->DmaOperations->PutDmaAdapter(Device->DmaAdapter);
-            Device->DmaAdapter = NULL;
-        }
+        // Retry through the bus on REMOVE_DEVICE, after releasing the BARs.
+        return FALSE;
     }
 
     if (Device->PciBusInterfaceValid && Device->PciBus.InterfaceDereference != NULL)
@@ -1433,6 +1508,20 @@ BOOLEAN ViosndDestroyDevice(_In_opt_ PVIOSND_DEVICE Device, _In_ BOOLEAN Surpris
     if (Device->PhysicalDeviceObject != NULL)
     {
         ObDereferenceObject(Device->PhysicalDeviceObject);
+    }
+
+    if (Device->VirtioInitialized)
+    {
+        // Transfer the FDO's reference to the driver before PortCls deletes the FDO.
+        VIOSND_LOG(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "viosnd: DMA stop unconfirmed on removal\n");
+        Device->DeviceObject = NULL;
+        Device->PhysicalDeviceObject = NULL;
+        Device->PciBusInterfaceValid = FALSE;
+        ExAcquireFastMutex(&ViosndDeferredLock);
+        Device->DeferredNext = ViosndDeferredDevices;
+        ViosndDeferredDevices = Device;
+        ExReleaseFastMutex(&ViosndDeferredLock);
+        return TRUE;
     }
 
     // PortCls may still hold references to the stopped context.

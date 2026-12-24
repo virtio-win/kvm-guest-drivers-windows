@@ -9,10 +9,12 @@ ViosndCreateDevice(_In_ PDEVICE_OBJECT DeviceObject,
                    _In_ PRESOURCELIST ResourceList,
                    _Outptr_ PVIOSND_DEVICE *Device);
 
+VOID ViosndInitializeDeferredDevices();
 VOID ViosndReferenceDevice(_Inout_ PVIOSND_DEVICE Device);
 VOID ViosndDereferenceDevice(_Inout_ PVIOSND_DEVICE Device);
 VOID ViosndStopTransport(_Inout_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRemoved);
-// FALSE keeps the context attached until REMOVE_DEVICE can finish DMA cleanup.
+// FALSE keeps the context attached for a retry on REMOVE_DEVICE.
+// TRUE lets the FDO detach. The driver retains any unconfirmed DMA ownership.
 BOOLEAN ViosndDestroyDevice(_In_opt_ PVIOSND_DEVICE Device, _In_ BOOLEAN SurpriseRemoved = FALSE);
 
 NTSTATUS
