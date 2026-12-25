@@ -1446,6 +1446,8 @@ VirtIoAdapterControl(IN PVOID DeviceExtension, IN SCSI_ADAPTER_CONTROL_TYPE Cont
                 if (!VirtIoHwReinitialize(DeviceExtension))
                 {
                     RhelDbgPrint(TRACE_LEVEL_FATAL, " ScsiRestartAdapter Cannot reinitialize HW\n");
+                    /* There are no virtqueues now, so make VirtIoBuildIo() fail new requests */
+                    adaptExt->removed = TRUE;
                     break;
                 }
                 adaptExt->removed = FALSE;
