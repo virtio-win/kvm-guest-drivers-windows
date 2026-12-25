@@ -1241,8 +1241,11 @@ VioScsiAdapterControl(IN PVOID DeviceExtension, IN SCSI_ADAPTER_CONTROL_TYPE Con
                 if (!VioScsiHwReinitialize(DeviceExtension))
                 {
                     RhelDbgPrint(TRACE_LEVEL_FATAL, " Cannot reinitialize HW\n");
+                    /* There are no virtqueues now, so make SendSRB() fail new requests */
+                    adaptExt->bRemoved = TRUE;
                     break;
                 }
+                adaptExt->bRemoved = FALSE;
                 status = ScsiAdapterControlSuccess;
                 break;
             }
