@@ -64,6 +64,15 @@ AddService = StorSplitterFilter, , StorSplitterFilter_Service_Inst
 [StorSplitterFilter_ClassFilter_AddReg]
 HKLM, System\CurrentControlSet\Control\Class\{4d36e967-e325-11ce-bfc1-08002be10318}, UpperFilters, 0x00010008, %SERVICE_KEY%
 
+; -------------------------------------------------------------------------------
+; Uninstall: "SplitterCtrl.exe uninstall", then reboot (see README.md).
+;
+; There is deliberately no [DefaultUninstall] section. Removing one string from the
+; REG_MULTI_SZ UpperFilters value needs DelReg with FLG_DELREG_MULTI_SZ_DELSTRING
+; (0x00018002), which InfVerif rejects for this value (error 1431). Any other DelReg
+; form deletes the whole value, including partmgr, and leaves Windows unbootable.
+; The tool removes only our entry, verifies it, and then deletes the service.
+; -------------------------------------------------------------------------------
 [StorSplitterFilter.CopyFiles]
 StorSplitterFilter.sys
 

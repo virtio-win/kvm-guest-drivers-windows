@@ -4,9 +4,6 @@ Microsoft Visual Studio Solution File, Format Version 12.00
 VisualStudioVersion = 17.10.35013.160
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "StorSplitterFilter", "StorSplitterFilter\StorSplitterFilter.vcxproj", "{C4230F18-1D88-469D-A7F4-196B08B98D49}"
-	ProjectSection(ProjectDependencies) = postProject
-		{8185B22C-1190-4E5A-9E3A-160190FC4A74} = {8185B22C-1190-4E5A-9E3A-160190FC4A74}
-	EndProjectSection
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "SplitterCtrl", "SplitterCtrl\SplitterCtrl.vcxproj", "{8185B22C-1190-4E5A-9E3A-160190FC4A74}"
 EndProject

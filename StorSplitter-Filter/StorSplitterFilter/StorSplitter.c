@@ -4,7 +4,7 @@
  * If a request exceeds the maximum transfer size the underlying LUN advertises
  * (queried dynamically via SCSI VPD page 0xB0), the driver splits the request
  * into smaller, safe-sized chunks, dispatches them asynchronously, and
- * reconstructs the final completion status for the OS.
+ * reconstructs the final completion status and byte count for the OS.
  *
  * It installs as a BOOT-START disk-class UPPER filter (see StorSplitterFilter.inf).
  * That placement is deliberate and required by the target scenario:
@@ -34,7 +34,15 @@
 // rather than impose an artificial cap, or we would throttle ordinary disks.
 // We clamp to a finite value only when SCSI VPD page 0xB0 reports a real per-LUN
 // MaximumTransferLength.
-#define NO_TRANSFER_LIMIT ((size_t)-1)
+#define NO_TRANSFER_LIMIT              ((size_t)-1)
+
+// Largest chunk the per-device reserve can carry (see "Split path" below). The
+// reserve MDL is sized for it once, when the device is added.
+#define SPLIT_RESERVE_MAX_BYTES        (64 * PAGE_SIZE)
+
+// Request objects the framework keeps in reserve per device for incoming reads and
+// writes it cannot allocate a request object for (forward progress policy).
+#define SPLIT_RESERVED_PARENT_REQUESTS 4
 
 // Master Switch: 1 = Enabled (Default), 0 = Disabled system-wide.
 // Can be toggled dynamically from user-mode via IOCTLs.
@@ -77,19 +85,54 @@ typedef struct _FILTER_DEVICE_CONTEXT
     size_t MaxSafeTransferSizeBytes; // Calculated max size we are allowed to send
     ULONG SectorSize;                // Added to track logical sector size dynamically
     BOOLEAN Registered;              // TRUE once the device is in g_FilterDeviceCollection
+    BOOLEAN TargetDirectIo;          // The stack below uses direct I/O (buffers described by MDLs)
+
+    // Reserve: one preallocated child request and MDL per device. When a split
+    // request cannot allocate its children, the rest of it goes out through the
+    // reserve, one chunk at a time. ReserveRequest is NULL if it could not be set up.
+    WDFREQUEST ReserveRequest;
+    PMDL ReserveMdl;
+    WDFSPINLOCK ReserveLock;      // Protects ReserveBusy and ReserveWaiters
+    BOOLEAN ReserveBusy;          // A parent is being carried out through the reserve
+    LIST_ENTRY ReserveWaiters;    // Parents waiting for the reserve (PARENT_REQUEST_CONTEXT.ReserveLink)
+    PVOID volatile ReserveSender; // See SPLIT_RESERVE_DONE
 } FILTER_DEVICE_CONTEXT, *PFILTER_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FILTER_DEVICE_CONTEXT, GetDeviceContext)
 
-// Attached to each large WDFREQUEST (the Parent). Tracks the progress of the split pieces.
+// Part of every request the framework creates for a filter device
+// (WdfDeviceInitSetRequestAttributes), so that splitting a request (the Parent)
+// needs no allocation for its bookkeeping. The framework does not clear it between
+// uses of a reserved request: SplitDispatch initializes every field.
 typedef struct _PARENT_REQUEST_CONTEXT
 {
-    LONG OutstandingChildren; // Reference counter: how many pieces are still in flight?
-    NTSTATUS FinalStatus;     // Holds the merged result (if any child fails, this records the failure)
-    WDFSPINLOCK Lock;         // Thread-safe lock to protect FinalStatus overwrites from concurrent callbacks
+    WDFREQUEST Self;       // The request this context belongs to
+    PMDL Mdl;              // Describes the parent buffer
+    PUCHAR BaseVa;         // Virtual address of the first byte of the buffer
+    LONGLONG DeviceOffset; // Byte offset on the disk of the first byte
+    ULONG Length;          // Total transfer length
+    ULONG NextOffset;      // First byte not yet handed to a child
+    size_t Limit;          // Transfer limit of the disk when the split started
+    ULONG SectorSize;      // Sector size of the disk when the split started
+    BOOLEAN IsWrite;
+    volatile LONG OutstandingChildren; // References: children in flight, plus the issuer
+    volatile LONG FinalStatus;         // NTSTATUS of the first failed chunk, else STATUS_SUCCESS
+    volatile LONG ValidPrefix;         // (ULONG) bytes transferred contiguously from the start
+    LIST_ENTRY ReserveLink;            // Entry in FILTER_DEVICE_CONTEXT.ReserveWaiters
 } PARENT_REQUEST_CONTEXT, *PPARENT_REQUEST_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PARENT_REQUEST_CONTEXT, GetParentContext)
+
+// Attached to every child request (one chunk of a parent).
+typedef struct _CHILD_REQUEST_CONTEXT
+{
+    PMDL Mdl;          // Partial MDL describing this chunk of the parent buffer
+    ULONG Offset;      // Offset of the chunk within the parent
+    ULONG Length;      // Length of the chunk
+    BOOLEAN IsReserve; // The per-device reserve request, not an allocated one
+} CHILD_REQUEST_CONTEXT, *PCHILD_REQUEST_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CHILD_REQUEST_CONTEXT, GetChildContext)
 
 // Forward declarations of WDF Event Callbacks
 EVT_WDF_DRIVER_DEVICE_ADD EvtDeviceAdd;
@@ -97,6 +140,7 @@ EVT_WDF_DEVICE_PREPARE_HARDWARE EvtDevicePrepareHardware;
 EVT_WDF_IO_QUEUE_IO_READ EvtIoRead;
 EVT_WDF_IO_QUEUE_IO_WRITE EvtIoWrite;
 EVT_WDF_REQUEST_COMPLETION_ROUTINE EvtChildRequestCompleted;
+static VOID CreateSplitReserve(WDFDEVICE Device);
 EVT_WDF_OBJECT_CONTEXT_CLEANUP FilterEvtDeviceContextCleanup;
 
 // Handles IOCTLs sent from user-mode applications (e.g., a GUI or CLI tool)
@@ -260,6 +304,50 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     return STATUS_SUCCESS;
 }
 
+// Sets up the per-device reserve used by the split path under memory pressure: a
+// child request, an MDL large enough for SPLIT_RESERVE_MAX_BYTES at any page offset,
+// and the lock for the list of waiting parents. On failure the device runs without
+// a reserve (DevCtx->ReserveRequest stays NULL).
+static VOID CreateSplitReserve(WDFDEVICE Device)
+{
+    PFILTER_DEVICE_CONTEXT devCtx = GetDeviceContext(Device);
+    WDF_OBJECT_ATTRIBUTES attributes;
+    WDFREQUEST request;
+    NTSTATUS status;
+
+    InitializeListHead(&devCtx->ReserveWaiters);
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = Device;
+    status = WdfSpinLockCreate(&attributes, &devCtx->ReserveLock);
+    if (!NT_SUCCESS(status))
+    {
+        DbgPrint("[STOR-SPLIT] No split reserve (lock): 0x%08X\n", status);
+        return;
+    }
+
+    // The virtual address only sizes the MDL: PAGE_SIZE - 1 is the worst-case offset
+    // of a buffer within its first page.
+    devCtx->ReserveMdl = IoAllocateMdl((PVOID)(ULONG_PTR)(PAGE_SIZE - 1), SPLIT_RESERVE_MAX_BYTES, FALSE, FALSE, NULL);
+    if (devCtx->ReserveMdl == NULL)
+    {
+        DbgPrint("[STOR-SPLIT] No split reserve (MDL)\n");
+        return;
+    }
+
+    // Parented to the device: the framework deletes it with the device.
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, CHILD_REQUEST_CONTEXT);
+    attributes.ParentObject = Device;
+    status = WdfRequestCreate(&attributes, WdfDeviceGetIoTarget(Device), &request);
+    if (!NT_SUCCESS(status))
+    {
+        DbgPrint("[STOR-SPLIT] No split reserve (request): 0x%08X\n", status);
+        return;
+    }
+
+    devCtx->ReserveRequest = request;
+}
+
 // Called every time the Plug-and-Play manager discovers a storage device in the driver stack.
 NTSTATUS EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 {
@@ -273,6 +361,12 @@ NTSTATUS EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpCallbacks);
     pnpCallbacks.EvtDevicePrepareHardware = EvtDevicePrepareHardware;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCallbacks);
+
+    // Make the split bookkeeping part of every request object of this device, so the
+    // split path does not have to allocate it per request.
+    WDF_OBJECT_ATTRIBUTES requestAttributes;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&requestAttributes, PARENT_REQUEST_CONTEXT);
+    WdfDeviceInitSetRequestAttributes(DeviceInit, &requestAttributes);
 
     // Allocate our per-device context space and hook a cleanup callback so we can
     // tear down the shared control device when the last filter device is removed.
@@ -293,11 +387,31 @@ NTSTATUS EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     queueConfig.EvtIoRead = EvtIoRead;
     queueConfig.EvtIoWrite = EvtIoWrite;
 
-    status = WdfIoQueueCreate(device, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    WDFQUEUE queue;
+    status = WdfIoQueueCreate(device, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, &queue);
     if (!NT_SUCCESS(status))
     {
         return status;
     }
+
+    // This filter sits in the paging path of every disk. Let the framework keep a
+    // few request objects in reserve, so that a read or write still reaches the
+    // driver when a request object cannot be allocated for it. Not fatal if the
+    // reserve itself cannot be allocated: the device then works as before.
+    WDF_IO_QUEUE_FORWARD_PROGRESS_POLICY forwardProgressPolicy;
+    WDF_IO_QUEUE_FORWARD_PROGRESS_POLICY_DEFAULT_INIT(&forwardProgressPolicy, SPLIT_RESERVED_PARENT_REQUESTS);
+    NTSTATUS reserveStatus = WdfIoQueueAssignForwardProgressPolicy(queue, &forwardProgressPolicy);
+    if (!NT_SUCCESS(reserveStatus))
+    {
+        DbgPrint("[STOR-SPLIT] No reserved request objects: 0x%08X\n", reserveStatus);
+    }
+
+    CreateSplitReserve(device);
+
+    // Splitting works on MDLs, so it needs a direct I/O stack below (disk stacks are).
+    PFILTER_DEVICE_CONTEXT devCtx = GetDeviceContext(device);
+    devCtx->TargetDirectIo = (WdfDeviceWdmGetAttachedDevice(device)->Flags & DO_DIRECT_IO) != 0;
+    devCtx->MaxSafeTransferSizeBytes = NO_TRANSFER_LIMIT;
 
     // Track this device and, if it is the first one, create the shared control
     // device. The matching teardown happens in FilterEvtDeviceContextCleanup.
@@ -335,10 +449,19 @@ NTSTATUS EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 VOID FilterEvtDeviceContextCleanup(WDFOBJECT Object)
 {
     WDFDEVICE device = (WDFDEVICE)Object;
+    PFILTER_DEVICE_CONTEXT devCtx = GetDeviceContext(device);
+
+    // No I/O is in flight any more. The reserve request is deleted by the framework
+    // (it is a child of the device); the reserve MDL is ours.
+    if (devCtx->ReserveMdl != NULL)
+    {
+        IoFreeMdl(devCtx->ReserveMdl);
+        devCtx->ReserveMdl = NULL;
+    }
 
     // A device whose EvtDeviceAdd failed before it joined the collection has nothing
     // to undo, and must not delete the control device that other disks still use.
-    if (!GetDeviceContext(device)->Registered)
+    if (!devCtx->Registered)
     {
         return;
     }
@@ -371,7 +494,14 @@ NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw, W
     // class-wide filter inert on disks that do not need splitting (the boot disk
     // and ordinary local disks), and active only on LUNs that report a constraint.
     devCtx->MaxSafeTransferSizeBytes = NO_TRANSFER_LIMIT;
-    devCtx->SectorSize = 512; // Fallback default (overwritten by geometry below)
+
+    // The split path slices the MDL of a request. A stack that does not use direct
+    // I/O for reads and writes (not expected below a disk class filter) is left alone.
+    if (!devCtx->TargetDirectIo)
+    {
+        DbgPrint("[STOR-SPLIT] Lower stack does not use direct I/O; splitting stays off for this disk\n");
+        return STATUS_SUCCESS;
+    }
 
     // Bound both synchronous IOCTLs with a finite WDF timeout. spt.TimeOutValue only
     // limits the SCSI command inside the port driver; it does not limit the WDF send.
@@ -395,7 +525,11 @@ NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw, W
                                                         &sendOptions,
                                                         NULL);
 
-    if (NT_SUCCESS(status) && geometry.BytesPerSector != 0)
+    // Accept only a sane sector size: a power of two that the reserve can carry in
+    // one chunk (a transfer cannot be smaller than one sector).
+    if (NT_SUCCESS(status) && geometry.BytesPerSector != 0 &&
+        (geometry.BytesPerSector & (geometry.BytesPerSector - 1)) == 0 &&
+        geometry.BytesPerSector <= SPLIT_RESERVE_MAX_BYTES)
     {
         devCtx->SectorSize = geometry.BytesPerSector; // Will properly detect 4Kn drives
     }
@@ -404,7 +538,9 @@ NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw, W
         // The VPD limit is expressed in logical blocks. Without a verified sector
         // size it cannot be converted to bytes safely: assuming 512 on a 4Kn disk
         // would produce children that are not sector-aligned. Stay transparent.
-        DbgPrint("[STOR-SPLIT] Sector size query failed (0x%08X); splitting stays off for this disk\n", status);
+        DbgPrint("[STOR-SPLIT] No usable sector size (0x%08X, %lu bytes); splitting stays off for this disk\n",
+                 status,
+                 geometry.BytesPerSector);
         return STATUS_SUCCESS;
     }
 
@@ -500,318 +636,527 @@ NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw, W
     return STATUS_SUCCESS;
 }
 
-// Callback invoked asynchronously when one of our split "Child" chunks finishes at the hardware level.
+// ---------------------------------------------------------------------------------
+// Split path
+//
+// An oversized read or write (the "parent") is carried out as a series of child
+// requests. Every child describes its slice of the parent buffer with a partial MDL
+// (IoBuildPartialMdl), so the buffer is never mapped into system address space by
+// this driver, and inherits the parent IRP's semantics (write-through, paging,
+// no-cache, I/O priority).
+//
+// Children are normally allocated per chunk and run in parallel. When an allocation
+// fails, the rest of the parent is carried out one chunk at a time through the
+// per-device reserve (a preallocated request and MDL), so the request still makes
+// progress under memory pressure. This matters most for paging I/O.
+// ---------------------------------------------------------------------------------
+
+// Records the first failure of a parent. Later failures do not overwrite it.
+static VOID SplitRecordFailure(PPARENT_REQUEST_CONTEXT ParentCtx, NTSTATUS Status)
+{
+    // Called for a chunk that did not happen: never let a success code through,
+    // or the chunk would be skipped silently.
+    if (NT_SUCCESS(Status))
+    {
+        Status = STATUS_UNSUCCESSFUL;
+    }
+
+    InterlockedCompareExchange(&ParentCtx->FinalStatus, Status, STATUS_SUCCESS);
+}
+
+// Records the outcome of one chunk.
+static VOID SplitRecordResult(PPARENT_REQUEST_CONTEXT ParentCtx,
+                              ULONG Offset,
+                              ULONG Length,
+                              NTSTATUS Status,
+                              ULONG_PTR Information)
+{
+    if (!NT_SUCCESS(Status))
+    {
+        SplitRecordFailure(ParentCtx, Status);
+        return;
+    }
+
+    if (Information < Length)
+    {
+        // The chunk succeeded but transferred less than requested. Only the bytes
+        // up to the end of what this chunk moved can be reported to the caller, so
+        // lower the valid prefix of the parent to that point (keep the minimum when
+        // several chunks come back short).
+        ULONG candidate = Offset + (ULONG)Information;
+
+        for (;;)
+        {
+            LONG current = ParentCtx->ValidPrefix;
+
+            if ((ULONG)current <= candidate ||
+                InterlockedCompareExchange(&ParentCtx->ValidPrefix, (LONG)candidate, current) == current)
+            {
+                break;
+            }
+        }
+    }
+}
+
+// Drops one reference on the parent and completes it when the last one goes away.
+static VOID SplitReleaseParent(WDFREQUEST Parent, PPARENT_REQUEST_CONTEXT ParentCtx)
+{
+    if (InterlockedDecrement(&ParentCtx->OutstandingChildren) == 0)
+    {
+        NTSTATUS status = (NTSTATUS)ParentCtx->FinalStatus;
+
+        // Report the bytes that were really transferred: the whole length when every
+        // chunk was complete, the contiguous prefix when a chunk came back short,
+        // nothing on failure.
+        ULONG_PTR information = NT_SUCCESS(status) ? (ULONG)ParentCtx->ValidPrefix : 0;
+
+        WdfRequestCompleteWithInformation(Parent, status, information);
+    }
+}
+
+// Returns the length of the chunk that starts at Offset of the parent buffer.
+//
+// The backend limit behind VPD 0xB0 can be a segment count (max_segments), reported
+// as max_segments * PAGE_SIZE bytes. A chunk of exactly that many bytes that does
+// not start on a page boundary spans one page more. So the chunk is limited by the
+// pages it touches: (offset within the first page + length) <= limit.
+static ULONG SplitChunkLength(PPARENT_REQUEST_CONTEXT ParentCtx, ULONG Offset, size_t Cap)
+{
+    size_t limit = ParentCtx->Limit;
+    size_t pageOffset = BYTE_OFFSET(ParentCtx->BaseVa + Offset);
+    ULONG remaining = ParentCtx->Length - Offset;
+    size_t chunk;
+
+    if (limit > Cap)
+    {
+        limit = Cap;
+    }
+
+    chunk = (limit > pageOffset) ? (limit - pageOffset) : 0;
+    chunk -= chunk % ParentCtx->SectorSize;
+
+    if (chunk == 0)
+    {
+        // Nothing fits under the limit from this position. A transfer cannot be
+        // smaller than one sector, so send exactly one.
+        chunk = ParentCtx->SectorSize;
+    }
+
+    if (chunk > remaining)
+    {
+        chunk = remaining;
+    }
+
+    return (ULONG)chunk;
+}
+
+// Decides whether a request has to be split. When it does, *ParentMdl receives the
+// MDL that describes its buffer and *Limit the transfer limit the decision was
+// based on.
+static BOOLEAN SplitIsNeeded(PFILTER_DEVICE_CONTEXT DevCtx,
+                             WDFREQUEST Request,
+                             size_t Length,
+                             PMDL *ParentMdl,
+                             size_t *Limit)
+{
+    size_t limit = DevCtx->MaxSafeTransferSizeBytes;
+    PMDL mdl;
+
+    if (g_SplitterEnabled == 0 || limit == NO_TRANSFER_LIMIT)
+    {
+        return FALSE;
+    }
+
+    // Small enough wherever the buffer starts within its first page.
+    if (limit >= PAGE_SIZE && Length <= limit - PAGE_SIZE)
+    {
+        return FALSE;
+    }
+
+    // The limit is only ever set for a direct I/O stack (see EvtDevicePrepareHardware),
+    // so the buffer of a read or write is described by Irp->MdlAddress. A request
+    // this driver cannot slice (no MDL, an MDL chain, a length that does not match)
+    // is passed down unchanged, exactly as it would be without the filter.
+    mdl = WdfRequestWdmGetIrp(Request)->MdlAddress;
+    if (mdl == NULL || mdl->Next != NULL || Length > MAXULONG || MmGetMdlByteCount(mdl) < Length)
+    {
+        return FALSE;
+    }
+
+    // Fits under the limit including the offset of the buffer within its first page.
+    if (MmGetMdlByteOffset(mdl) + Length <= limit)
+    {
+        return FALSE;
+    }
+
+    *ParentMdl = mdl;
+    *Limit = limit;
+    return TRUE;
+}
+
+// Passes a request down the stack unchanged. Send-and-forget: the filter does not
+// see the completion.
+static VOID SplitForward(WDFREQUEST Request, WDFIOTARGET Target)
+{
+    WDF_REQUEST_SEND_OPTIONS options;
+
+    WDF_REQUEST_SEND_OPTIONS_INIT(&options, WDF_REQUEST_SEND_OPTION_SEND_AND_FORGET);
+    if (!WdfRequestSend(Request, Target, &options))
+    {
+        WdfRequestComplete(Request, WdfRequestGetStatus(Request));
+    }
+}
+
+// Turns Child into the request for one chunk of Parent. ChildMdl must be large
+// enough for the chunk; it becomes a partial MDL of the parent buffer.
+static VOID SplitFormatChild(WDFREQUEST Parent,
+                             WDFREQUEST Child,
+                             PMDL ChildMdl,
+                             ULONG Offset,
+                             ULONG Length,
+                             BOOLEAN IsReserve)
+{
+    PPARENT_REQUEST_CONTEXT parentCtx = GetParentContext(Parent);
+    PCHILD_REQUEST_CONTEXT childCtx = GetChildContext(Child);
+    PIRP parentIrp = WdfRequestWdmGetIrp(Parent);
+    PIRP childIrp = WdfRequestWdmGetIrp(Child);
+    PIO_STACK_LOCATION parentStack = IoGetCurrentIrpStackLocation(parentIrp);
+    IO_STACK_LOCATION stack;
+
+    // Describe the slice without mapping it.
+    IoBuildPartialMdl(parentCtx->Mdl, ChildMdl, parentCtx->BaseVa + Offset, Length);
+    childIrp->MdlAddress = ChildMdl;
+
+    RtlZeroMemory(&stack, sizeof(stack));
+    if (parentCtx->IsWrite)
+    {
+        stack.MajorFunction = IRP_MJ_WRITE;
+        stack.Parameters.Write.Length = Length;
+        stack.Parameters.Write.Key = parentStack->Parameters.Write.Key;
+        stack.Parameters.Write.ByteOffset.QuadPart = parentCtx->DeviceOffset + Offset;
+    }
+    else
+    {
+        stack.MajorFunction = IRP_MJ_READ;
+        stack.Parameters.Read.Length = Length;
+        stack.Parameters.Read.Key = parentStack->Parameters.Read.Key;
+        stack.Parameters.Read.ByteOffset.QuadPart = parentCtx->DeviceOffset + Offset;
+    }
+
+    // Per-request semantics of the parent. Without these a write-through (FUA)
+    // write would reach the disk as an ordinary cached write and be reported as
+    // durable when it is not.
+    stack.Flags = parentStack->Flags; // SL_WRITE_THROUGH, SL_OVERRIDE_VERIFY_VOLUME, ...
+    WdfRequestWdmFormatUsingStackLocation(Child, &stack);
+
+    childIrp->Flags |= parentIrp->Flags & (IRP_PAGING_IO | IRP_NOCACHE | IRP_SYNCHRONOUS_PAGING_IO);
+    childIrp->Tail.Overlay.Thread = parentIrp->Tail.Overlay.Thread;
+    (VOID) IoSetIoPriorityHint(childIrp, IoGetIoPriorityHint(parentIrp));
+
+    childCtx->Mdl = ChildMdl;
+    childCtx->Offset = Offset;
+    childCtx->Length = Length;
+    childCtx->IsReserve = IsReserve;
+
+    WdfRequestSetCompletionRoutine(Child, EvtChildRequestCompleted, Parent);
+}
+
+// Frees a child that was allocated for a single chunk.
+static VOID SplitFreeChild(WDFREQUEST Child)
+{
+    PCHILD_REQUEST_CONTEXT childCtx = GetChildContext(Child);
+
+    // The partial MDL is ours: detach it from the IRP before the request goes away.
+    WdfRequestWdmGetIrp(Child)->MdlAddress = NULL;
+    IoFreeMdl(childCtx->Mdl);
+    WdfObjectDelete(Child);
+}
+
+// Allocates and sends the child for one chunk. Returns STATUS_INSUFFICIENT_RESOURCES
+// when nothing was sent because an allocation failed; the caller then switches to
+// the reserve. Any other failure is recorded in the parent.
+static NTSTATUS SplitSendChunk(WDFIOTARGET Target, WDFREQUEST Parent, ULONG Offset, ULONG Length)
+{
+    PPARENT_REQUEST_CONTEXT parentCtx = GetParentContext(Parent);
+    WDF_OBJECT_ATTRIBUTES attributes;
+    WDFREQUEST child;
+    PMDL mdl;
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, CHILD_REQUEST_CONTEXT);
+    if (!NT_SUCCESS(WdfRequestCreate(&attributes, Target, &child)))
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    mdl = IoAllocateMdl(parentCtx->BaseVa + Offset, Length, FALSE, FALSE, NULL);
+    if (mdl == NULL)
+    {
+        WdfObjectDelete(child);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    SplitFormatChild(Parent, child, mdl, Offset, Length, FALSE);
+
+    InterlockedIncrement(&parentCtx->OutstandingChildren);
+    if (!WdfRequestSend(child, Target, WDF_NO_SEND_OPTIONS))
+    {
+        // Not sent (the target is stopped or removed): the completion routine does
+        // not run, so undo here. The caller still holds its own reference.
+        SplitRecordFailure(parentCtx, WdfRequestGetStatus(child));
+        SplitFreeChild(child);
+        InterlockedDecrement(&parentCtx->OutstandingChildren);
+    }
+
+    return STATUS_SUCCESS;
+}
+
+// Marks the reserve as "being sent by this thread" / "completed in this thread".
+// The reserve can complete inside WdfRequestSend. The completion routine then runs
+// on the stack of the sending thread and must not continue the pump itself (that
+// would recurse, one frame per chunk); it leaves the tagged marker and the sender
+// carries on. The sender holds DISPATCH_LEVEL from the send until it has looked at
+// the marker, so no DPC can run a completion routine in its thread context in
+// between and it cannot be preempted while others wait for it to carry on.
+#define SPLIT_RESERVE_DONE(Thread) ((PVOID)((ULONG_PTR)(Thread) | 1))
+
+// Carries out the rest of Parent, and then of every parent waiting for the reserve,
+// one chunk at a time. Runs in the context that owns the reserve: the thread that
+// took it, or the completion routine of the previous reserve chunk.
+static VOID SplitReservePump(WDFDEVICE Device, WDFREQUEST Parent)
+{
+    PFILTER_DEVICE_CONTEXT devCtx = GetDeviceContext(Device);
+    WDFIOTARGET target = WdfDeviceGetIoTarget(Device);
+    WDFREQUEST child = devCtx->ReserveRequest;
+    PVOID self = KeGetCurrentThread();
+
+    for (;;)
+    {
+        PPARENT_REQUEST_CONTEXT parentCtx = GetParentContext(Parent);
+        WDF_REQUEST_REUSE_PARAMS reuse;
+        ULONG offset;
+        ULONG length;
+        KIRQL oldIrql;
+        BOOLEAN sent;
+        PVOID marker;
+
+        if (parentCtx->NextOffset >= parentCtx->Length || parentCtx->FinalStatus != STATUS_SUCCESS)
+        {
+            // This parent is finished with the reserve. Hand the reserve to the next
+            // waiter, or free it, before the parent is released (it may complete).
+            WDFREQUEST next = NULL;
+
+            WdfSpinLockAcquire(devCtx->ReserveLock);
+            if (IsListEmpty(&devCtx->ReserveWaiters))
+            {
+                devCtx->ReserveBusy = FALSE;
+            }
+            else
+            {
+                PLIST_ENTRY entry = RemoveHeadList(&devCtx->ReserveWaiters);
+                next = CONTAINING_RECORD(entry, PARENT_REQUEST_CONTEXT, ReserveLink)->Self;
+            }
+            WdfSpinLockRelease(devCtx->ReserveLock);
+
+            SplitReleaseParent(Parent, parentCtx);
+
+            if (next == NULL)
+            {
+                return;
+            }
+            Parent = next;
+            continue;
+        }
+
+        offset = parentCtx->NextOffset;
+        length = SplitChunkLength(parentCtx, offset, SPLIT_RESERVE_MAX_BYTES);
+        parentCtx->NextOffset = offset + length;
+
+        WDF_REQUEST_REUSE_PARAMS_INIT(&reuse, WDF_REQUEST_REUSE_NO_FLAGS, STATUS_SUCCESS);
+        (VOID) WdfRequestReuse(child, &reuse);
+        MmPrepareMdlForReuse(devCtx->ReserveMdl);
+        SplitFormatChild(Parent, child, devCtx->ReserveMdl, offset, length, TRUE);
+
+        InterlockedIncrement(&parentCtx->OutstandingChildren);
+
+        KeRaiseIrql(DISPATCH_LEVEL, &oldIrql);
+        InterlockedExchangePointer(&devCtx->ReserveSender, self);
+        sent = WdfRequestSend(child, target, WDF_NO_SEND_OPTIONS);
+        marker = sent ? InterlockedCompareExchangePointer(&devCtx->ReserveSender, NULL, self)
+                      : InterlockedExchangePointer(&devCtx->ReserveSender, NULL);
+        KeLowerIrql(oldIrql);
+
+        if (!sent)
+        {
+            // Not sent: the completion routine does not run. Record the failure; the
+            // next turn of the loop finishes this parent.
+            SplitRecordFailure(parentCtx, WdfRequestGetStatus(child));
+            WdfRequestWdmGetIrp(child)->MdlAddress = NULL;
+            InterlockedDecrement(&parentCtx->OutstandingChildren);
+            continue;
+        }
+
+        if (marker != SPLIT_RESERVE_DONE(self))
+        {
+            // Still in flight, or already taken over by a completion routine in
+            // another thread. Either way the pump continues from there.
+            return;
+        }
+
+        // The chunk completed inside WdfRequestSend: consume the marker and carry on
+        // with the next chunk here.
+        InterlockedExchangePointer(&devCtx->ReserveSender, NULL);
+    }
+}
+
+// Switches a parent to the reserve after an allocation failure. The caller's
+// reference on the parent is handed over to the pump.
+static VOID SplitEnterReserve(WDFDEVICE Device, WDFREQUEST Parent)
+{
+    PFILTER_DEVICE_CONTEXT devCtx = GetDeviceContext(Device);
+    PPARENT_REQUEST_CONTEXT parentCtx = GetParentContext(Parent);
+    BOOLEAN owner = FALSE;
+
+    if (devCtx->ReserveRequest == NULL)
+    {
+        // No reserve could be set up for this device: nothing left but to fail.
+        SplitRecordFailure(parentCtx, STATUS_INSUFFICIENT_RESOURCES);
+        SplitReleaseParent(Parent, parentCtx);
+        return;
+    }
+
+    WdfSpinLockAcquire(devCtx->ReserveLock);
+    if (devCtx->ReserveBusy)
+    {
+        InsertTailList(&devCtx->ReserveWaiters, &parentCtx->ReserveLink);
+    }
+    else
+    {
+        devCtx->ReserveBusy = TRUE;
+        owner = TRUE;
+    }
+    WdfSpinLockRelease(devCtx->ReserveLock);
+
+    if (owner)
+    {
+        SplitReservePump(Device, Parent);
+    }
+}
+
+// Completion routine of every chunk, allocated or reserve.
 VOID EvtChildRequestCompleted(WDFREQUEST ChildRequest,
                               WDFIOTARGET Target,
                               PWDF_REQUEST_COMPLETION_PARAMS Params,
                               WDFCONTEXT Context)
 {
-    UNREFERENCED_PARAMETER(Target);
-    WDFREQUEST parentRequest = (WDFREQUEST)Context; // Context contains the original huge request
-    PPARENT_REQUEST_CONTEXT parentCtx = GetParentContext(parentRequest);
-    NTSTATUS childStatus = Params->IoStatus.Status;
+    WDFREQUEST parent = (WDFREQUEST)Context;
+    PPARENT_REQUEST_CONTEXT parentCtx = GetParentContext(parent);
+    PCHILD_REQUEST_CONTEXT childCtx = GetChildContext(ChildRequest);
+    PIRP childIrp = WdfRequestWdmGetIrp(ChildRequest);
 
-    // If this chunk failed, record the failure. Protect with a spinlock since chunks complete concurrently on different
-    // CPU cores.
-    if (!NT_SUCCESS(childStatus))
+    UNREFERENCED_PARAMETER(Params);
+
+    // Take status and byte count straight from the IRP: the request was formatted
+    // from a WDM stack location, so the framework has no typed completion parameters.
+    SplitRecordResult(parentCtx,
+                      childCtx->Offset,
+                      childCtx->Length,
+                      childIrp->IoStatus.Status,
+                      childIrp->IoStatus.Information);
+
+    if (childCtx->IsReserve)
     {
-        WdfSpinLockAcquire(parentCtx->Lock);
-        parentCtx->FinalStatus = childStatus;
-        WdfSpinLockRelease(parentCtx->Lock);
+        WDFDEVICE device = WdfIoTargetGetDevice(Target);
+        PFILTER_DEVICE_CONTEXT devCtx = GetDeviceContext(device);
+        PVOID self = KeGetCurrentThread();
+
+        // Detach the reserve MDL and drop any mapping a lower driver made of it.
+        childIrp->MdlAddress = NULL;
+        MmPrepareMdlForReuse(devCtx->ReserveMdl);
+
+        // Cannot reach zero: the pump holds its own reference on the parent.
+        InterlockedDecrement(&parentCtx->OutstandingChildren);
+
+        if (InterlockedCompareExchangePointer(&devCtx->ReserveSender, SPLIT_RESERVE_DONE(self), self) == self)
+        {
+            // Completed in the context of the thread that is sending it: that
+            // thread continues the pump (see SplitReservePump).
+            return;
+        }
+
+        SplitReservePump(device, parent);
+        return;
     }
 
-    WdfObjectDelete(ChildRequest); // Free the memory used by this sub-request
+    SplitFreeChild(ChildRequest);
+    SplitReleaseParent(parent, parentCtx);
+}
 
-    // Atomically decrement the active chunk counter.
-    // If it hits 0, all chunks are done, and we can finally complete the parent.
-    if (InterlockedDecrement(&parentCtx->OutstandingChildren) == 0)
+// Common handler for reads and writes.
+static VOID SplitDispatch(WDFQUEUE Queue, WDFREQUEST Request, size_t Length, BOOLEAN IsWrite)
+{
+    WDFDEVICE device = WdfIoQueueGetDevice(Queue);
+    WDFIOTARGET target = WdfDeviceGetIoTarget(device);
+    PFILTER_DEVICE_CONTEXT devCtx = GetDeviceContext(device);
+    PPARENT_REQUEST_CONTEXT parentCtx;
+    WDF_REQUEST_PARAMETERS params;
+    PMDL parentMdl = NULL;
+    size_t limit = NO_TRANSFER_LIMIT;
+
+    // FAST PATH: splitting is off, the disk has no limit, or the request fits.
+    if (!SplitIsNeeded(devCtx, Request, Length, &parentMdl, &limit))
     {
-        NTSTATUS finalStatus = parentCtx->FinalStatus;
-
-        WDF_REQUEST_PARAMETERS parentParams;
-        WDF_REQUEST_PARAMETERS_INIT(&parentParams);
-        WdfRequestGetParameters(parentRequest, &parentParams);
-
-        // Calculate how many bytes we technically completed for the OS
-        size_t bytesCompleted = NT_SUCCESS(finalStatus) ? (parentParams.Type == WdfRequestTypeRead ? parentParams.Parameters.Read.Length
-                                                                                                   : parentParams.Parameters.Write.Length)
-                                                        : 0;
-
-        // Inform the OS that the original massive request is done
-        WdfRequestCompleteWithInformation(parentRequest, finalStatus, bytesCompleted);
+        SplitForward(Request, target);
+        return;
     }
+
+    // SPLIT PATH. The parent context is part of every request object of this device
+    // (WdfDeviceInitSetRequestAttributes), so nothing is allocated for it here.
+    WDF_REQUEST_PARAMETERS_INIT(&params);
+    WdfRequestGetParameters(Request, &params);
+
+    parentCtx = GetParentContext(Request);
+    parentCtx->Self = Request;
+    parentCtx->Mdl = parentMdl;
+    parentCtx->BaseVa = (PUCHAR)MmGetMdlVirtualAddress(parentMdl);
+    parentCtx->DeviceOffset = IsWrite ? params.Parameters.Write.DeviceOffset : params.Parameters.Read.DeviceOffset;
+    parentCtx->Length = (ULONG)Length;
+    parentCtx->NextOffset = 0;
+    parentCtx->Limit = limit; // One consistent pair for the whole parent
+    parentCtx->SectorSize = devCtx->SectorSize;
+    parentCtx->IsWrite = IsWrite;
+    parentCtx->FinalStatus = STATUS_SUCCESS;
+    parentCtx->ValidPrefix = (LONG)(ULONG)Length;
+
+    // One reference for this function (or for the reserve pump it hands over to), so
+    // the parent cannot complete while chunks are still being issued.
+    parentCtx->OutstandingChildren = 1;
+
+    // Stop issuing chunks once one has failed: the parent fails anyway.
+    while (parentCtx->NextOffset < parentCtx->Length && parentCtx->FinalStatus == STATUS_SUCCESS)
+    {
+        ULONG offset = parentCtx->NextOffset;
+        ULONG length = SplitChunkLength(parentCtx, offset, NO_TRANSFER_LIMIT);
+
+        if (SplitSendChunk(target, Request, offset, length) == STATUS_INSUFFICIENT_RESOURCES)
+        {
+            // Out of memory. Chunks already sent keep running; the rest goes out
+            // one at a time through the reserve.
+            SplitEnterReserve(device, Request);
+            return;
+        }
+
+        parentCtx->NextOffset = offset + length;
+    }
+
+    SplitReleaseParent(Request, parentCtx);
 }
 
 VOID EvtIoRead(WDFQUEUE Queue, WDFREQUEST Request, size_t Length)
 {
-    WDFDEVICE device = WdfIoQueueGetDevice(Queue);
-    WDFIOTARGET target = WdfDeviceGetIoTarget(device);
-    PFILTER_DEVICE_CONTEXT devCtx = GetDeviceContext(device);
-    size_t activeSafeSize = devCtx->MaxSafeTransferSizeBytes;
-
-    // FAST PATH: If the splitter is disabled, or the request is naturally small enough,
-    // just pass it down the stack immediately. Send-and-Forget means we don't even wait for the result.
-    if (g_SplitterEnabled == 0 || Length <= activeSafeSize)
-    {
-        WDF_REQUEST_SEND_OPTIONS options;
-        WDF_REQUEST_SEND_OPTIONS_INIT(&options, WDF_REQUEST_SEND_OPTION_SEND_AND_FORGET);
-        if (!WdfRequestSend(Request, target, &options))
-        {
-            WdfRequestComplete(Request, WdfRequestGetStatus(Request));
-        }
-        return;
-    }
-
-    // SPLIT PATH: The request is too large. We must slice it.
-    WDF_REQUEST_PARAMETERS params;
-    WDF_REQUEST_PARAMETERS_INIT(&params);
-    WdfRequestGetParameters(Request, &params);
-    LONGLONG deviceOffset = params.Parameters.Read.DeviceOffset;
-
-    WDFMEMORY parentMemory; // The giant buffer the OS wants us to read into
-    NTSTATUS status = WdfRequestRetrieveOutputMemory(Request, &parentMemory);
-    if (!NT_SUCCESS(status))
-    {
-        WdfRequestComplete(Request, status);
-        return;
-    }
-
-    // Allocate a tracking context for the Parent request
-    WDF_OBJECT_ATTRIBUTES attributes;
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, PARENT_REQUEST_CONTEXT);
-    PPARENT_REQUEST_CONTEXT parentCtx;
-    status = WdfObjectAllocateContext(Request, &attributes, (PVOID *)&parentCtx);
-    if (!NT_SUCCESS(status))
-    {
-        // INSUFFICIENT RESOURCES GUARD: Graceful failure if the system is out of memory
-        WdfRequestComplete(Request, STATUS_INSUFFICIENT_RESOURCES);
-        return;
-    }
-
-    parentCtx->FinalStatus = STATUS_SUCCESS;
-
-    // Create a spinlock to safely update FinalStatus later
-    WDF_OBJECT_ATTRIBUTES lockAttributes;
-    WDF_OBJECT_ATTRIBUTES_INIT(&lockAttributes);
-    lockAttributes.ParentObject = Request;
-    status = WdfSpinLockCreate(&lockAttributes, &parentCtx->Lock);
-    if (!NT_SUCCESS(status))
-    {
-        // Without the lock we cannot coordinate concurrent child completions safely
-        // (a later WdfSpinLockAcquire on a NULL handle would bugcheck). Fail gracefully.
-        WdfRequestComplete(Request, status);
-        return;
-    }
-
-    // LOOP BIAS: We start the counter at 1. This prevents the request from completing
-    // prematurely if chunk #1 finishes processing before we even finish submitting chunk #2.
-    parentCtx->OutstandingChildren = 1;
-
-    size_t memoryOffset = 0;
-
-    // Slicing loop
-    while (memoryOffset < Length)
-    {
-        size_t chunkSize = Length - memoryOffset;
-        if (chunkSize > activeSafeSize)
-        {
-            chunkSize = activeSafeSize; // Clamp size to hardware max
-        }
-
-        WDFREQUEST childRequest;
-        status = WdfRequestCreate(WDF_NO_OBJECT_ATTRIBUTES, target, &childRequest);
-        if (!NT_SUCCESS(status))
-        {
-            // INSUFFICIENT RESOURCES GUARD: If we run out of memory mid-split, abort.
-            WdfSpinLockAcquire(parentCtx->Lock);
-            parentCtx->FinalStatus = STATUS_INSUFFICIENT_RESOURCES;
-            WdfSpinLockRelease(parentCtx->Lock);
-            break;
-        }
-
-        // Map the child's buffer to a specific slice of the parent's giant buffer
-        WDFMEMORY_OFFSET memOffset;
-        memOffset.BufferOffset = memoryOffset;
-        memOffset.BufferLength = chunkSize;
-
-        // Format the child request for reading
-        status = WdfIoTargetFormatRequestForRead(target, childRequest, parentMemory, &memOffset, &deviceOffset);
-
-        if (!NT_SUCCESS(status))
-        {
-            WdfObjectDelete(childRequest);
-            WdfSpinLockAcquire(parentCtx->Lock);
-            parentCtx->FinalStatus = status;
-            WdfSpinLockRelease(parentCtx->Lock);
-            break;
-        }
-
-        // Hook the completion routine
-        WdfRequestSetCompletionRoutine(childRequest, EvtChildRequestCompleted, Request);
-        InterlockedIncrement(&parentCtx->OutstandingChildren);
-
-        // Send the chunk down to the disk driver
-        if (!WdfRequestSend(childRequest, target, WDF_NO_SEND_OPTIONS))
-        {
-            // If it fails immediately (e.g. device removed), record the error
-            status = WdfRequestGetStatus(childRequest);
-            WdfSpinLockAcquire(parentCtx->Lock);
-            parentCtx->FinalStatus = status;
-            WdfSpinLockRelease(parentCtx->Lock);
-            WdfObjectDelete(childRequest);
-            InterlockedDecrement(&parentCtx->OutstandingChildren);
-        }
-
-        // Advance pointers for the next slice
-        memoryOffset += chunkSize;
-        deviceOffset += chunkSize;
-    }
-
-    // Remove the initial loop bias. If all chunks completed synchronously, this drops
-    // the counter to 0 and completes the parent request.
-    if (InterlockedDecrement(&parentCtx->OutstandingChildren) == 0)
-    {
-        status = parentCtx->FinalStatus;
-
-        // Report the transferred byte count so the caller sees the full length on
-        // success. Plain WdfRequestComplete would set Information to 0, making a
-        // successful split read look like it returned no data.
-        size_t bytesCompleted = NT_SUCCESS(status) ? Length : 0;
-        WdfRequestCompleteWithInformation(Request, status, bytesCompleted);
-    }
+    SplitDispatch(Queue, Request, Length, FALSE);
 }
 
-// EvtIoWrite is functionally identical to EvtIoRead,
-// except it retrieves Input memory and formats for Write.
 VOID EvtIoWrite(WDFQUEUE Queue, WDFREQUEST Request, size_t Length)
 {
-    WDFDEVICE device = WdfIoQueueGetDevice(Queue);
-    WDFIOTARGET target = WdfDeviceGetIoTarget(device);
-    PFILTER_DEVICE_CONTEXT devCtx = GetDeviceContext(device);
-    size_t activeSafeSize = devCtx->MaxSafeTransferSizeBytes;
-
-    // Fast Path: Pass-through if Disabled OR if the request is small enough
-    if (g_SplitterEnabled == 0 || Length <= activeSafeSize)
-    {
-        WDF_REQUEST_SEND_OPTIONS options;
-        WDF_REQUEST_SEND_OPTIONS_INIT(&options, WDF_REQUEST_SEND_OPTION_SEND_AND_FORGET);
-        if (!WdfRequestSend(Request, target, &options))
-        {
-            WdfRequestComplete(Request, WdfRequestGetStatus(Request));
-        }
-        return;
-    }
-
-    // SPLIT PATH: The request is too large. We must slice it.
-    WDF_REQUEST_PARAMETERS params;
-    WDF_REQUEST_PARAMETERS_INIT(&params);
-    WdfRequestGetParameters(Request, &params);
-    LONGLONG deviceOffset = params.Parameters.Write.DeviceOffset;
-
-    WDFMEMORY parentMemory;
-    NTSTATUS status = WdfRequestRetrieveInputMemory(Request, &parentMemory); // Input memory for Write
-    if (!NT_SUCCESS(status))
-    {
-        WdfRequestComplete(Request, status);
-        return;
-    }
-
-    // Allocate a tracking context for the Parent request
-    WDF_OBJECT_ATTRIBUTES attributes;
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, PARENT_REQUEST_CONTEXT);
-    PPARENT_REQUEST_CONTEXT parentCtx;
-    status = WdfObjectAllocateContext(Request, &attributes, (PVOID *)&parentCtx);
-    if (!NT_SUCCESS(status))
-    {
-        // INSUFFICIENT RESOURCES GUARD
-        WdfRequestComplete(Request, STATUS_INSUFFICIENT_RESOURCES);
-        return;
-    }
-
-    parentCtx->FinalStatus = STATUS_SUCCESS;
-
-    // Create a spinlock to safely update FinalStatus later
-    WDF_OBJECT_ATTRIBUTES lockAttributes;
-    WDF_OBJECT_ATTRIBUTES_INIT(&lockAttributes);
-    lockAttributes.ParentObject = Request;
-    status = WdfSpinLockCreate(&lockAttributes, &parentCtx->Lock);
-    if (!NT_SUCCESS(status))
-    {
-        // Without the lock we cannot coordinate concurrent child completions safely
-        // (a later WdfSpinLockAcquire on a NULL handle would bugcheck). Fail gracefully.
-        WdfRequestComplete(Request, status);
-        return;
-    }
-
-    parentCtx->OutstandingChildren = 1; // Initial bias
-
-    size_t memoryOffset = 0;
-
-    // Slicing loop
-    while (memoryOffset < Length)
-    {
-        size_t chunkSize = Length - memoryOffset;
-        if (chunkSize > activeSafeSize)
-        {
-            chunkSize = activeSafeSize; // Clamp size to hardware max
-        }
-
-        WDFREQUEST childRequest;
-        status = WdfRequestCreate(WDF_NO_OBJECT_ATTRIBUTES, target, &childRequest);
-        if (!NT_SUCCESS(status))
-        {
-            // INSUFFICIENT RESOURCES GUARD
-            WdfSpinLockAcquire(parentCtx->Lock);
-            parentCtx->FinalStatus = STATUS_INSUFFICIENT_RESOURCES;
-            WdfSpinLockRelease(parentCtx->Lock);
-            break;
-        }
-
-        // Map the child's buffer to a specific slice of the parent's giant buffer
-        WDFMEMORY_OFFSET memOffset;
-        memOffset.BufferOffset = memoryOffset;
-        memOffset.BufferLength = chunkSize;
-
-        // Format the child request for writing
-        status = WdfIoTargetFormatRequestForWrite(target, childRequest, parentMemory, &memOffset, &deviceOffset);
-
-        if (!NT_SUCCESS(status))
-        {
-            WdfObjectDelete(childRequest);
-            WdfSpinLockAcquire(parentCtx->Lock);
-            parentCtx->FinalStatus = status;
-            WdfSpinLockRelease(parentCtx->Lock);
-            break;
-        }
-
-        // Hook the completion routine
-        WdfRequestSetCompletionRoutine(childRequest, EvtChildRequestCompleted, Request);
-        InterlockedIncrement(&parentCtx->OutstandingChildren);
-
-        // Send the chunk down to the disk driver
-        if (!WdfRequestSend(childRequest, target, WDF_NO_SEND_OPTIONS))
-        {
-            // If it fails immediately (e.g. device removed), record the error
-            status = WdfRequestGetStatus(childRequest);
-            WdfSpinLockAcquire(parentCtx->Lock);
-            parentCtx->FinalStatus = status;
-            WdfSpinLockRelease(parentCtx->Lock);
-            WdfObjectDelete(childRequest);
-            InterlockedDecrement(&parentCtx->OutstandingChildren);
-        }
-
-        // Advance pointers for the next slice
-        memoryOffset += chunkSize;
-        deviceOffset += chunkSize;
-    }
-
-    // Remove loop bias
-    if (InterlockedDecrement(&parentCtx->OutstandingChildren) == 0)
-    {
-        status = parentCtx->FinalStatus;
-        // Report the transferred byte count so the caller sees the full length on success
-        // (a Write that completes synchronously here would otherwise report zero bytes).
-        size_t bytesCompleted = NT_SUCCESS(status) ? Length : 0;
-        WdfRequestCompleteWithInformation(Request, status, bytesCompleted);
-    }
+    SplitDispatch(Queue, Request, Length, TRUE);
 }
