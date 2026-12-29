@@ -355,9 +355,9 @@ static void ev_select_returns_when_sockets_closed(enum select_set set)
 }
 
 /*
- * A blocking accept() is an IRP_MJ_CREATE parked on the listener's
- * accept queue.  CancelSynchronousIo() on the waiting thread must take
- * it back out: accept() returns WSAEINTR (STATUS_CANCELLED) at once.
+ * A blocking accept() waits in an IOCTL parked on the listener's accept
+ * queue.  CancelIoEx() on the listener must take it back out: accept()
+ * returns WSAEINTR (STATUS_CANCELLED) at once and the listener stays usable.
  */
 struct accept_cancel_ctx
 {
@@ -377,11 +377,13 @@ static DWORD WINAPI accept_cancel_worker(LPVOID arg)
     return 0;
 }
 
-static void ev_accept_cancelled_by_cancel_synchronous_io(void)
+static void ev_accept_cancelled_by_cancel_io_ex(void)
 {
     struct accept_cancel_ctx c = {INVALID_SOCKET, NULL, INVALID_SOCKET, 0};
     HANDLE th;
     DWORD t0;
+    u_long nb = 1;
+    SOCKET s;
 
     c.listener = select_close_listener();
     c.done = CreateEvent(NULL, TRUE, FALSE, NULL);
@@ -393,13 +395,13 @@ static void ev_accept_cancelled_by_cancel_synchronous_io(void)
     }
 
     Sleep(200); /* let the accept pend in the driver */
-    /* ERROR_NOT_FOUND: the create has not reached the driver yet. */
+    /* ERROR_NOT_FOUND: the wait has not reached the driver yet. */
     t0 = GetTickCount();
-    while (!CancelSynchronousIo(th))
+    while (!CancelIoEx((HANDLE)c.listener, NULL))
     {
         if (GetLastError() != ERROR_NOT_FOUND || GetTickCount() - t0 > 2000)
         {
-            fprintf(stderr, "posix-events: accept-cancel: CancelSynchronousIo failed: %lu\n", GetLastError());
+            fprintf(stderr, "posix-events: accept-cancel: CancelIoEx failed: %lu\n", GetLastError());
             exit(EXIT_FAILURE);
         }
         Sleep(10);
@@ -407,13 +409,12 @@ static void ev_accept_cancelled_by_cancel_synchronous_io(void)
 
     if (WaitForSingleObject(c.done, 5000) != WAIT_OBJECT_0)
     {
-        fprintf(stderr, "posix-events: accept-cancel: accept still pending 5 s after CancelSynchronousIo\n");
+        fprintf(stderr, "posix-events: accept-cancel: accept still pending 5 s after CancelIoEx\n");
         exit(EXIT_FAILURE);
     }
     WaitForSingleObject(th, 1000);
     CloseHandle(th);
     CloseHandle(c.done);
-    closesocket(c.listener);
 
     if (c.accepted != INVALID_SOCKET || c.err != WSAEINTR)
     {
@@ -421,6 +422,17 @@ static void ev_accept_cancelled_by_cancel_synchronous_io(void)
                 "posix-events: accept-cancel: accept returned %s WSA %d, expected WSAEINTR\n",
                 c.accepted == INVALID_SOCKET ? "error" : "a socket",
                 c.err);
+        exit(EXIT_FAILURE);
+    }
+
+    /* Still listening, with nothing queued */
+    ioctlsocket(c.listener, FIONBIO, &nb);
+    s = accept(c.listener, NULL, NULL);
+    c.err = WSAGetLastError();
+    closesocket(c.listener);
+    if (s != INVALID_SOCKET || c.err != WSAEWOULDBLOCK)
+    {
+        fprintf(stderr, "posix-events: accept-cancel: listener after cancel: WSA %d, expected WSAEWOULDBLOCK\n", c.err);
         exit(EXIT_FAILURE);
     }
 }
@@ -688,7 +700,7 @@ void posix_events_all(unsigned int self_cid)
     ev_select_returns_when_sockets_closed(SET_READ);
     ev_select_returns_when_sockets_closed(SET_WRITE);
     ev_select_returns_when_sockets_closed(SET_EXCEPT);
-    ev_accept_cancelled_by_cancel_synchronous_io();
+    ev_accept_cancelled_by_cancel_io_ex();
 
     /* The writefds check needs an in-process pair against
      * connect(g_self_cid); outside the loopback sweep --peer-cid is the

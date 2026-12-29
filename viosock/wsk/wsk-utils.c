@@ -420,7 +420,6 @@ _Must_inspect_result_ NTSTATUS VioWskSocketReadWrite(_In_ PVIOWSK_SOCKET Socket,
 {
     PIRP OpIrp = NULL;
     ULONG firstMdlLength = 0;
-    ULONG lastMdlLength = 0;
     EWSKState state = wsksUndefined;
     PVIOWSK_REG_CONTEXT pContext = NULL;
     NTSTATUS Status = STATUS_UNSUCCESSFUL;
@@ -430,7 +429,7 @@ _Must_inspect_result_ NTSTATUS VioWskSocketReadWrite(_In_ PVIOWSK_SOCKET Socket,
 
     Registraction = (PWSK_REGISTRATION)Socket->Client;
     pContext = (PVIOWSK_REG_CONTEXT)Registraction->ReservedRegistrationContext;
-    Status = WskBufferValidate(Buffers, &firstMdlLength, &lastMdlLength);
+    Status = WskBufferValidate(Buffers, &firstMdlLength);
     if (!NT_SUCCESS(Status))
     {
         goto CompleteParentIrp;
@@ -464,11 +463,12 @@ _Must_inspect_result_ NTSTATUS VioWskSocketReadWrite(_In_ PVIOWSK_SOCKET Socket,
     CompContext = WskCompContextAlloc(state, Socket, Irp, NULL);
     if (!CompContext)
     {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
         goto FreeOpIrp;
     }
 
     CompContext->Specific.Transfer.CurrentMdlSize = firstMdlLength;
-    CompContext->Specific.Transfer.LastMdlSize = lastMdlLength;
+    CompContext->Specific.Transfer.RemainingSize = Buffers->Length - firstMdlLength;
     CompContext->Specific.Transfer.NextMdl = Buffers->Mdl->Next;
     Status = WskCompContextSendIrp(CompContext, OpIrp);
     WskCompContextDereference(CompContext);
@@ -585,17 +585,16 @@ Exit:
 }
 
 NTSTATUS
-WskBufferValidate(_In_ const WSK_BUF *Buffer, _Out_ PULONG FirstMdlLength, _Out_ PULONG LastMdlLength)
+WskBufferValidate(_In_ const WSK_BUF *Buffer, _Out_ PULONG FirstMdlLength)
 {
     PMDL mdl = NULL;
     ULONG offset = 0;
     SIZE_T length = 0;
     ULONG mdlLength = 0;
     NTSTATUS status = STATUS_UNSUCCESSFUL;
-    DEBUG_ENTER_FUNCTION("Buffer=0x%p; FirstMdlLength=0x%p; LastMdlLength=0x%p", Buffer, FirstMdlLength, LastMdlLength);
+    DEBUG_ENTER_FUNCTION("Buffer=0x%p; FirstMdlLength=0x%p", Buffer, FirstMdlLength);
 
     *FirstMdlLength = 0;
-    *LastMdlLength = 0;
     status = STATUS_SUCCESS;
     length = Buffer->Length;
     offset = Buffer->Offset;
@@ -605,31 +604,7 @@ WskBufferValidate(_In_ const WSK_BUF *Buffer, _Out_ PULONG FirstMdlLength, _Out_
         mdlLength = MmGetMdlByteCount(mdl);
         if (offset <= mdlLength)
         {
-            while (TRUE)
-            {
-                ULONG effectiveLength = mdlLength - offset;
-
-                if (length < effectiveLength)
-                {
-                    effectiveLength = (ULONG)length;
-                }
-
-                if (mdl == Buffer->Mdl)
-                {
-                    *FirstMdlLength = effectiveLength;
-                }
-
-                mdl = mdl->Next;
-                length -= effectiveLength;
-                if (length == 0 || mdl == NULL)
-                {
-                    *LastMdlLength = effectiveLength;
-                    break;
-                }
-
-                mdlLength = MmGetMdlByteCount(mdl);
-                offset = 0;
-            }
+            *FirstMdlLength = (ULONG)min(mdlLength - offset, length);
         }
         else
         {
@@ -641,6 +616,6 @@ WskBufferValidate(_In_ const WSK_BUF *Buffer, _Out_ PULONG FirstMdlLength, _Out_
         status = STATUS_INVALID_PARAMETER;
     }
 
-    DEBUG_EXIT_FUNCTION("0x%x, *FirstMdlLength=%u, *LastMdlLength=%u", status, *FirstMdlLength, *LastMdlLength);
+    DEBUG_EXIT_FUNCTION("0x%x, *FirstMdlLength=%u", status, *FirstMdlLength);
     return status;
 }

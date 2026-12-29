@@ -131,6 +131,7 @@ _At_(Irp->IoStatus.Information,
                                                                   _Inout_ PIRP Irp)
 {
     PIRP BindIrp = NULL;
+    BOOLEAN socketAcquired = FALSE;
     PWSK_WORKITEM WorkItem = NULL;
     PVIOWSK_SOCKET pSocket = NULL;
     NTSTATUS Status = STATUS_UNSUCCESSFUL;
@@ -198,6 +199,7 @@ _At_(Irp->IoStatus.Information,
         goto CloseNewSocket;
     }
 
+    socketAcquired = TRUE;
     Status = VioWskSocketBuildIOCTL(pSocket, IOCTL_SOCKET_BIND, LocalAddress, sizeof(SOCKADDR_VM), NULL, 0, &BindIrp);
     if (!NT_SUCCESS(Status))
     {
@@ -232,14 +234,13 @@ FreeCompContext:
 FreeBindIrp:
     if (BindIrp)
     {
-        IoFreeIrp(BindIrp);
+        VioWskIrpFree(BindIrp, NULL, FALSE);
     }
 CloseNewSocket:
     if (pSocket)
     {
-        VioWskIrpComplete(pSocket, Irp, Status, (ULONG_PTR)pSocket);
-        VioWskCloseSocketInternal(pSocket, Irp);
-        Irp = NULL;
+        // A failed WskCompContextSendIrp has already completed Irp and released its lock.
+        VioWskCloseSocketInternal(pSocket, (socketAcquired && Irp) ? Irp : NULL);
         pSocket = NULL;
     }
 CompleteIrp:

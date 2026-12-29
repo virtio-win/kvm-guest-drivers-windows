@@ -362,6 +362,137 @@ int vsock_stream_listen(unsigned int cid, unsigned int port)
     return vsock_listen(cid, port, SOCK_STREAM);
 }
 
+/* The peer's connect completes only once WSAAccept takes the connection */
+static int vsock_stream_listen_conditional(unsigned int cid, unsigned int port)
+{
+    int one = 1;
+    int fd = vsock_bind(cid, port, SOCK_STREAM);
+
+    if (setsockopt(fd, SOL_SOCKET, SO_CONDITIONAL_ACCEPT, &one, sizeof(one)) < 0)
+    {
+        perror("setsockopt(SO_CONDITIONAL_ACCEPT)");
+        exit(EXIT_FAILURE);
+    }
+
+    if (listen(fd, 1) < 0)
+    {
+        perror("listen");
+        exit(EXIT_FAILURE);
+    }
+
+    return fd;
+}
+
+static int CALLBACK defer_condition(LPWSABUF lpCallerId,
+                                    LPWSABUF lpCallerData,
+                                    LPQOS lpSQOS,
+                                    LPQOS lpGQOS,
+                                    LPWSABUF lpCalleeId,
+                                    LPWSABUF lpCalleeData,
+                                    GROUP *g,
+                                    DWORD_PTR dwCallbackData)
+{
+    return CF_DEFER;
+}
+
+static int CALLBACK accept_condition(LPWSABUF lpCallerId,
+                                     LPWSABUF lpCallerData,
+                                     LPQOS lpSQOS,
+                                     LPQOS lpGQOS,
+                                     LPWSABUF lpCalleeId,
+                                     LPWSABUF lpCalleeData,
+                                     GROUP *g,
+                                     DWORD_PTR dwCallbackData)
+{
+    return CF_ACCEPT;
+}
+
+/* WSAAccept with the address checks vsock_accept does */
+static int vsock_wsa_accept(int fd, LPCONDITIONPROC Condition, struct sockaddr_vm *clientaddrp)
+{
+    union {
+        struct sockaddr sa;
+        struct sockaddr_vm svm;
+    } clientaddr;
+    int clientaddr_len = sizeof(clientaddr.svm);
+    SOCKET s;
+
+    s = WSAAccept((SOCKET)fd, &clientaddr.sa, &clientaddr_len, Condition, 0);
+    if (s == INVALID_SOCKET)
+    {
+        wsa_set_errno();
+        return -1;
+    }
+
+    if (clientaddr_len != sizeof(clientaddr.svm))
+    {
+        fprintf(stderr, "unexpected addrlen from WSAAccept, %d\n", clientaddr_len);
+        exit(EXIT_FAILURE);
+    }
+    if (clientaddr.sa.sa_family != g_vsock_af)
+    {
+        fprintf(stderr, "expected AF_VSOCK from WSAAccept, got %d\n", clientaddr.sa.sa_family);
+        exit(EXIT_FAILURE);
+    }
+
+    if (clientaddrp)
+    {
+        *clientaddrp = clientaddr.svm;
+    }
+    return (int)s;
+}
+
+static int vsock_close_listener(int fd, int client_fd)
+{
+    int old_errno = errno;
+
+    close(fd);
+    errno = old_errno;
+    return client_fd;
+}
+
+int vsock_stream_accept_conditional(unsigned int cid, unsigned int port, struct sockaddr_vm *clientaddrp)
+{
+    int fd;
+
+    if (g_ops != &ops_wsa)
+    {
+        return vsock_stream_accept(cid, port, clientaddrp);
+    }
+
+    fd = vsock_stream_listen_conditional(cid, port);
+    control_writeln("LISTENING");
+    return vsock_close_listener(fd, vsock_wsa_accept(fd, NULL, clientaddrp));
+}
+
+int vsock_stream_accept_deferred(unsigned int cid, unsigned int port, struct sockaddr_vm *clientaddrp)
+{
+    int fd;
+
+    if (g_ops != &ops_wsa)
+    {
+        return vsock_stream_accept(cid, port, clientaddrp);
+    }
+
+    fd = vsock_stream_listen_conditional(cid, port);
+    control_writeln("LISTENING");
+
+    /* Back to back with the accept below: the peer's connect gives up after its timeout */
+    if (vsock_wsa_accept(fd, defer_condition, NULL) >= 0)
+    {
+        fprintf(stderr, "deferred accept unexpectedly succeeded\n");
+        exit(EXIT_FAILURE);
+    }
+    if (WSAGetLastError() != WSATRY_AGAIN)
+    {
+        fprintf(stderr, "deferred accept: expected WSATRY_AGAIN, got %d\n", WSAGetLastError());
+        exit(EXIT_FAILURE);
+    }
+
+    /* The deferred connection is offered again */
+    return vsock_close_listener(fd, vsock_wsa_accept(fd, accept_condition, clientaddrp));
+}
+
 int vsock_seqpacket_accept(unsigned int cid, unsigned int port, struct sockaddr_vm *clientaddrp)
 {
     return vsock_accept(cid, port, clientaddrp, SOCK_SEQPACKET);

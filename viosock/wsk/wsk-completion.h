@@ -37,6 +37,7 @@ typedef enum _EWSKState
 {
     wsksUndefined,
     wsksSingleIOCTL,
+    wsksGetOption,
     wsksSend,
     wsksReceive,
     wsksDisconnect,
@@ -74,7 +75,7 @@ typedef struct _VIOSOCKET_COMPLETION_CONTEXT
             PMDL NextMdl;
             ULONG CurrentMdlOffset;
             ULONG CurrentMdlSize;
-            ULONG LastMdlSize;
+            SIZE_T RemainingSize; // WSK_BUF bytes past the current MDL
         } Transfer;
         struct
         {
