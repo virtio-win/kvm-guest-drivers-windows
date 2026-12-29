@@ -2199,17 +2199,39 @@ static NTSTATUS SetBasicInfo(FSP_FILE_SYSTEM *FileSystem,
 
     if (FileAttributes != INVALID_FILE_ATTRIBUTES)
     {
-        setattr_in.setattr.valid |= FATTR_MODE;
-        setattr_in.setattr.mode = 0664 /* -rw-rw-r-- */;
+        FUSE_GETATTR_IN getattr_in;
+        FUSE_GETATTR_OUT getattr_out;
+
+        // The only attribute kept on the host is FILE_ATTRIBUTE_READONLY,
+        // as the absence of write permissions. Change the mode only when
+        // the read-only state changes, and keep all other permission bits.
+        FUSE_HEADER_INIT(&getattr_in.hdr, FUSE_GETATTR, FileContext->NodeId, sizeof(getattr_in.getattr));
+
+        ZeroMemory(&getattr_in.getattr, sizeof(getattr_in.getattr));
+
+        Status = VirtFsFuseRequest(VirtFs->Device, &getattr_in, sizeof(getattr_in), &getattr_out, sizeof(getattr_out));
+
+        if (!NT_SUCCESS(Status))
+        {
+            return Status;
+        }
+
+        uint32_t mode = getattr_out.attr.attr.mode;
+        uint32_t new_mode = mode & 07777;
 
         if (!!(FileAttributes & FILE_ATTRIBUTE_READONLY) == TRUE)
         {
-            setattr_in.setattr.mode &= ~0222;
+            new_mode &= ~0222;
+        }
+        else if ((mode & 0222) == 0)
+        {
+            new_mode |= 0200;
         }
 
-        if (!!(FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == TRUE)
+        if (new_mode != (mode & 07777))
         {
-            setattr_in.setattr.mode |= 040111;
+            setattr_in.setattr.valid |= FATTR_MODE;
+            setattr_in.setattr.mode = new_mode | (mode & S_IFMT);
         }
     }
 
@@ -2230,11 +2252,14 @@ static NTSTATUS SetBasicInfo(FSP_FILE_SYSTEM *FileSystem,
     }
     // TODO: set creation/birth time, we need to use setattr(FUSE_SET_ATTR_BTIME)
 
-    Status = VirtFsFuseRequest(VirtFs->Device, &setattr_in, sizeof(setattr_in), &setattr_out, sizeof(setattr_out));
-
-    if (!NT_SUCCESS(Status))
+    if ((setattr_in.setattr.valid & ~FATTR_FH) != 0)
     {
-        return Status;
+        Status = VirtFsFuseRequest(VirtFs->Device, &setattr_in, sizeof(setattr_in), &setattr_out, sizeof(setattr_out));
+
+        if (!NT_SUCCESS(Status))
+        {
+            return Status;
+        }
     }
 
     return GetFileInfoInternal(VirtFs, FileContext, FileInfo, NULL);
