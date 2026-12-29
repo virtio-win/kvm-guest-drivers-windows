@@ -72,6 +72,10 @@ typedef struct _tagConsoleConfig
 } CONSOLE_CONFIG, *PCONSOLE_CONFIG;
 #pragma pack(pop)
 
+// The virtio queue index is 16-bit and each port consumes two queues, with two
+// more reserved for control, so no conforming device can expose more ports.
+#define VIOSERIAL_MAX_NR_PORTS ((0xFFFFu / 2u) - 1u)
+
 #pragma pack(push)
 #pragma pack(1)
 typedef struct _tagVirtioConsoleControl
