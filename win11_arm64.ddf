@@ -98,6 +98,12 @@
 .\viomem\Install\Win11\ARM64\viomem.inf
 .\viomem\Install\Win11\ARM64\viomem.pdb
 .\viomem\Install\Win11\ARM64\viomem.sys
+; viosnd driver
+.Set DestinationDir=viosnd
+.\viosnd\Install\Win11\ARM64\viosnd.cat
+.\viosnd\Install\Win11\ARM64\viosnd.inf
+.\viosnd\Install\Win11\ARM64\viosnd.pdb
+.\viosnd\Install\Win11\ARM64\viosnd.sys
 ; viosock driver
 .Set DestinationDir=viosock
 .\viosock\Install\Win11\ARM64\viosock-test.exe

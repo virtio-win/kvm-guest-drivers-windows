@@ -112,6 +112,12 @@
 .\viomem\Install\Win10\amd64\viomem.inf
 .\viomem\Install\Win10\amd64\viomem.pdb
 .\viomem\Install\Win10\amd64\viomem.sys
+; viosnd driver
+.Set DestinationDir=viosnd
+.\viosnd\Install\Win10\amd64\viosnd.cat
+.\viosnd\Install\Win10\amd64\viosnd.inf
+.\viosnd\Install\Win10\amd64\viosnd.pdb
+.\viosnd\Install\Win10\amd64\viosnd.sys
 ; viosock driver
 .Set DestinationDir=viosock
 .\viosock\Install\Win10\amd64\viosock-test.exe
