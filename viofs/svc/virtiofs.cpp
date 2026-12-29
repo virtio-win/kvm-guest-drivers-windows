@@ -1304,6 +1304,13 @@ static NTSTATUS PathWalkthough(VIRTFS *VirtFs, CHAR *FullPath, CHAR **FileName, 
     {
         *Separator = '\0';
 
+        // Repeated separators are equivalent to a single one.
+        if (**FileName == '\0')
+        {
+            *FileName = Separator + 1;
+            continue;
+        }
+
         Status = VirtFs->NameAwareRequest(*Parent, *FileName, &VIRTFS::SubmitLookupRequest, &LookupOut);
         if (!NT_SUCCESS(Status))
         {
@@ -1342,13 +1349,14 @@ static NTSTATUS VirtFsLookupFileName(VIRTFS *VirtFs, PWSTR FileName, FUSE_LOOKUP
     char *filename;
     uint64_t parent;
 
-    if (lstrcmp(FileName, TEXT("\\")) == 0)
+    if (lstrcmp(FileName, TEXT("\\")) == 0 || lstrcmp(FileName, TEXT("/")) == 0)
     {
         FileName = (PWSTR)L".";
     }
-    else if (FileName[0] == TEXT('\\'))
+    else if (FileName[0] == TEXT('\\') || FileName[0] == TEXT('/'))
     {
-        // Skip backslash if exist.
+        // Skip the leading separator if present. A POSIX absolute symlink
+        // target (leading '/') is relative to the export root.
         FileName += 1;
     }
 
@@ -1361,7 +1369,11 @@ static NTSTATUS VirtFsLookupFileName(VIRTFS *VirtFs, PWSTR FileName, FUSE_LOOKUP
     Status = PathWalkthough(VirtFs, conv.FullPath(), &filename, &parent);
     if (NT_SUCCESS(Status))
     {
-        Status = VirtFs->NameAwareRequest(parent, filename, &VIRTFS::SubmitLookupRequest, LookupOut);
+        // A trailing separator leaves an empty last component, which refers to
+        // the parent directory itself.
+        const char *name = (*filename != '\0') ? filename : ".";
+
+        Status = VirtFs->NameAwareRequest(parent, name, &VIRTFS::SubmitLookupRequest, LookupOut);
     }
 
     return Status;
