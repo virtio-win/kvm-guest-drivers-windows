@@ -20,8 +20,9 @@ Pull requests are the best way to propose changes to the codebase (we use [Githu
 5. Don't forget to add "Signed-off-by: Your Name <your@email_domain.com>" line in the commit message, e.g. with `git commit -s`
 6. If you are a Red Hat contributor, you MUST include the [Jira](https://issues.redhat.com/) key in the commit message.
 7. If you are NOT a Red Hat contributor, but know of a relevant Jira key, please include it in the commit message.
-8. Push your local commits to the remote branch, e.g. with `git push --branches --verbose`
-9. Create that pull request!
+8. Make every commit self-contained and final before you push: see [Keep the commit history clean](#keep-the-commit-history-clean).
+9. Push your local commits to the remote branch, e.g. with `git push --branches --verbose`
+10. Create that pull request!
 <details>
 <summary><ins>Examples of including the Jira key in the commit message</ins></summary>
 <br>
@@ -50,6 +51,51 @@ More body content"
 In the examples above, the `-s` parameter causes `git` to include the _Signed-off-by_ signature in the commit message.
 </details>
 
+## Keep the commit history clean
+Pull requests are merged with **rebase**. Every commit in your pull request lands on `master` exactly as you submitted it, and no squash happens at merge time. So the commits in your branch *are* the project history, and each of them has to be in its final form.
+
+**Each commit should:**
+- contain one logical change. Keep refactoring, formatting-only changes and functional fixes in separate commits, and don't mix unrelated changes (for example a fix for another driver) into the same pull request;
+- build on its own and keep the drivers working, so that `git bisect` lands on meaningful commits;
+- have a message that explains *what* changed and *why*, with the `Signed-off-by` line and, where applicable, the Jira key (see the steps above).
+
+**When you address review comments, update your existing commits instead of adding new ones.** Commits such as "Address review comments", "Fix typo" or "Fix build" must not end up in `master`. Fold each fix into the commit it belongs to, then force-push the same branch. The pull request updates automatically; don't open a new one.
+
+<details>
+<summary><ins>How to rework commits with <code>git rebase -i</code></ins></summary>
+<br>
+
+The examples assume a clone of your fork, with your fork as `origin` and the virtio-win repository as `upstream`:
+```
+git remote add upstream https://github.com/virtio-win/kvm-guest-drivers-windows.git
+```
+Replace `<branch>` with the name of your pull request branch.
+
+Fix up a commit with the review change, then squash it in:
+```
+git fetch upstream
+git add -p                                   # stage the review fix
+git commit --fixup=<sha-of-the-commit-it-fixes>
+git rebase -i --autosquash upstream/master   # folds the fixup into its commit
+git push --force-with-lease origin <branch>  # updates the pull request
+```
+Mark new files with `git add -N <file>` first, so that `git add -p` offers them too.
+
+Or rework the series by hand: run `git rebase -i upstream/master`, then mark commits as `squash`/`fixup` to merge them, `reword` to edit a message, or `edit` to change a commit's content.
+
+If the change only touches the last commit:
+```
+git add -p                                   # stage the review fix
+git commit --amend
+git push --force-with-lease origin <branch>
+```
+
+Before pushing, check the result with `git log --oneline upstream/master..HEAD`: it should show only the final commits you want merged.
+</details>
+
+**Keep your branch up to date by rebasing, not merging.** Use `git fetch upstream && git rebase upstream/master` (with `upstream` being the virtio-win repository, as above), then `git push --force-with-lease origin <branch>`. Don't use `git merge master`, so the pull request contains no merge commits. Rebase when a maintainer asks for it or when the pull request has conflicts.
+
+After a force-push, a short comment saying what changed in each commit helps reviewers. CI runs again on the new head; for external contributors a maintainer re-triggers it.
 
 ## Any contributions you make will be under the BSD 3-Clause License
 In short, when you submit code changes, your submissions are understood to be under the same [BSD 3-Clause License](https://github.com/virtio-win/kvm-guest-drivers-windows/blob/master/LICENSE) that covers the project. Feel free to contact the maintainers if that's a concern.
