@@ -221,7 +221,19 @@ struct VIRTFS
                                         std::string &result);
     template <class Request, class... Args>
         requires std::invocable<Request, VIRTFS *, uint64_t, const char *, Args...>
-    NTSTATUS NameAwareRequest(uint64_t parent, const char *name, Request req, Args... args);
+    NTSTATUS NameAwareRequest(uint64_t parent, const char *name, Request req, Args... args)
+    {
+        return NameAwareRequestEx(parent, name, nullptr, req, args...);
+    }
+
+    // Same, but also appends `/` and the on-disk spelling of the name to `ResolvedPath`
+    template <class Request, class... Args>
+        requires std::invocable<Request, VIRTFS *, uint64_t, const char *, Args...>
+    NTSTATUS NameAwareRequestEx(uint64_t parent,
+                                const char *name,
+                                std::string *ResolvedPath,
+                                Request req,
+                                Args... args);
 
     NTSTATUS RenameWithFallbackRequest(uint64_t oldparent,
                                        const char *oldname,
@@ -276,7 +288,10 @@ static VOID FixReparsePointAttributes(VIRTFS *VirtFs, uint64_t nodeid, UINT32 *P
 
 static VOID GetVolumeName(HANDLE Device, PWSTR VolumeName, DWORD VolumeNameSize);
 
-static NTSTATUS VirtFsLookupFileName(VIRTFS *VirtFs, PWSTR FileName, FUSE_LOOKUP_OUT *LookupOut);
+static NTSTATUS VirtFsLookupFileName(VIRTFS *VirtFs,
+                                     PWSTR FileName,
+                                     FUSE_LOOKUP_OUT *LookupOut,
+                                     std::string *ResolvedPath = nullptr);
 
 static NTSTATUS VirtFsFuseRequest(HANDLE Device,
                                   LPVOID InBuffer,
@@ -1257,12 +1272,20 @@ NTSTATUS VIRTFS::RenameWithFallbackRequest(uint64_t oldparent,
 
 template <class Request, class... Args>
     requires std::invocable<Request, VIRTFS *, uint64_t, const char *, Args...>
-NTSTATUS VIRTFS::NameAwareRequest(uint64_t parent, const char *name, Request req, Args... args)
+NTSTATUS VIRTFS::NameAwareRequestEx(uint64_t parent,
+                                    const char *name,
+                                    std::string *ResolvedPath,
+                                    Request req,
+                                    Args... args)
 {
     // First attempt
     NTSTATUS Status = std::invoke(req, this, parent, name, args...);
     if (NT_SUCCESS(Status) || !CaseInsensitive)
     {
+        if (NT_SUCCESS(Status) && ResolvedPath != nullptr)
+        {
+            ResolvedPath->append("/").append(name);
+        }
         return Status;
     }
     // clang-format off
@@ -1285,11 +1308,64 @@ NTSTATUS VIRTFS::NameAwareRequest(uint64_t parent, const char *name, Request req
 
     // Second attempt
     Status = std::invoke(req, this, parent, result_name.c_str(), args...);
+    if (NT_SUCCESS(Status) && ResolvedPath != nullptr)
+    {
+        ResolvedPath->append("/").append(result_name);
+    }
 
     return Status;
 }
 
-static NTSTATUS PathWalkthough(VIRTFS *VirtFs, CHAR *FullPath, CHAR **FileName, UINT64 *Parent)
+// Returns the on-disk spelling of `FileName`, given the host path it was resolved to.
+// WinFsp requires it to differ from the requested name only in case.
+static std::wstring GetOnDiskName(PCWSTR FileName, const char *HostPath)
+{
+    std::wstring Name = FileName;
+    PWSTR WindowsPath;
+
+    if (NT_SUCCESS(FspPosixMapPosixToWindowsPath(HostPath, &WindowsPath)))
+    {
+        if (CompareStringOrdinal(FileName, -1, WindowsPath, -1, TRUE) == CSTR_EQUAL)
+        {
+            Name = WindowsPath;
+        }
+        FspPosixDeletePath(WindowsPath);
+    }
+
+    return Name;
+}
+
+// For a case-insensitive volume, tell WinFsp the on-disk spelling of the opened name.
+// Otherwise WinFsp takes the upper-cased one, and it leaks into new files and directories.
+// Returns the name to use in FspFileSystemNotify.
+static std::wstring SetNormalizedName(VIRTFS *VirtFs,
+                                      PCWSTR FileName,
+                                      const std::string &Path,
+                                      FSP_FSCTL_FILE_INFO *FileInfo)
+{
+    if (!VirtFs->CaseInsensitive)
+    {
+        return FileName;
+    }
+
+    FSP_FSCTL_OPEN_FILE_INFO *OpenInfo = FspFileSystemGetOpenFileInfo(FileInfo);
+    std::wstring Name = GetOnDiskName(FileName, Path.c_str());
+    size_t Size = Name.size() * sizeof(WCHAR);
+
+    if (Size <= OpenInfo->NormalizedNameSize)
+    {
+        CopyMemory(OpenInfo->NormalizedName, Name.data(), Size);
+        OpenInfo->NormalizedNameSize = (UINT16)Size;
+    }
+
+    return Name;
+}
+
+static NTSTATUS PathWalkthough(VIRTFS *VirtFs,
+                               CHAR *FullPath,
+                               CHAR **FileName,
+                               UINT64 *Parent,
+                               std::string *ResolvedPath = nullptr)
 {
     WCHAR SubstituteName[MAX_PATH];
     USHORT SubstituteNameLength = 0;
@@ -1304,7 +1380,7 @@ static NTSTATUS PathWalkthough(VIRTFS *VirtFs, CHAR *FullPath, CHAR **FileName, 
     {
         *Separator = '\0';
 
-        Status = VirtFs->NameAwareRequest(*Parent, *FileName, &VIRTFS::SubmitLookupRequest, &LookupOut);
+        Status = VirtFs->NameAwareRequestEx(*Parent, *FileName, ResolvedPath, &VIRTFS::SubmitLookupRequest, &LookupOut);
         if (!NT_SUCCESS(Status))
         {
             break;
@@ -1336,7 +1412,10 @@ static NTSTATUS PathWalkthough(VIRTFS *VirtFs, CHAR *FullPath, CHAR **FileName, 
     return Status;
 }
 
-static NTSTATUS VirtFsLookupFileName(VIRTFS *VirtFs, PWSTR FileName, FUSE_LOOKUP_OUT *LookupOut)
+static NTSTATUS VirtFsLookupFileName(VIRTFS *VirtFs,
+                                     PWSTR FileName,
+                                     FUSE_LOOKUP_OUT *LookupOut,
+                                     std::string *ResolvedPath)
 {
     NTSTATUS Status;
     char *filename;
@@ -1358,10 +1437,10 @@ static NTSTATUS VirtFsLookupFileName(VIRTFS *VirtFs, PWSTR FileName, FUSE_LOOKUP
         return Status;
     }
 
-    Status = PathWalkthough(VirtFs, conv.FullPath(), &filename, &parent);
+    Status = PathWalkthough(VirtFs, conv.FullPath(), &filename, &parent, ResolvedPath);
     if (NT_SUCCESS(Status))
     {
-        Status = VirtFs->NameAwareRequest(parent, filename, &VIRTFS::SubmitLookupRequest, LookupOut);
+        Status = VirtFs->NameAwareRequestEx(parent, filename, ResolvedPath, &VIRTFS::SubmitLookupRequest, LookupOut);
     }
 
     return Status;
@@ -1724,6 +1803,7 @@ static NTSTATUS Create(FSP_FILE_SYSTEM *FileSystem,
     UINT32 Mode = 0664 /* -rw-rw-r-- */;
     char *filename;
     uint64_t parent;
+    std::string ResolvedPath;
 
     UNREFERENCED_PARAMETER(SecurityDescriptor);
 
@@ -1741,7 +1821,7 @@ static NTSTATUS Create(FSP_FILE_SYSTEM *FileSystem,
         return Status;
     }
 
-    Status = PathWalkthough(VirtFs, conv.FullPath(), &filename, &parent);
+    Status = PathWalkthough(VirtFs, conv.FullPath(), &filename, &parent, &ResolvedPath);
     if (!NT_SUCCESS(Status) && (Status != STATUS_OBJECT_NAME_NOT_FOUND))
     {
         return Status;
@@ -1785,7 +1865,9 @@ static NTSTATUS Create(FSP_FILE_SYSTEM *FileSystem,
 
     *PFileContext = FileContext;
 
-    VirtFs->RegisterRefresh(FileContext, FileName);
+    // The last component is new: keep it as requested
+    ResolvedPath.append("/").append(filename);
+    VirtFs->RegisterRefresh(FileContext, SetNormalizedName(VirtFs, FileName, ResolvedPath, FileInfo).c_str());
 
     return Status;
 }
@@ -1801,6 +1883,7 @@ static NTSTATUS Open(FSP_FILE_SYSTEM *FileSystem,
     VIRTFS_FILE_CONTEXT *FileContext;
     NTSTATUS Status;
     FUSE_LOOKUP_OUT lookup_out;
+    std::string ResolvedPath;
 
     DBG("\"%S\" CreateOptions: 0x%08x GrantedAccess: 0x%08x", FileName, CreateOptions, GrantedAccess);
 
@@ -1813,7 +1896,7 @@ static NTSTATUS Open(FSP_FILE_SYSTEM *FileSystem,
 
     FileContext->FileHandle = INVALID_FILE_HANDLE;
 
-    Status = VirtFsLookupFileName(VirtFs, FileName, &lookup_out);
+    Status = VirtFsLookupFileName(VirtFs, FileName, &lookup_out, &ResolvedPath);
     if (!NT_SUCCESS(Status))
     {
         SafeHeapFree(FileContext);
@@ -1835,10 +1918,11 @@ static NTSTATUS Open(FSP_FILE_SYSTEM *FileSystem,
 
     SetFileInfo(VirtFs, &lookup_out.entry, FileInfo);
     *PFileContext = FileContext;
+    const std::wstring Name = SetNormalizedName(VirtFs, FileName, ResolvedPath, FileInfo);
 
     if (FileContext->FileHandle != INVALID_FILE_HANDLE)
     {
-        VirtFs->RegisterRefresh(FileContext, FileName);
+        VirtFs->RegisterRefresh(FileContext, Name.c_str());
     }
 
     return Status;
@@ -2972,10 +3056,23 @@ static NTSTATUS GetDirInfoByName(FSP_FILE_SYSTEM *FileSystem,
         return Status;
     }
 
-    Status = VirtFs->NameAwareRequest(FileContext->NodeId, conv.FullPath(), &VIRTFS::SubmitLookupRequest, &lookup_out);
+    std::string ResolvedName;
+    std::wstring OnDiskName;
+    Status = VirtFs->NameAwareRequestEx(FileContext->NodeId,
+                                        conv.FullPath(),
+                                        &ResolvedName,
+                                        &VIRTFS::SubmitLookupRequest,
+                                        &lookup_out);
 
     if (NT_SUCCESS(Status))
     {
+        // WinFsp may pass an upper-cased name: report the on-disk spelling, skipping the leading slash
+        if (VirtFs->CaseInsensitive)
+        {
+            OnDiskName = GetOnDiskName(FileName, ResolvedName.c_str() + 1);
+            FileName = OnDiskName.data();
+        }
+
         DirInfo->Size = (UINT16)(sizeof(FSP_FSCTL_DIR_INFO) + wcslen(FileName) * sizeof(WCHAR));
 
         SetFileInfo(VirtFs, &lookup_out.entry, &DirInfo->FileInfo);
