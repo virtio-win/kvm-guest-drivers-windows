@@ -63,7 +63,7 @@ BOOLEAN
 VirtIoHwInitialize(IN PVOID DeviceExtension);
 
 BOOLEAN
-VirtIoHwReinitialize(IN PVOID DeviceExtension);
+VirtIoHwReinitialize(IN PVOID DeviceExtension, IN BOOLEAN InterruptLockHeld);
 
 BOOLEAN
 VirtIoBuildIo(IN PVOID DeviceExtension, IN PSCSI_REQUEST_BLOCK Srb);
@@ -984,7 +984,8 @@ BOOLEAN VioStorResetBus(IN PVOID DeviceExtension)
     RhelShutDown(DeviceExtension);
     CompletePendingRequestsOnReset(DeviceExtension);
 
-    if (!VirtIoHwReinitialize(DeviceExtension))
+    // HwStorResetBus/HwStorStartIo: StorPort does not hold InterruptLock here
+    if (!VirtIoHwReinitialize(DeviceExtension, FALSE))
     {
         RhelDbgPrint(TRACE_LEVEL_FATAL, " VioStorResetBus cannot reinitialize HW\n");
         /*
@@ -1305,7 +1306,28 @@ static VOID VirtIoConfigUpdated(PADAPTER_EXTENSION adaptExt)
 {
     RhelDbgPrint(TRACE_LEVEL_INFORMATION, " Device Config Interrupt\n");
 
+    if (adaptExt->dump_mode)
+    {
+        /*
+         * No storage stack to notify, and this driver instance doesn't
+         * survive past the dump. blk_size isn't spec-documented as
+         * runtime-changeable (only capacity is), so skipping the
+         * geometry re-read is safe; and if capacity shrank, the dump
+         * fails either way - whether caught here or by an out-of-range
+         * write failing at the backend (QEMU) - so there's nothing to
+         * gain by reacting to it in this path.
+         */
+        return;
+    }
+
     RhelGetDiskGeometry(adaptExt);
+    /*
+     * No lock here: this runs inside HwStorInterrupt/HwMSIInterruptRoutine,
+     * where StorPort already holds InterruptLock for us and we are not
+     * allowed to acquire any further spin lock (StorPortAcquireSpinLock
+     * DDI docs) - we're already exclusive against the completion code that
+     * reads these same fields under InterruptLock.
+     */
     adaptExt->sense_info.senseKey = SCSI_SENSE_UNIT_ATTENTION;
     adaptExt->sense_info.additionalSenseCode = SCSI_ADSENSE_PARAMETERS_CHANGED;
     adaptExt->sense_info.additionalSenseCodeQualifier = SCSI_SENSEQ_CAPACITY_DATA_CHANGED;
@@ -1454,7 +1476,8 @@ VirtIoAdapterControl(IN PVOID DeviceExtension, IN SCSI_ADAPTER_CONTROL_TYPE Cont
             {
                 RhelDbgPrint(TRACE_LEVEL_VERBOSE, " ScsiRestartAdapter\n");
                 RhelShutDown(DeviceExtension);
-                if (!VirtIoHwReinitialize(DeviceExtension))
+                // StorPort calls ScsiRestartAdapter at DIRQL holding InterruptLock
+                if (!VirtIoHwReinitialize(DeviceExtension, TRUE))
                 {
                     RhelDbgPrint(TRACE_LEVEL_FATAL, " ScsiRestartAdapter Cannot reinitialize HW\n");
                     /* There are no virtqueues now, so make VirtIoBuildIo() fail new requests */
@@ -1473,7 +1496,7 @@ VirtIoAdapterControl(IN PVOID DeviceExtension, IN SCSI_ADAPTER_CONTROL_TYPE Cont
 }
 
 BOOLEAN
-VirtIoHwReinitialize(IN PVOID DeviceExtension)
+VirtIoHwReinitialize(IN PVOID DeviceExtension, IN BOOLEAN InterruptLockHeld)
 {
     PADAPTER_EXTENSION adaptExt = NULL;
     ULONGLONG old_features = 0;
@@ -1481,6 +1504,7 @@ VirtIoHwReinitialize(IN PVOID DeviceExtension)
      * running any passive-level code. Note that VirtIoFindAdapter is *not*
      * called on restart.
      */
+    NT_ASSERT(InterruptLockHeld ? (KeGetCurrentIrql() > DISPATCH_LEVEL) : (KeGetCurrentIrql() <= DISPATCH_LEVEL));
     adaptExt = (PADAPTER_EXTENSION)DeviceExtension;
     old_features = adaptExt->features;
     if (InitVirtIODevice(DeviceExtension) != SP_RETURN_FOUND)
@@ -1500,10 +1524,41 @@ VirtIoHwReinitialize(IN PVOID DeviceExtension)
 
     if (CHECKBIT((old_features ^ adaptExt->features), VIRTIO_BLK_F_RO))
     {
+        STOR_LOCK_HANDLE lockHandle = {0};
+
+        /*
+         * check_condition/sense_info are also written from
+         * VirtIoConfigUpdated() on another queue's interrupt and consumed
+         * from completion code on other CPUs, all under InterruptLock.
+         *
+         * From VioStorResetBus() (HwStorResetBus/HwStorStartIo) StorPort
+         * does not hold InterruptLock for us, so take it explicitly. From
+         * HwStorAdapterControl(ScsiRestartAdapter) StorPort already holds
+         * it at DIRQL (HW_ADAPTER_CONTROL DDI docs) and reacquiring it
+         * would deadlock, so rely on the caller's lock instead.
+         *
+         * Taking InterruptLock here still covers the dedicated
+         * config-vector message even though the adapter uses
+         * InterruptSynchronizationMode =
+         * InterruptSynchronizePerMessage (a separate lock per MSI-X
+         * message): per StorPortAcquireMSISpinLock's Remarks, a plain
+         * StorPortAcquireSpinLock(..., InterruptLock, ...) call acquires
+         * every message's lock in turn, not just one - confirmed
+         * deliberately, not an oversight.
+         */
+        if (!InterruptLockHeld)
+        {
+            StorPortAcquireSpinLock(DeviceExtension, InterruptLock, NULL, &lockHandle);
+        }
         adaptExt->sense_info.senseKey = SCSI_SENSE_DATA_PROTECT;
         adaptExt->sense_info.additionalSenseCode = SCSI_ADSENSE_WRITE_PROTECT;
         adaptExt->sense_info.additionalSenseCodeQualifier = SCSI_SENSEQ_SPACE_ALLOC_FAILED_WRITE_PROTECT; // SCSI_ADSENSE_NO_SENSE;
         adaptExt->check_condition = TRUE;
+        if (!InterruptLockHeld)
+        {
+            StorPortReleaseSpinLock(DeviceExtension, &lockHandle);
+        }
+
         DeviceChangeNotification(DeviceExtension, TRUE);
     }
     return TRUE;
@@ -2187,7 +2242,7 @@ VOID CompleteSRB(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
     StorPortNotification(RequestComplete, DeviceExtension, Srb);
 }
 
-VOID CompleteRequestWithStatus(IN PVOID DeviceExtension, IN PSRB_TYPE Srb, IN UCHAR status)
+static VOID CompleteRequestWithStatusEx(IN PVOID DeviceExtension, IN PSRB_TYPE Srb, IN UCHAR status, IN BOOLEAN bIsr)
 {
     PADAPTER_EXTENSION adaptExt = (PADAPTER_EXTENSION)DeviceExtension;
 
@@ -2201,10 +2256,45 @@ VOID CompleteRequestWithStatus(IN PVOID DeviceExtension, IN PSRB_TYPE Srb, IN UC
             UCHAR OpCode = cdb->CDB6GENERIC.OperationCode;
             if ((OpCode != SCSIOP_INQUIRY) && (OpCode != SCSIOP_REPORT_LUNS))
             {
-                if (SetSenseInfo(Srb, &adaptExt->sense_info))
+                /*
+                 * If bIsr, we're running inside HwStorInterrupt/
+                 * HwMSIInterruptRoutine, which already hold InterruptLock
+                 * for us and must not acquire any further spin lock - so
+                 * skip consuming check_condition here and let a later,
+                 * non-ISR completion carry the notification instead (safe,
+                 * since that dump-mode/!dpc_ok fallback has no real
+                 * multi-queue race anyway). If !bIsr, nothing holds
+                 * InterruptLock for us here, so take it explicitly before
+                 * touching the fields shared with VirtIoConfigUpdated()
+                 * and other queues' completions.
+                 */
+                if (!bIsr)
                 {
-                    status = SRB_STATUS_ERROR | SRB_STATUS_AUTOSENSE_VALID;
-                    adaptExt->check_condition = FALSE;
+                    STOR_LOCK_HANDLE lockHandle = {0};
+
+                    /*
+                     * check_condition changes are rare (disk resize/RO
+                     * toggle), so paying for this lock only on this cold
+                     * path is fine; if config-change interrupts became
+                     * frequent, this would need a different design (e.g.
+                     * deferring VirtIoConfigUpdated() to its own DPC)
+                     * instead of locking from every completion that
+                     * observes it TRUE.
+                     *
+                     * This also covers the dedicated config-vector
+                     * message under InterruptSynchronizePerMessage - see
+                     * the InterruptLock comment in VirtIoHwReinitialize().
+                     */
+                    StorPortAcquireSpinLock(DeviceExtension, InterruptLock, NULL, &lockHandle);
+                    if (adaptExt->check_condition)
+                    {
+                        if (SetSenseInfo(Srb, &adaptExt->sense_info))
+                        {
+                            status = SRB_STATUS_ERROR | SRB_STATUS_AUTOSENSE_VALID;
+                            adaptExt->check_condition = FALSE;
+                        }
+                    }
+                    StorPortReleaseSpinLock(DeviceExtension, &lockHandle);
                 }
             }
         }
@@ -2217,6 +2307,11 @@ VOID CompleteRequestWithStatus(IN PVOID DeviceExtension, IN PSRB_TYPE Srb, IN UC
 
     SRB_SET_SRB_STATUS(Srb, status);
     CompleteSRB(DeviceExtension, Srb);
+}
+
+VOID CompleteRequestWithStatus(IN PVOID DeviceExtension, IN PSRB_TYPE Srb, IN UCHAR status)
+{
+    CompleteRequestWithStatusEx(DeviceExtension, Srb, status, FALSE);
 }
 
 VOID FORCEINLINE DeviceChangeNotification(IN PVOID DeviceExtension, IN BOOLEAN bLun)
@@ -2346,6 +2441,9 @@ VOID VioStorCompleteRequest(IN PVOID DeviceExtension, IN ULONG MessageID, IN BOO
     PSRB_EXTENSION srbExt = NULL;
     UCHAR srbStatus = SRB_STATUS_SUCCESS;
     PREQUEST_LIST element = NULL;
+    LIST_ENTRY completedList; // SRBs found below, completed only after queueLock is released
+
+    InitializeListHead(&completedList);
 
     RhelDbgPrint(TRACE_LEVEL_VERBOSE, " ---> MessageID 0x%x\n", MessageID);
 
@@ -2423,14 +2521,16 @@ VOID VioStorCompleteRequest(IN PVOID DeviceExtension, IN ULONG MessageID, IN BOO
                     if ((cdb->CDB6INQUIRY3.PageCode == VPD_SERIAL_NUMBER) &&
                         (cdb->CDB6INQUIRY3.EnableVitalProductData == 1))
                     {
-                        UCHAR status = ReportSerialNumber(DeviceExtension, Srb);
-                        CompleteRequestWithStatus(DeviceExtension, (PSRB_TYPE)Srb, status);
+                        srbExt->deferredStatus = ReportSerialNumber(DeviceExtension, Srb);
+                        // must complete outside queueLock - see the loop after VioStorVQUnlock()
+                        InsertTailList(&completedList, &srbExt->vbr.list_entry);
                     }
                     else if ((cdb->CDB6INQUIRY3.PageCode == VPD_DEVICE_IDENTIFIERS) &&
                              (cdb->CDB6INQUIRY3.EnableVitalProductData == 1))
                     {
-                        UCHAR status = ReportDeviceIdentifier(DeviceExtension, Srb);
-                        CompleteRequestWithStatus(DeviceExtension, (PSRB_TYPE)Srb, status);
+                        srbExt->deferredStatus = ReportDeviceIdentifier(DeviceExtension, Srb);
+                        // must complete outside queueLock - see the loop after VioStorVQUnlock()
+                        InsertTailList(&completedList, &srbExt->vbr.list_entry);
                     }
                 }
                 continue;
@@ -2451,18 +2551,39 @@ VOID VioStorCompleteRequest(IN PVOID DeviceExtension, IN ULONG MessageID, IN BOO
                     SRB_SET_SRB_STATUS(Srb, SRB_STATUS_PENDING);
                     if (!RhelDoFlush(DeviceExtension, Srb, TRUE, bIsr))
                     {
-                        CompleteRequestWithStatus(DeviceExtension, (PSRB_TYPE)Srb, SRB_STATUS_ERROR);
+                        srbExt->deferredStatus = SRB_STATUS_ERROR;
+                        // must complete outside queueLock - see the loop after VioStorVQUnlock()
+                        InsertTailList(&completedList, &srbExt->vbr.list_entry);
                     }
                 }
                 else
                 {
-                    CompleteRequestWithStatus(DeviceExtension, (PSRB_TYPE)Srb, srbStatus);
+                    srbExt->deferredStatus = srbStatus;
+                    // must complete outside queueLock - see the loop after VioStorVQUnlock()
+                    InsertTailList(&completedList, &srbExt->vbr.list_entry);
                 }
             }
         }
     } while (!virtqueue_enable_cb(vq));
 
     VioStorVQUnlock(DeviceExtension, MessageID, &queueLock, bIsr);
+
+    /*
+     * check_condition/sense_info consumption inside
+     * CompleteRequestWithStatusEx() takes InterruptLock, which would
+     * recurse on the lock VioStorVQLock just released for some adapter
+     * configurations (single-queue MSI-X, legacy) - complete every SRB
+     * found above only now, after releasing queueLock.
+     */
+    while (!IsListEmpty(&completedList))
+    {
+        PLIST_ENTRY le = RemoveHeadList(&completedList);
+        pblk_req req = CONTAINING_RECORD(le, blk_req, list_entry);
+        PSRB_TYPE completedSrb = (PSRB_TYPE)req->req;
+        PSRB_EXTENSION completedSrbExt = SRB_EXTENSION(completedSrb);
+
+        CompleteRequestWithStatusEx(DeviceExtension, completedSrb, completedSrbExt->deferredStatus, bIsr);
+    }
 
     RhelDbgPrint(TRACE_LEVEL_VERBOSE, " <--- MessageID 0x%x\n", MessageID);
 }
