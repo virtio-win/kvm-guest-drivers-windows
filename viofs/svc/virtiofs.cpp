@@ -1280,7 +1280,7 @@ NTSTATUS VIRTFS::NameAwareRequestEx(uint64_t parent,
 {
     // First attempt
     NTSTATUS Status = std::invoke(req, this, parent, name, args...);
-    if (NT_SUCCESS(Status) || !CaseInsensitive)
+    if (Status != STATUS_OBJECT_NAME_NOT_FOUND || !CaseInsensitive)
     {
         if (NT_SUCCESS(Status) && ResolvedPath != nullptr)
         {
@@ -1825,6 +1825,17 @@ static NTSTATUS Create(FSP_FILE_SYSTEM *FileSystem,
     if (!NT_SUCCESS(Status) && (Status != STATUS_OBJECT_NAME_NOT_FOUND))
     {
         return Status;
+    }
+
+    // The host is case-sensitive and would create a second name, different only in case
+    if (NT_SUCCESS(Status) && VirtFs->CaseInsensitive)
+    {
+        FUSE_LOOKUP_OUT existing;
+        Status = VirtFs->NameAwareRequest(parent, filename, &VIRTFS::SubmitLookupRequest, &existing);
+        if (Status != STATUS_OBJECT_NAME_NOT_FOUND)
+        {
+            return NT_SUCCESS(Status) ? STATUS_OBJECT_NAME_COLLISION : Status;
+        }
     }
 
     FileContext = (VIRTFS_FILE_CONTEXT *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*FileContext));
@@ -2536,6 +2547,31 @@ static NTSTATUS Rename(FSP_FILE_SYSTEM *FileSystem,
     // It is not allowed to rename to an existing directory even when
     // ReplaceIfExists is set.
     flags = ((FileContext->IsDirectory == FALSE) && (ReplaceIfExists == TRUE)) ? 0 : (1 << 0) /* RENAME_NOREPLACE */;
+
+    // Target an existing name by its on-disk spelling, not to create a second one, different only in case
+    std::string ResolvedNewName;
+    if (VirtFs->CaseInsensitive)
+    {
+        FUSE_LOOKUP_OUT existing;
+        Status = VirtFs->NameAwareRequestEx(newparent,
+                                            newname,
+                                            &ResolvedNewName,
+                                            &VIRTFS::SubmitLookupRequest,
+                                            &existing);
+        if (NT_SUCCESS(Status))
+        {
+            // Don't rely on RENAME_NOREPLACE: RenameWithFallbackRequest may drop it
+            if (flags != 0)
+            {
+                return ReplaceIfExists ? STATUS_ACCESS_DENIED : STATUS_OBJECT_NAME_COLLISION;
+            }
+            newname = ResolvedNewName.data() + 1;
+        }
+        else if (Status != STATUS_OBJECT_NAME_NOT_FOUND)
+        {
+            return Status;
+        }
+    }
 
     Status = VirtFs->NameAwareRequest(oldparent,
                                       oldname,
