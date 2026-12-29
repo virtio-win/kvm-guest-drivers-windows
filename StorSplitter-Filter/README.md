@@ -79,9 +79,10 @@ Splitting is **enabled by default**. When enabled, oversized reads/writes are sl
 
 **Uninstall** from an elevated command prompt:
 ```
-SplitterCtrl.exe uninstall
-shutdown /r /t 0
+SplitterCtrl.exe uninstall && shutdown /r /t 0
 ```
+The `&&` matters: the reboot must happen only if the uninstall succeeded.
+
 `uninstall` removes `StorSplitterFilter` from the disk class `UpperFilters` value,
 reads the value back to verify it, and only then deletes the service. If any step
 fails it stops, reports what was and was not changed, and returns a non-zero exit
@@ -94,19 +95,29 @@ single string from `UpperFilters` is rejected by InfVerif for this value, and ev
 other form deletes the whole value.
 
 If the tool is not at hand, the same can be done by hand in an elevated **PowerShell**
-prompt. The script stops at the first error, so the service is never deleted while
-the registry entry is still there:
+prompt. Paste it as one block: it is a single script block that stops at the first
+error, so the service is never deleted while the registry entry is still there, and
+the reboot happens only if every step succeeded. Entered line by line, an error in one
+line would not stop the next.
 ```powershell
-$ErrorActionPreference = 'Stop'
-$key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e967-e325-11ce-bfc1-08002be10318}'
-$filters = @((Get-ItemProperty -Path $key -Name UpperFilters).UpperFilters | Where-Object { $_ -ne 'StorSplitterFilter' })
-if ($filters.Count -gt 0) {
-    Set-ItemProperty -Path $key -Name UpperFilters -Value ([string[]]$filters) -Type MultiString
-} else {
-    Remove-ItemProperty -Path $key -Name UpperFilters
+& {
+    $ErrorActionPreference = 'Stop'
+    $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e967-e325-11ce-bfc1-08002be10318}'
+    $filters = @((Get-ItemProperty -Path $key -Name UpperFilters).UpperFilters | Where-Object { $_ -ne 'StorSplitterFilter' })
+    if ($filters.Count -gt 0) {
+        Set-ItemProperty -Path $key -Name UpperFilters -Value ([string[]]$filters) -Type MultiString
+    } else {
+        Remove-ItemProperty -Path $key -Name UpperFilters
+    }
+    if ((Get-ItemProperty -Path $key).UpperFilters -contains 'StorSplitterFilter') {
+        throw 'StorSplitterFilter is still listed in UpperFilters; the service was not deleted.'
+    }
+    sc.exe delete StorSplitterFilter
+    if ($LASTEXITCODE -ne 0) {
+        throw "sc.exe delete failed ($LASTEXITCODE); not rebooting."
+    }
+    shutdown /r /t 0
 }
-sc.exe delete StorSplitterFilter
-shutdown /r /t 0
 ```
 > **Do not delete the whole `UpperFilters` value.** It normally also lists `partmgr`,
 > which Windows needs on every disk; removing it can leave the system unbootable.
