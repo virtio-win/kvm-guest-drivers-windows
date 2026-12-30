@@ -10,8 +10,6 @@ class CService
 {
   public:
     CService();
-    ~CService();
-    BOOL InitService();
     void GetStatus(SC_HANDLE service);
     static DWORD __stdcall HandlerExThunk(CService *service, DWORD ctlcode, DWORD evtype, PVOID evdata);
     static void __stdcall ServiceMainThunk(CService *service, DWORD argc, TCHAR *argv[]);
@@ -19,7 +17,7 @@ class CService
 
     HCMNOTIFICATION RegisterDeviceInterfaceNotification();
     HCMNOTIFICATION RegisterDeviceHandleNotification(HANDLE DeviceHandle);
-    BOOL UnregisterNotification(HCMNOTIFICATION Handle);
+    DWORD UnregisterNotification(HCMNOTIFICATION Handle);
 
     static DWORD WINAPI DeviceNotificationCallback(HCMNOTIFICATION Notify,
                                                    PVOID Context,
@@ -40,10 +38,12 @@ class CService
     DWORD ServiceHandleDeviceChange(DWORD evtype);
     DWORD ServiceHandlePowerEvent(DWORD evtype, DWORD flags);
 
+    // Keep the callback lock alive through process exit if unregistration fails.
+    SRWLOCK m_StateLock;
+
     HCMNOTIFICATION m_hDevNotify;
     HANDLE m_evTerminate;
-    BOOL m_bRunningService;
-    DWORD m_Status;
+    BOOL m_Stopping;
     CDevice *m_pDev;
 };
 
