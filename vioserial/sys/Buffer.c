@@ -225,6 +225,10 @@ DmaWriteCallback(PVIRTIO_DMA_TRANSACTION_PARAMS params)
     {
         status = STATUS_INVALID_DEVICE_STATE;
     }
+    else if (!Port->HostConnected || Entry->HostEpoch != Port->HostEpoch)
+    {
+        status = STATUS_DEVICE_NOT_CONNECTED;
+    }
     else if (Port->SplitWrite != NULL && (Entry->Sg || (Port->SplitWrite->Request != NULL &&
                                                         Port->SplitWrite->NextElement < Port->SplitWrite->NumElements)))
     {
@@ -392,21 +396,31 @@ BOOLEAN VIOSerialReclaimConsumedBuffers(IN PVIOSERIAL_PORT Port)
                 if (buffer == entry)
                 {
                     BOOLEAN kick = FALSE;
+                    BOOLEAN disconnected = !Port->HostConnected || entry->HostEpoch != Port->HostEpoch;
                     BOOLEAN continueWrite;
 
-                    entry->CompletedBytes += entry->InFlightBytes;
+                    // A host can return a discarded TX buffer on close. Do
+                    // not count this batch after observing that close.
+                    if (!entry->Sg || !disconnected)
+                    {
+                        entry->CompletedBytes += entry->InFlightBytes;
+                    }
                     entry->InFlightBytes = 0;
                     entry->InFlightElements = 0;
 
                     continueWrite = Port->SplitWrite == entry && entry->Request != NULL && !Port->Removed &&
-                                    entry->NextElement < entry->NumElements;
+                                    !disconnected && entry->NextElement < entry->NumElements;
                     if (continueWrite && VIOSerialQueueNextWriteChunkLocked(Port, entry, entry->Sg, &kick))
                     {
                         notify |= kick;
                     }
                     else
                     {
-                        if (entry->NextElement == entry->NumElements)
+                        if (entry->Sg && disconnected)
+                        {
+                            entry->CompletionStatus = STATUS_DEVICE_NOT_CONNECTED;
+                        }
+                        else if (entry->NextElement == entry->NumElements)
                         {
                             entry->CompletionStatus = STATUS_SUCCESS;
                         }

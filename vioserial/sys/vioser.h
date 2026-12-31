@@ -149,6 +149,8 @@ typedef struct _WriteBufferEntry
     ULONG InFlightElements;
     // Bytes in batches already reclaimed from the virtqueue. Used for the request's reported byte count
     SIZE_T CompletedBytes;
+    // A host close changes the port epoch, so this write cannot continue to a new peer.
+    ULONGLONG HostEpoch;
     NTSTATUS CompletionStatus;
 } WRITE_BUFFER_ENTRY, *PWRITE_BUFFER_ENTRY;
 
@@ -168,6 +170,7 @@ typedef struct _tagVioSerialPort
     UINT DeviceId;
     BOOLEAN OutVqFull;
     BOOLEAN HostConnected;
+    ULONGLONG HostEpoch;
     BOOLEAN GuestConnected;
 
     BOOLEAN Removed;

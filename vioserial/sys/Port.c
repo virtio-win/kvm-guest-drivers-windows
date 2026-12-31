@@ -89,6 +89,7 @@ VOID VIOSerialAddPort(IN WDFDEVICE Device, IN ULONG id)
 
     port.InBuf = NULL;
     port.HostConnected = port.GuestConnected = FALSE;
+    port.HostEpoch = 0;
     port.OutVqFull = FALSE;
     port.Removed = FALSE;
 
@@ -119,7 +120,9 @@ VOID VIOSerialRemovePort(IN WDFDEVICE Device, IN PVIOSERIAL_PORT Port)
                 Port->DeviceId,
                 Port->PortId);
 
+    WdfSpinLockAcquire(Port->OutVqLock);
     Port->Removed = TRUE;
+    WdfSpinLockRelease(Port->OutVqLock);
 
     PortList = WdfFdoGetDefaultChildList(Device);
 
@@ -648,6 +651,7 @@ VOID VIOSerialPortWrite(IN WDFQUEUE Queue, IN WDFREQUEST Request, IN size_t Leng
         WdfRequestCompleteWithInformation(Request, STATUS_OBJECT_NO_LONGER_EXISTS, 0);
         return;
     }
+    entry->HostEpoch = Port->HostEpoch;
     InsertTailList(&Port->MappingWrites, &entry->MappingLink);
     WdfSpinLockRelease(Port->OutVqLock);
 
@@ -984,10 +988,38 @@ VOID VIOSerialPortPnpNotify(IN WDFDEVICE WdfDevice, IN PVIOSERIAL_PORT port, IN 
     WDF_WORKITEM_CONFIG workitemConfig;
     WDFWORKITEM hWorkItem;
     PRAWPDO_VIOSERIAL_PORT pdoData = NULL;
+    WDFREQUEST failedWrite = NULL;
+    SIZE_T completedBytes = 0;
+    BOOLEAN changed;
     NTSTATUS status = STATUS_SUCCESS;
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_PNP, "--> %s\n", __FUNCTION__);
+    WdfSpinLockAcquire(port->OutVqLock);
+    changed = port->HostConnected != connected;
     port->HostConnected = connected;
+    if (changed && !connected)
+    {
+        ++port->HostEpoch;
+        if (port->SplitWrite != NULL)
+        {
+            PWRITE_BUFFER_ENTRY entry = port->SplitWrite;
+
+            completedBytes = entry->CompletedBytes;
+            failedWrite = VIOSerialTakeWriteRequestLocked(port, entry);
+            // Reclaim or D0 exit still owns the submitted entry and its DMA buffer.
+        }
+    }
+    WdfSpinLockRelease(port->OutVqLock);
+
+    if (failedWrite != NULL)
+    {
+        WdfRequestCompleteWithInformation(failedWrite, STATUS_DEVICE_NOT_CONNECTED, completedBytes);
+    }
+
+    if (!changed)
+    {
+        return;
+    }
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     WDF_OBJECT_ATTRIBUTES_SET_CONTEXT_TYPE(&attributes, RAWPDO_VIOSERIAL_PORT);
@@ -1169,6 +1201,7 @@ VIOSerialEvtChildListIdentificationDescriptionDuplicate(WDFCHILDLIST DeviceList,
 
     dst->OutVqFull = src->OutVqFull;
     dst->HostConnected = src->HostConnected;
+    dst->HostEpoch = src->HostEpoch;
     dst->GuestConnected = src->GuestConnected;
     dst->Removed = src->Removed;
 

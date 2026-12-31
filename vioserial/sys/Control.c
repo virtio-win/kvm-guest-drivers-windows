@@ -188,10 +188,7 @@ VOID VIOSerialHandleCtrlMsg(IN WDFDEVICE Device, IN PPORT_BUFFER buf)
                             "VIRTIO_CONSOLE_PORT_OPEN id = %d, HostConnected = %d\n",
                             cpkt->id,
                             Connected);
-                if (port->HostConnected != Connected)
-                {
-                    VIOSerialPortPnpNotify(Device, port, Connected);
-                }
+                VIOSerialPortPnpNotify(Device, port, Connected);
 
                 // Someone is listening. Trigger a check to see if we have
                 // something waiting to be told.
