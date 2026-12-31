@@ -2289,6 +2289,14 @@ NTSTATUS VioGpuDod::GetRegisterInfo(void)
         SetUsePresentProgress(!!value);
     }
 
+    // Optional, off unless set: see CreateFrameBufferObj()
+    value = 0;
+    StatusOptional = ReadRegistryDWORD(DevInstRegKeyHandle, L"UseFreshResourceId", &value);
+    if (NT_SUCCESS(StatusOptional))
+    {
+        SetUseFreshResourceId(!!value);
+    }
+
     // The following keys are optional and no need to report error if them are missing
     value = 0;
     StatusOptional = ReadRegistryDWORD(DevInstRegKeyHandle, L"PersistentDispMode0Width", &value);
@@ -2349,7 +2357,7 @@ VioGpuAdapter::~VioGpuAdapter(void)
     DbgPrint(TRACE_LEVEL_FATAL, ("---> %s 0x%p\n", __FUNCTION__, this));
     CloseResolutionEvent();
     DestroyCursor();
-    DestroyFrameBufferObj(TRUE, FALSE);
+    DestroyFrameBufferObj(FALSE);
     VioGpuAdapterClose();
     HWClose();
     delete[] m_ModeInfo;
@@ -2370,7 +2378,7 @@ NTSTATUS VioGpuAdapter::SetCurrentMode(ULONG Mode, CURRENT_MODE *pCurrentMode)
         {
             if (pCurrentMode->Flags.FrameBufferIsActive)
             {
-                DestroyFrameBufferObj(FALSE, FALSE);
+                DestroyFrameBufferObj(FALSE);
                 pCurrentMode->Flags.FrameBufferIsActive = FALSE;
             }
             if (CreateFrameBufferObj(&m_ModeInfo[idx], pCurrentMode))
@@ -2497,7 +2505,7 @@ NTSTATUS VioGpuAdapter::SetPowerState(DXGK_DEVICE_INFO *pDeviceInfo,
         case PowerDeviceD2:
         case PowerDeviceD3:
             {
-                DestroyFrameBufferObj(TRUE, FALSE);
+                DestroyFrameBufferObj(FALSE);
                 VioGpuAdapterClose();
                 pCurrentMode->Flags.FrameBufferIsActive = FALSE;
                 pCurrentMode->FrameBuffer = NULL;
@@ -3667,12 +3675,12 @@ PAGED_CODE_SEG_END
 
 BOOLEAN VioGpuAdapter::ResetToVgaMode(void)
 {
-    DestroyFrameBufferObj(TRUE, TRUE);
+    DestroyFrameBufferObj(TRUE);
     VioGpuAdapterClose();
     return TRUE;
 }
 
-void VioGpuAdapter::DestroyFrameBufferObj(BOOLEAN bReset, BOOLEAN bKeepBuffer)
+void VioGpuAdapter::DestroyFrameBufferObj(BOOLEAN bKeepBuffer)
 {
     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
     UINT resid = 0;
@@ -3680,11 +3688,28 @@ void VioGpuAdapter::DestroyFrameBufferObj(BOOLEAN bReset, BOOLEAN bKeepBuffer)
     if (m_pFrameBuf != NULL)
     {
         resid = (UINT)m_pFrameBuf->GetId();
-        m_CtrlQueue.DetachBacking(resid);
-        m_CtrlQueue.DestroyResource(resid);
-        if (bReset == TRUE)
+        // Disable the scanout first and wait for it: a device may refuse to destroy the resource it is
+        // scanning out (Apple's Virtualization framework does), which would leave the old framebuffer
+        // allocated on the host, and its id could not be created again.
+        NTSTATUS scanoutStatus = m_CtrlQueue.DisableScanout(0);
+        // STATUS_PENDING only means that nothing could be waited for, as in the bugcheck flow.
+        if (scanoutStatus == STATUS_SUCCESS || scanoutStatus == STATUS_PENDING)
         {
-            m_CtrlQueue.SetScanout(0, 0, 0, 0, 0, 0);
+            m_CtrlQueue.DetachBacking(resid);
+            m_CtrlQueue.DestroyResource(resid);
+            if (!m_pVioGpuDod->IsUseFreshResourceId())
+            {
+                m_Idr.PutId(resid);
+            }
+        }
+        else
+        {
+            // The device did not confirm that the scanout is off: it may still read the resource and refuse to
+            // destroy it, so leave the resource and its id alone. This happens at teardown too, when the
+            // completion cannot be delivered any more. The framebuffer object is freed all the same: it owns
+            // no memory (the pixels live in the frame segment), and keeping it would leak it at unload.
+            DbgPrint(TRACE_LEVEL_ERROR,
+                     ("%s: scanout not disabled (0x%X), keeping resource %u\n", __FUNCTION__, scanoutStatus, resid));
         }
 
         if (bKeepBuffer)
@@ -3697,7 +3722,6 @@ void VioGpuAdapter::DestroyFrameBufferObj(BOOLEAN bReset, BOOLEAN bKeepBuffer)
             delete m_pFrameBuf;
         }
         m_pFrameBuf = NULL;
-        m_Idr.PutId(resid);
     }
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
 }
@@ -3974,11 +3998,13 @@ VOID VioGpuAdapter::DpcRoutine(_In_ PDXGKRNL_INTERFACE pDxgkInterface)
                               resp->ctx_id,
                               pcmd->type));
                 }
+                // A waiter may release the buffer as soon as its event is signalled.
+                bool autoRelease = pvbuf->auto_release;
                 if (pvbuf->complete_cb != NULL)
                 {
                     pvbuf->complete_cb(pvbuf->complete_ctx);
                 }
-                if (pvbuf->auto_release)
+                if (autoRelease)
                 {
                     m_CtrlQueue.ReleaseBuffer(pvbuf);
                 }
@@ -4038,14 +4064,21 @@ BOOLEAN VioGpuAdapter::CreateFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, C
     format = ColorFormat(pCurrentMode->DispInfo.ColorFormat);
     DbgPrint(TRACE_LEVEL_INFORMATION,
              ("---> %s - (%d -> %d)\n", __FUNCTION__, pCurrentMode->DispInfo.ColorFormat, format));
-    resid = m_Idr.GetId();
+    // A mode change destroys the framebuffer resource and creates the next one right away. By default the id that was
+    // just released is reused, which is fine for QEMU, but Apple's Virtualization.framework then displays the new
+    // resource with the layout of the old one. UseFreshResourceId (set by the INF for that hypervisor's PCI
+    // subsystem id) makes every framebuffer get an id that was never used.
+    resid = m_pVioGpuDod->IsUseFreshResourceId() ? m_Idr.GetFreshId() : m_Idr.GetId();
     m_CtrlQueue.CreateResource(resid, format, pModeInfo->VisScreenWidth, pModeInfo->VisScreenHeight);
     obj = new (NonPagedPoolNx) VioGpuObj();
     if (!obj->Init(size, &m_FrameSegment))
     {
         DbgPrint(TRACE_LEVEL_FATAL, ("<--- %s Failed to init obj size = %d\n", __FUNCTION__, size));
         m_CtrlQueue.DestroyResource(resid);
-        m_Idr.PutId(resid);
+        if (!m_pVioGpuDod->IsUseFreshResourceId())
+        {
+            m_Idr.PutId(resid);
+        }
         delete obj;
         return FALSE;
     }
