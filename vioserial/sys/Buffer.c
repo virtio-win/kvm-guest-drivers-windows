@@ -5,10 +5,96 @@
 #include "Buffer.tmh"
 #endif
 
-// Number of descriptors that queue contains.
-#define QUEUE_DESCRIPTORS 128
-
 static BOOLEAN DmaWriteCallback(PVIRTIO_DMA_TRANSACTION_PARAMS params);
+
+static ULONG VIOSerialFreeTxDescriptorsLocked(PVIOSERIAL_PORT Port, ULONG QueueSize)
+{
+    PSINGLE_LIST_ENTRY link;
+    ULONG available = QueueSize;
+
+    for (link = Port->WriteBuffersList.Next; link != NULL; link = link->Next)
+    {
+        PWRITE_BUFFER_ENTRY entry = CONTAINING_RECORD(link, WRITE_BUFFER_ENTRY, ListEntry);
+        available -= entry->InFlightElements;
+    }
+    return available;
+}
+
+static BOOLEAN VIOSerialHasSplitWriteLocked(PVIOSERIAL_PORT Port)
+{
+    PSINGLE_LIST_ENTRY link;
+
+    // A stopped request can leave a batch in the ring after SplitWrite is cleared.
+    for (link = Port->WriteBuffersList.Next; link != NULL; link = link->Next)
+    {
+        PWRITE_BUFFER_ENTRY entry = CONTAINING_RECORD(link, WRITE_BUFFER_ENTRY, ListEntry);
+        if (entry->Sg)
+        {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* OutVqLock protects the write's position and its single in-flight batch. */
+static BOOLEAN VIOSerialQueueNextWriteChunkLocked(PVIOSERIAL_PORT Port,
+                                                  PWRITE_BUFFER_ENTRY Entry,
+                                                  struct VirtIOBufferDescriptor *Sg,
+                                                  BOOLEAN *Notify)
+{
+    struct virtqueue *vq = GetOutQueue(Port);
+    ULONG queueSize = virtio_get_queue_size(vq);
+    ULONG count = Entry->NumElements - Entry->NextElement;
+    SIZE_T bytes = 0;
+    ULONG i;
+    int ret;
+
+    *Notify = FALSE;
+    if (Entry->Sg)
+    {
+        ULONG available = VIOSerialFreeTxDescriptorsLocked(Port, queueSize);
+        ULONG reserve = max(1u, queueSize / 4);
+
+        // Leave room for small writes if the host holds a split batch.
+        if (available <= reserve)
+        {
+            return FALSE;
+        }
+        count = min(count, min(VIOSERIAL_LEGACY_TX_DESCRIPTORS, min(queueSize / 2, available - reserve)));
+    }
+
+    // A previous port instance may still occupy ring slots. Both ring
+    // formats return -ENOSPC before publishing any descriptors.
+    for (;;)
+    {
+        ret = virtqueue_add_buf(vq, Sg + Entry->NextElement, count, 0, Entry, NULL, 0);
+        if (ret != -ENOSPC || !Entry->Sg || count == 1)
+        {
+            break;
+        }
+        count /= 2;
+    }
+    if (ret < 0)
+    {
+        // A failed multi-descriptor submission can still leave room for smaller writes.
+        if (ret == -ENOSPC && (count == 1 || VIOSerialFreeTxDescriptorsLocked(Port, queueSize) == 0))
+        {
+            Port->OutVqFull = TRUE;
+        }
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_WRITE, "Error adding buffer to queue (ret = %d)\n", ret);
+        return FALSE;
+    }
+
+    for (i = 0; i < count; ++i)
+    {
+        bytes += Sg[Entry->NextElement + i].length;
+    }
+    Entry->NextElement += count;
+    Entry->InFlightBytes = bytes;
+    Entry->InFlightElements = count;
+    *Notify = virtqueue_kick_prepare(vq);
+    return TRUE;
+}
 
 PPORT_BUFFER
 VIOSerialAllocateSinglePageBuffer(IN VirtIODevice *vdev, IN ULONG id)
@@ -61,7 +147,7 @@ VIOSerialAllocateSinglePageBuffer(IN VirtIODevice *vdev, IN ULONG id)
     return buf;
 }
 
-size_t VIOSerialSendBuffers(IN PVIOSERIAL_PORT Port, IN PWRITE_BUFFER_ENTRY Entry)
+BOOLEAN VIOSerialSendBuffers(IN PVIOSERIAL_PORT Port, IN PWRITE_BUFFER_ENTRY Entry)
 {
     struct virtqueue *vq = GetOutQueue(Port);
     VIRTIO_DMA_TRANSACTION_PARAMS params;
@@ -71,7 +157,7 @@ size_t VIOSerialSendBuffers(IN PVIOSERIAL_PORT Port, IN PWRITE_BUFFER_ENTRY Entr
     params.param2 = Entry;
     params.buffer = Entry->OriginalWriteBuffer;
     params.size = (ULONG)Entry->OriginalWriteBufferSize;
-    return !!VirtIOWdfDeviceDmaTxAsync(vq->vdev, &params, DmaWriteCallback);
+    return VirtIOWdfDeviceDmaTxAsync(vq->vdev, &params, DmaWriteCallback);
 }
 
 BOOLEAN
@@ -80,41 +166,104 @@ DmaWriteCallback(PVIRTIO_DMA_TRANSACTION_PARAMS params)
     PVIOSERIAL_PORT Port = params->param1;
     NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
     PWRITE_BUFFER_ENTRY Entry = params->param2;
+    WDFREQUEST request = Entry->Request;
     struct virtqueue *vq = GetOutQueue(Port);
-    struct VirtIOBufferDescriptor sg[QUEUE_DESCRIPTORS];
-    int prepared = 0, ret;
+    struct VirtIOBufferDescriptor stackSg[VIOSERIAL_LEGACY_TX_DESCRIPTORS];
+    struct VirtIOBufferDescriptor *sg = stackSg;
     ULONG i = 0;
-    if (!params->sgList || params->sgList->NumberOfElements > QUEUE_DESCRIPTORS)
+    SIZE_T allocationSize;
+    BOOLEAN notify = FALSE;
+
+    if (!params->sgList || !params->sgList->NumberOfElements)
     {
         TraceEvents(TRACE_LEVEL_ERROR, DBG_WRITE, "%s sgList problem\n", __FUNCTION__);
         goto error;
     }
-    for (i = 0; i < params->sgList->NumberOfElements; ++i)
+
+    // One KMDF transfer can require several virtqueue batches. Reject a
+    // fragmented KMDF transaction before publishing any of its bytes.
+    if (WdfDmaTransactionGetCurrentDmaTransferLength(params->transaction) != Entry->OriginalWriteBufferSize)
+    {
+        status = STATUS_INVALID_BUFFER_SIZE;
+        goto error;
+    }
+
+    Entry->NumElements = params->sgList->NumberOfElements;
+    if (Entry->NumElements > min(VIOSERIAL_LEGACY_TX_DESCRIPTORS, virtio_get_queue_size(vq)))
+    {
+        if (!NT_SUCCESS(RtlSizeTMult(Entry->NumElements, sizeof(*Entry->Sg), &allocationSize)))
+        {
+            goto error;
+        }
+        Entry->Sg = ExAllocatePoolUninitialized(NonPagedPool, allocationSize, VIOSERIAL_DRIVER_MEMORY_TAG);
+        if (!Entry->Sg)
+        {
+            TraceEvents(TRACE_LEVEL_ERROR, DBG_WRITE, "%s failed to allocate sg array\n", __FUNCTION__);
+            goto error;
+        }
+        sg = Entry->Sg;
+    }
+    for (i = 0; i < Entry->NumElements; ++i)
     {
         sg[i].physAddr = params->sgList->Elements[i].Address;
         sg[i].length = params->sgList->Elements[i].Length;
     }
+
     WdfSpinLockAcquire(Port->OutVqLock);
-
-    ret = virtqueue_add_buf(vq, sg, params->sgList->NumberOfElements, 0, Entry, NULL, 0);
-
-    if (ret >= 0)
+    RemoveEntryList(&Entry->MappingLink);
+    if (Entry->MappingStopFlags & WdfRequestStopActionPurge)
     {
-        prepared = virtqueue_kick_prepare(vq);
-        PushEntryList(&Port->WriteBuffersList, &Entry->ListEntry);
-        Entry->dmaTransaction = params->transaction;
+        status = STATUS_OBJECT_NO_LONGER_EXISTS;
+    }
+    else if ((Entry->MappingStopFlags & WdfRequestStopActionSuspend) &&
+             (Entry->Sg || VIOSerialHasSplitWriteLocked(Port)))
+    {
+        // Do not make suspend wait for a new split write or a small write behind one.
+        status = STATUS_CANCELLED;
+    }
+    else if (Port->Removed)
+    {
+        status = STATUS_INVALID_DEVICE_STATE;
+    }
+    else if (!Port->HostConnected || Entry->HostEpoch != Port->HostEpoch)
+    {
+        status = STATUS_DEVICE_NOT_CONNECTED;
+    }
+    else if (Port->SplitWrite != NULL && (Entry->Sg || (Port->SplitWrite->Request != NULL &&
+                                                        Port->SplitWrite->NextElement < Port->SplitWrite->NumElements)))
+    {
+        // Keep split writes ordered and bound the number of pinned DMA buffers.
+        status = STATUS_CANT_WAIT;
     }
     else
     {
-        Port->OutVqFull = TRUE;
-        TraceEvents(TRACE_LEVEL_ERROR, DBG_WRITE, "Error adding buffer to queue (ret = %d)\n", ret);
+        // Split writes can detach from the request because DMA uses a private copy.
+        status = Entry->Sg ? WdfRequestMarkCancelableEx(request, VIOSerialPortSplitWriteCancel) : STATUS_SUCCESS;
+        if (!NT_SUCCESS(status))
+        {
+            status = STATUS_CANCELLED;
+        }
+        else if (!VIOSerialQueueNextWriteChunkLocked(Port, Entry, sg, &notify))
+        {
+            request = VIOSerialTakeWriteRequestLocked(Port, Entry);
+            status = STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    if (!NT_SUCCESS(status))
+    {
         WdfSpinLockRelease(Port->OutVqLock);
-        goto error;
+        goto cleanup;
     }
 
+    if (Entry->Sg)
+    {
+        Port->SplitWrite = Entry;
+    }
+    Entry->dmaTransaction = params->transaction;
+    PushEntryList(&Port->WriteBuffersList, &Entry->ListEntry);
     WdfSpinLockRelease(Port->OutVqLock);
 
-    if (prepared)
+    if (notify)
     {
         // notify can run without the lock held
         virtqueue_notify(vq);
@@ -124,8 +273,20 @@ DmaWriteCallback(PVIRTIO_DMA_TRANSACTION_PARAMS params)
     return TRUE;
 
 error:
+    WdfSpinLockAcquire(Port->OutVqLock);
+    RemoveEntryList(&Entry->MappingLink);
+    WdfSpinLockRelease(Port->OutVqLock);
+cleanup:
+    // The entry was never published, so the write path still owns it.
+    if (Entry->Sg)
+    {
+        ExFreePoolWithTag(Entry->Sg, VIOSERIAL_DRIVER_MEMORY_TAG);
+    }
     VirtIOWdfDeviceDmaTxComplete(vq->vdev, params->transaction);
-    WdfRequestComplete(Entry->Request, status);
+    if (request != NULL)
+    {
+        WdfRequestCompleteWithInformation(request, status, 0);
+    }
     WdfObjectDelete(Entry->EntryHandle);
     TraceEvents(TRACE_LEVEL_ERROR, DBG_WRITE, "<-- %s error\n", __FUNCTION__);
     return FALSE;
@@ -210,13 +371,13 @@ VOID VIOSerialProcessInputBuffers(IN PVIOSERIAL_PORT Port)
 
 BOOLEAN VIOSerialReclaimConsumedBuffers(IN PVIOSERIAL_PORT Port)
 {
-    WDFREQUEST request;
     SINGLE_LIST_ENTRY ReclaimedList = {NULL};
     PSINGLE_LIST_ENTRY iter, last = &ReclaimedList;
     PVOID buffer;
     UINT len;
     struct virtqueue *vq = GetOutQueue(Port);
     BOOLEAN ret;
+    BOOLEAN notify = FALSE;
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_QUEUEING, "--> %s\n", __FUNCTION__);
 
@@ -226,6 +387,7 @@ BOOLEAN VIOSerialReclaimConsumedBuffers(IN PVIOSERIAL_PORT Port)
     {
         while ((buffer = virtqueue_get_buf(vq, &len)) != NULL)
         {
+            Port->OutVqFull = FALSE;
             iter = &Port->WriteBuffersList;
             while (iter->Next != NULL)
             {
@@ -233,40 +395,85 @@ BOOLEAN VIOSerialReclaimConsumedBuffers(IN PVIOSERIAL_PORT Port)
 
                 if (buffer == entry)
                 {
-                    // remove from WriteBuffersList
-                    iter->Next = entry->ListEntry.Next;
+                    BOOLEAN kick = FALSE;
+                    BOOLEAN disconnected = !Port->HostConnected || entry->HostEpoch != Port->HostEpoch;
+                    BOOLEAN continueWrite;
 
-                    // append to ReclaimedList
-                    last->Next = &entry->ListEntry;
-                    last = last->Next;
-                    last->Next = NULL;
+                    // A host can return a discarded TX buffer on close. Do
+                    // not count this batch after observing that close.
+                    if (!entry->Sg || !disconnected)
+                    {
+                        entry->CompletedBytes += entry->InFlightBytes;
+                    }
+                    entry->InFlightBytes = 0;
+                    entry->InFlightElements = 0;
+
+                    continueWrite = Port->SplitWrite == entry && entry->Request != NULL && !Port->Removed &&
+                                    !disconnected && entry->NextElement < entry->NumElements;
+                    if (continueWrite && VIOSerialQueueNextWriteChunkLocked(Port, entry, entry->Sg, &kick))
+                    {
+                        notify |= kick;
+                    }
+                    else
+                    {
+                        if (entry->Sg && disconnected)
+                        {
+                            entry->CompletionStatus = STATUS_DEVICE_NOT_CONNECTED;
+                        }
+                        else if (entry->NextElement == entry->NumElements)
+                        {
+                            entry->CompletionStatus = STATUS_SUCCESS;
+                        }
+                        else if (Port->Removed)
+                        {
+                            entry->CompletionStatus = STATUS_INVALID_DEVICE_STATE;
+                        }
+                        else
+                        {
+                            entry->CompletionStatus = STATUS_INSUFFICIENT_RESOURCES;
+                        }
+                        iter->Next = entry->ListEntry.Next;
+                        entry->Request = VIOSerialTakeWriteRequestLocked(Port, entry);
+                        last->Next = &entry->ListEntry;
+                        last = last->Next;
+                        last->Next = NULL;
+                    }
+                    break;
                 }
                 else
                 {
                     iter = iter->Next;
                 }
             };
-
-            Port->OutVqFull = FALSE;
         }
     }
-    ret = Port->OutVqFull;
+    ret = Port->OutVqFull || (Port->SplitWrite != NULL && Port->SplitWrite->Request != NULL &&
+                              Port->SplitWrite->NextElement < Port->SplitWrite->NumElements);
 
     WdfSpinLockRelease(Port->OutVqLock);
+
+    if (notify)
+    {
+        virtqueue_notify(vq);
+    }
 
     // no need to hold the lock to complete requests and free buffers
     while ((iter = PopEntryList(&ReclaimedList)) != NULL)
     {
         PWRITE_BUFFER_ENTRY entry = CONTAINING_RECORD(iter, WRITE_BUFFER_ENTRY, ListEntry);
+        WDFREQUEST request = entry->Request;
 
         if (vq != NULL && entry->dmaTransaction)
         {
             VirtIOWdfDeviceDmaTxComplete(vq->vdev, entry->dmaTransaction);
         }
-        request = entry->Request;
+        if (entry->Sg)
+        {
+            ExFreePoolWithTag(entry->Sg, VIOSERIAL_DRIVER_MEMORY_TAG);
+        }
         if (request != NULL)
         {
-            WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, WdfRequestGetInformation(request));
+            WdfRequestCompleteWithInformation(request, entry->CompletionStatus, entry->CompletedBytes);
         }
         WdfObjectDelete(entry->EntryHandle);
     };
