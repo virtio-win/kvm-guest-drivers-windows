@@ -3678,20 +3678,25 @@ void VioGpuAdapter::DestroyFrameBufferObj(BOOLEAN bKeepBuffer)
         // scanning out (Apple's Virtualization framework does), which would leave the old framebuffer
         // allocated on the host, and its id could not be created again.
         NTSTATUS scanoutStatus = m_CtrlQueue.DisableScanout(0);
-        if (scanoutStatus != STATUS_SUCCESS && scanoutStatus != STATUS_PENDING)
+        // STATUS_PENDING only means that nothing could be waited for, as in the bugcheck flow.
+        if (scanoutStatus == STATUS_SUCCESS || scanoutStatus == STATUS_PENDING)
         {
-            // The device did not confirm that the scanout is off (STATUS_PENDING only means that nothing
-            // could be waited for, as in the bugcheck flow). It may still read the framebuffer and
-            // refuse to destroy it, so don't detach, unref or free anything: abandon the framebuffer
-            // object and its resource id, which costs that memory but keeps it valid.
+            m_CtrlQueue.DetachBacking(resid);
+            m_CtrlQueue.DestroyResource(resid);
+            if (!m_pVioGpuDod->IsUseFreshResourceId())
+            {
+                m_Idr.PutId(resid);
+            }
+        }
+        else
+        {
+            // The device did not confirm that the scanout is off: it may still read the resource and refuse to
+            // destroy it, so leave the resource and its id alone. This happens at teardown too, when the
+            // completion cannot be delivered any more. The framebuffer object is freed all the same: it owns
+            // no memory (the pixels live in the frame segment), and keeping it would leak it at unload.
             DbgPrint(TRACE_LEVEL_ERROR,
                      ("%s: scanout not disabled (0x%X), keeping resource %u\n", __FUNCTION__, scanoutStatus, resid));
-            m_pFrameBuf = NULL;
-            DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
-            return;
         }
-        m_CtrlQueue.DetachBacking(resid);
-        m_CtrlQueue.DestroyResource(resid);
 
         if (bKeepBuffer)
         {
@@ -3703,10 +3708,6 @@ void VioGpuAdapter::DestroyFrameBufferObj(BOOLEAN bKeepBuffer)
             delete m_pFrameBuf;
         }
         m_pFrameBuf = NULL;
-        if (!m_pVioGpuDod->IsUseFreshResourceId())
-        {
-            m_Idr.PutId(resid);
-        }
     }
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
 }
