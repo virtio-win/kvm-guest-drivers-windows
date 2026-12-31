@@ -420,6 +420,8 @@ VIOSerialDeviceListCreatePdo(IN WDFCHILDLIST DeviceList,
             break;
         }
 
+        // Keep single-batch writes parallel. A split write excludes other
+        // submissions only until its final batch has been queued.
         WDF_IO_QUEUE_CONFIG_INIT(&queueConfig, WdfIoQueueDispatchParallel);
         queueConfig.AllowZeroLengthRequests = WdfFalse;
         queueConfig.EvtIoWrite = VIOSerialPortWrite;
@@ -483,6 +485,9 @@ VIOSerialDeviceListCreatePdo(IN WDFCHILDLIST DeviceList,
             TraceEvents(TRACE_LEVEL_ERROR, DBG_PNP, "WdfSpinLockCreate failed 0x%x\n", status);
             break;
         }
+        InitializeListHead(&pport->MappingWrites);
+        pport->WriteBuffersList.Next = NULL;
+        pport->SplitWrite = NULL;
 
     } while (0);
 
@@ -618,30 +623,41 @@ VOID VIOSerialPortWrite(IN WDFQUEUE Queue, IN WDFREQUEST Request, IN size_t Leng
         return;
     }
 
-    /* We make Write request cancellable only after we successfully
-     * started DMA transaction, otherwise it is complicated to discard it
-     */
-
-    WdfRequestSetInformation(Request, (ULONG_PTR)Length);
-
     entry = (PWRITE_BUFFER_ENTRY)WdfMemoryGetBuffer(EntryHandle, NULL);
     entry->EntryHandle = EntryHandle;
     entry->OriginalWriteBuffer = InBuf;
     entry->OriginalWriteBufferSize = Length;
     entry->Request = Request;
     entry->dmaTransaction = NULL;
+    entry->Sg = NULL;
+    entry->NumElements = 0;
+    entry->NextElement = 0;
+    entry->InFlightBytes = 0;
+    entry->InFlightElements = 0;
+    entry->MappingStopFlags = 0;
+    entry->CompletedBytes = 0;
+    entry->CompletionStatus = STATUS_SUCCESS;
 
-    if (VIOSerialSendBuffers(Port, entry) == 0)
+    WdfSpinLockAcquire(Port->OutVqLock);
+    if (Port->Removed)
     {
-        TraceEvents(TRACE_LEVEL_ERROR, DBG_WRITE, "Failed to send user's buffer.\n");
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_WRITE, "Failed to send user's buffer: port removed.\n");
 
-        if (entry->dmaTransaction)
-        {
-            VirtIOWdfDeviceDmaTxComplete(GetOutQueue(Port)->vdev, entry->dmaTransaction);
-        }
+        WdfSpinLockRelease(Port->OutVqLock);
         WdfObjectDelete(EntryHandle);
+        WdfRequestCompleteWithInformation(Request, STATUS_OBJECT_NO_LONGER_EXISTS, 0);
+        return;
+    }
+    InsertTailList(&Port->MappingWrites, &entry->MappingLink);
+    WdfSpinLockRelease(Port->OutVqLock);
 
-        WdfRequestComplete(Request, Port->Removed ? STATUS_INVALID_DEVICE_STATE : STATUS_INSUFFICIENT_RESOURCES);
+    if (!VIOSerialSendBuffers(Port, entry))
+    {
+        WdfSpinLockAcquire(Port->OutVqLock);
+        RemoveEntryList(&entry->MappingLink);
+        WdfSpinLockRelease(Port->OutVqLock);
+        WdfObjectDelete(EntryHandle);
+        WdfRequestCompleteWithInformation(Request, STATUS_INSUFFICIENT_RESOURCES, 0);
     }
 
     TraceEvents(TRACE_LEVEL_VERBOSE, DBG_WRITE, "<-- %s\n", __FUNCTION__);
@@ -664,31 +680,92 @@ VOID VIOSerialPortReadRequestCancel(IN WDFREQUEST Request)
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_WRITE, "<-- %s\n", __FUNCTION__);
 }
 
-VOID VIOSerialPortWriteRequestCancel(IN WDFREQUEST Request)
+// Take completion ownership while holding OutVqLock. A split write's
+// cancel callback can run even after its entry has been reclaimed.
+WDFREQUEST VIOSerialTakeWriteRequestLocked(IN PVIOSERIAL_PORT Port, IN PWRITE_BUFFER_ENTRY Entry)
 {
-    PVIOSERIAL_PORT Port = RawPdoSerialPortGetData(WdfIoQueueGetDevice(WdfRequestGetIoQueue(Request)))->port;
-    PSINGLE_LIST_ENTRY iter;
+    WDFREQUEST request = Entry->Request;
 
-    TraceEvents(TRACE_LEVEL_INFORMATION, DBG_WRITE, "--> %s Request: 0x%p\n", __FUNCTION__, Request);
-
-    // synchronize with VIOSerialReclaimConsumedBuffers because the pending
-    // request is not guaranteed to be alive after we return from this callback
-    WdfSpinLockAcquire(Port->OutVqLock);
-    iter = &Port->WriteBuffersList;
-    while ((iter = iter->Next) != NULL)
+    Entry->Request = NULL;
+    if (Port->SplitWrite == Entry)
     {
-        PWRITE_BUFFER_ENTRY entry = CONTAINING_RECORD(iter, WRITE_BUFFER_ENTRY, ListEntry);
+        Port->SplitWrite = NULL;
+    }
+    if (request != NULL && Entry->Sg != NULL)
+    {
+        WdfRequestSetInformation(request, Entry->CompletedBytes);
+        if (WdfRequestUnmarkCancelable(request) == STATUS_CANCELLED)
+        {
+            request = NULL;
+        }
+    }
+    return request;
+}
+
+VOID VIOSerialPortSplitWriteCancel(IN WDFREQUEST Request)
+{
+    PVIOSERIAL_PORT port = RawPdoSerialPortGetData(WdfIoQueueGetDevice(WdfRequestGetIoQueue(Request)))->port;
+    SIZE_T completedBytes;
+
+    WdfSpinLockAcquire(port->OutVqLock);
+    if (port->SplitWrite != NULL && port->SplitWrite->Request == Request)
+    {
+        completedBytes = port->SplitWrite->CompletedBytes;
+        // Keep the split-write slot until reclaim or disconnect releases it.
+        port->SplitWrite->Request = NULL;
+    }
+    else
+    {
+        // The path that relinquished completion ownership saved the byte count.
+        completedBytes = WdfRequestGetInformation(Request);
+    }
+    WdfSpinLockRelease(port->OutVqLock);
+
+    WdfRequestCompleteWithInformation(Request, STATUS_CANCELLED, completedBytes);
+}
+
+static BOOLEAN VIOSerialStopWriteRequest(PVIOSERIAL_PORT Port,
+                                         WDFREQUEST Request,
+                                         ULONG ActionFlags,
+                                         SIZE_T *CompletedBytes,
+                                         BOOLEAN *RequeueOnSuspend)
+{
+    PWRITE_BUFFER_ENTRY entry;
+    PSINGLE_LIST_ENTRY iter;
+    PLIST_ENTRY link;
+    BOOLEAN found = FALSE;
+
+    *CompletedBytes = 0;
+    *RequeueOnSuspend = FALSE;
+    WdfSpinLockAcquire(Port->OutVqLock);
+    // Only the DMA callback can tell whether the write needs splitting.
+    // Leave completion with it until the mapping is available.
+    for (link = Port->MappingWrites.Flink; link != &Port->MappingWrites; link = link->Flink)
+    {
+        entry = CONTAINING_RECORD(link, WRITE_BUFFER_ENTRY, MappingLink);
         if (entry->Request == Request)
         {
-            entry->Request = NULL;
-            break;
+            entry->MappingStopFlags |= ActionFlags;
+            WdfSpinLockRelease(Port->OutVqLock);
+            return FALSE;
         }
+    }
+    for (iter = Port->WriteBuffersList.Next; iter != NULL; iter = iter->Next)
+    {
+        entry = CONTAINING_RECORD(iter, WRITE_BUFFER_ENTRY, ListEntry);
+        if (entry->Request != Request)
+        {
+            continue;
+        }
+        ASSERT(entry->NextElement != 0);
+        *CompletedBytes = entry->CompletedBytes;
+        *RequeueOnSuspend = entry->Sg == NULL;
+        found = VIOSerialTakeWriteRequestLocked(Port, entry) != NULL;
+        break;
     }
     WdfSpinLockRelease(Port->OutVqLock);
 
-    WdfRequestCompleteWithInformation(Request, STATUS_CANCELLED, 0L);
-
-    TraceEvents(TRACE_LEVEL_INFORMATION, DBG_WRITE, "<-- %s\n", __FUNCTION__);
+    return found;
 }
 
 VOID VIOSerialPortDeviceControl(IN WDFQUEUE Queue,
@@ -1099,6 +1176,8 @@ VIOSerialEvtChildListIdentificationDescriptionDuplicate(WDFCHILDLIST DeviceList,
     dst->PendingReadRequest = src->PendingReadRequest;
     dst->WriteQueue = src->WriteQueue;
     dst->IoctlQueue = src->IoctlQueue;
+    dst->WriteBuffersList.Next = NULL;
+    dst->SplitWrite = NULL;
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_CREATE_CLOSE, "<-- %s\n", __FUNCTION__);
     return STATUS_SUCCESS;
@@ -1171,103 +1250,32 @@ VOID VIOSerialPortReadIoStop(IN WDFQUEUE Queue, IN WDFREQUEST Request, IN ULONG 
     WdfSpinLockRelease(pport->InBufLock);
 }
 
-static BOOLEAN VIOSerialDetachRequest(IN WDFQUEUE Queue, IN WDFREQUEST Request)
-{
-    PSINGLE_LIST_ENTRY iter = NULL;
-    PRAWPDO_VIOSERIAL_PORT pdoData = RawPdoSerialPortGetData(WdfIoQueueGetDevice(Queue));
-    PVIOSERIAL_PORT pport = pdoData->port;
-
-    TraceEvents(TRACE_LEVEL_INFORMATION, DBG_WRITE, "--> %s\n", __FUNCTION__);
-
-    WdfSpinLockAcquire(pport->OutVqLock);
-    iter = &pport->WriteBuffersList;
-    while ((iter = iter->Next) != NULL)
-    {
-        PWRITE_BUFFER_ENTRY entry = CONTAINING_RECORD(iter, WRITE_BUFFER_ENTRY, ListEntry);
-        if (entry->Request == Request)
-        {
-            entry->Request = NULL;
-            break;
-        }
-    }
-
-    WdfSpinLockRelease(pport->OutVqLock);
-
-    TraceEvents(TRACE_LEVEL_INFORMATION, DBG_WRITE, "<-- %s\n", __FUNCTION__);
-
-    return (iter != NULL);
-}
-
 VOID VIOSerialPortWriteIoStop(IN WDFQUEUE Queue, IN WDFREQUEST Request, IN ULONG ActionFlags)
 {
-    PRAWPDO_VIOSERIAL_PORT pdoData = RawPdoSerialPortGetData(WdfIoQueueGetDevice(Queue));
-    PVIOSERIAL_PORT pport = pdoData->port;
+    SIZE_T completedBytes;
+    BOOLEAN requeueOnSuspend;
 
     TraceEvents(TRACE_LEVEL_ERROR, DBG_WRITE, "--> %s\n", __FUNCTION__);
 
-    if (ActionFlags & WdfRequestStopRequestCancelable)
+    if (VIOSerialStopWriteRequest(RawPdoSerialPortGetData(WdfIoQueueGetDevice(Queue))->port,
+                                  Request,
+                                  ActionFlags,
+                                  &completedBytes,
+                                  &requeueOnSuspend))
     {
-        NTSTATUS status = WdfRequestUnmarkCancelable(Request);
-        __analysis_assume(status != STATUS_NOT_SUPPORTED);
-        if (status == STATUS_CANCELLED)
+        if (completedBytes == 0 && requeueOnSuspend && (ActionFlags & WdfRequestStopActionSuspend))
         {
-            WdfRequestStopAcknowledge(Request, FALSE);
-            goto end_io_stop;
-        }
-    }
-
-    if (ActionFlags & WdfRequestStopActionSuspend)
-    {
-        PSINGLE_LIST_ENTRY iter;
-
-        // If the request cannot be found in the WriteBuffersList list,
-        // it was removed from it during DPC processing and gets completed
-        // in a moment, thus, there is no need to acknowledge it here (the framework
-        // will wait for the completion).
-        //
-        // If the request is still in the list, §et us requeue it for next
-        // power up.
-        if (VIOSerialDetachRequest(Queue, Request))
-        {
-            TraceEvents(TRACE_LEVEL_WARNING,
-                        DBG_WRITE,
-                        "Request 0x%p found in the WriteBuffersList list, requeuing\n",
-                        Request);
             WdfRequestStopAcknowledge(Request, TRUE);
         }
         else
         {
-            TraceEvents(TRACE_LEVEL_WARNING,
-                        DBG_WRITE,
-                        "Request 0x%p not found in the WriteBuffersList list, let the framework wait for its "
-                        "completion\n",
-                        Request);
+            NTSTATUS status = (ActionFlags & WdfRequestStopActionPurge) ? STATUS_OBJECT_NO_LONGER_EXISTS
+                                                                        : STATUS_CANCELLED;
+            WdfRequestCompleteWithInformation(Request, status, completedBytes);
         }
     }
-    else if (ActionFlags & WdfRequestStopActionPurge)
-    {
-        PSINGLE_LIST_ENTRY iter;
 
-        WdfSpinLockAcquire(pport->OutVqLock);
-        iter = &pport->WriteBuffersList;
-        while ((iter = iter->Next) != NULL)
-        {
-            PWRITE_BUFFER_ENTRY entry = CONTAINING_RECORD(iter, WRITE_BUFFER_ENTRY, ListEntry);
-            if (entry->Request == Request)
-            {
-                entry->Request = NULL;
-                break;
-            }
-        }
-        WdfRequestComplete(Request, STATUS_OBJECT_NO_LONGER_EXISTS);
-        WdfSpinLockRelease(pport->OutVqLock);
-    }
-    else
-    {
-        WdfRequestComplete(Request, STATUS_UNSUCCESSFUL);
-    }
-
-end_io_stop:
+    // Reclaim, disconnect or cancellation can already own completion.
     TraceEvents(TRACE_LEVEL_ERROR, DBG_WRITE, "<-- %s\n", __FUNCTION__);
 }
 
@@ -1304,7 +1312,10 @@ NTSTATUS VIOSerialPortEvtDeviceD0Entry(IN WDFDEVICE Device, IN WDF_POWER_DEVICE_
         VIOSerialSendCtrlMsg(port->BusDevice, port->PortId, VIRTIO_CONSOLE_PORT_OPEN, 1, TRUE);
     }
 
+    WdfSpinLockAcquire(port->OutVqLock);
     port->Removed = FALSE;
+    port->OutVqFull = FALSE;
+    WdfSpinLockRelease(port->OutVqLock);
 
     VIOSerialEnableInterruptQueue(GetInQueue(port));
 
@@ -1326,8 +1337,10 @@ VIOSerialPortEvtDeviceD0Exit(IN WDFDEVICE Device, IN WDF_POWER_DEVICE_STATE Targ
                 Port->PortId,
                 TargetState - WdfPowerDeviceD0);
 
+    WdfSpinLockAcquire(Port->OutVqLock);
     Port->Removed = TRUE;
     Port->HostConnected = FALSE;
+    WdfSpinLockRelease(Port->OutVqLock);
 
     VIOSerialDisableInterruptQueue(GetInQueue(Port));
 
@@ -1351,20 +1364,39 @@ VIOSerialPortEvtDeviceD0Exit(IN WDFDEVICE Device, IN WDF_POWER_DEVICE_STATE Targ
 
     VirtIOWdfDeviceFreeDmaMemoryByTag(GetInQueue(Port)->vdev, Port->DmaGroupTag);
 
-    iter = PopEntryList(&Port->WriteBuffersList);
-    while (iter != NULL)
+    for (;;)
     {
-        PWRITE_BUFFER_ENTRY entry = CONTAINING_RECORD(iter, WRITE_BUFFER_ENTRY, ListEntry);
+        PWRITE_BUFFER_ENTRY entry;
+        WDFREQUEST request;
+        SIZE_T completedBytes;
+
+        WdfSpinLockAcquire(Port->OutVqLock);
+        iter = PopEntryList(&Port->WriteBuffersList);
+        if (iter == NULL)
+        {
+            WdfSpinLockRelease(Port->OutVqLock);
+            break;
+        }
+        entry = CONTAINING_RECORD(iter, WRITE_BUFFER_ENTRY, ListEntry);
+        request = VIOSerialTakeWriteRequestLocked(Port, entry);
+        completedBytes = entry->CompletedBytes;
+        WdfSpinLockRelease(Port->OutVqLock);
 
         if (entry->dmaTransaction)
         {
             VirtIOWdfDeviceDmaTxComplete(GetOutQueue(Port)->vdev, entry->dmaTransaction);
         }
 
+        if (entry->Sg)
+        {
+            ExFreePoolWithTag(entry->Sg, VIOSERIAL_DRIVER_MEMORY_TAG);
+        }
+        if (request)
+        {
+            WdfRequestCompleteWithInformation(request, STATUS_INVALID_DEVICE_STATE, completedBytes);
+        }
         WdfObjectDelete(entry->EntryHandle);
-
-        iter = PopEntryList(&Port->WriteBuffersList);
-    };
+    }
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_INIT, "<-- %s\n", __FUNCTION__);
 

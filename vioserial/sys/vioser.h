@@ -125,14 +125,31 @@ typedef struct _tagPortBuffer
     VirtIODevice *vdev;
 } PORT_BUFFER, *PPORT_BUFFER;
 
+// Master accepts at most this many TX descriptors in one write.
+#define VIOSERIAL_LEGACY_TX_DESCRIPTORS 128
+
 typedef struct _WriteBufferEntry
 {
     SINGLE_LIST_ENTRY ListEntry;
+    LIST_ENTRY MappingLink;
+    // Stop actions received before the DMA callback knows the batch count.
+    ULONG MappingStopFlags;
     WDFMEMORY EntryHandle;
     WDFREQUEST Request;
     PVOID OriginalWriteBuffer;
     SIZE_T OriginalWriteBufferSize;
     WDFDMATRANSACTION dmaTransaction;
+    struct VirtIOBufferDescriptor *Sg;
+    // Total descriptors in the DMA scatter-gather list
+    ULONG NumElements;
+    // Index of the first descriptor not yet submitted to the virtqueue. It advances when a batch is queued
+    ULONG NextElement;
+    // Bytes in the one submitted batch awaiting reclaim.
+    SIZE_T InFlightBytes;
+    ULONG InFlightElements;
+    // Bytes in batches already reclaimed from the virtqueue. Used for the request's reported byte count
+    SIZE_T CompletedBytes;
+    NTSTATUS CompletionStatus;
 } WRITE_BUFFER_ENTRY, *PWRITE_BUFFER_ENTRY;
 
 typedef struct _tagVioSerialPort
@@ -157,9 +174,13 @@ typedef struct _tagVioSerialPort
     WDFQUEUE ReadQueue;
     WDFREQUEST PendingReadRequest;
 
-    // Hold a list of allocated buffers which were written to the virt queue
-    // and was not returned yet.
+    // Until the DMA callback runs, the request keeps the port in D0.
+    LIST_ENTRY MappingWrites;
+    // Writes with a batch submitted to the virtqueue.
     SINGLE_LIST_ENTRY WriteBuffersList;
+    // The active split write, including a canceled write awaiting reclaim.
+    // Protected by OutVqLock.
+    PWRITE_BUFFER_ENTRY SplitWrite;
 
     WDFQUEUE WriteQueue;
     WDFQUEUE IoctlQueue;
@@ -199,7 +220,9 @@ VOID VIOSerialProcessInputBuffers(IN PVIOSERIAL_PORT port);
 BOOLEAN
 VIOSerialReclaimConsumedBuffers(IN PVIOSERIAL_PORT port);
 
-size_t VIOSerialSendBuffers(IN PVIOSERIAL_PORT Port, IN PWRITE_BUFFER_ENTRY Entry);
+BOOLEAN VIOSerialSendBuffers(IN PVIOSERIAL_PORT Port, IN PWRITE_BUFFER_ENTRY Entry);
+WDFREQUEST VIOSerialTakeWriteRequestLocked(IN PVIOSERIAL_PORT Port, IN PWRITE_BUFFER_ENTRY Entry);
+EVT_WDF_REQUEST_CANCEL VIOSerialPortSplitWriteCancel;
 
 SSIZE_T
 VIOSerialFillReadBufLocked(IN PVIOSERIAL_PORT port, IN PVOID outbuf, IN SIZE_T count);
@@ -261,7 +284,6 @@ EVT_WDF_IO_QUEUE_IO_WRITE _IRQL_requires_(PASSIVE_LEVEL) VIOSerialPortWrite;
 EVT_WDF_IO_QUEUE_IO_STOP _IRQL_requires_(PASSIVE_LEVEL) VIOSerialPortReadIoStop;
 EVT_WDF_IO_QUEUE_IO_STOP _IRQL_requires_(PASSIVE_LEVEL) VIOSerialPortWriteIoStop;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL _IRQL_requires_(PASSIVE_LEVEL) VIOSerialPortDeviceControl;
-EVT_WDF_REQUEST_CANCEL VIOSerialPortWriteRequestCancel;
 
 EVT_WDF_DEVICE_FILE_CREATE VIOSerialPortCreate;
 EVT_WDF_FILE_CLOSE VIOSerialPortClose;
