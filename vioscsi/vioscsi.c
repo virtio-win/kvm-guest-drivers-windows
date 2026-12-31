@@ -471,7 +471,7 @@ VioScsiFindAdapter(IN PVOID DeviceExtension,
     }
     else
     {
-        adaptExt->num_queues = min(adaptExt->num_queues, (USHORT)num_cpus);
+        adaptExt->num_queues = min(adaptExt->num_queues, num_cpus);
     }
 
     adaptExt->action_on_reset = VioscsiResetCompleteRequests;
@@ -695,22 +695,52 @@ VioScsiHwInitialize(IN PVOID DeviceExtension)
     }
 
     RhelDbgPrint(TRACE_LEVEL_INFORMATION, " Queues %d msix_vectors %d\n", adaptExt->num_queues, adaptExt->msix_vectors);
+
+    /* The following logic ladder determines how many request virtqueues and MSI-X message vectors we use.
+     * -----------------------------------------------------------------------------------------------------------
+     ** The host typically presents 3 vectors in addition to those for request queues (VirtIO type requestq).
+     **
+     ** These 3 additional vectors are used for the following:
+     **
+     **  * Storport device change notifications (although we ignore this in ALL cases and
+     **    use the VirtIO event queue to process VIRTIO_SCSI_T_PARAM_CHANGE events instead)
+     **  * The VirtIO control queue (controlq / VIRTIO_SCSI_CONTROL_QUEUE)
+     **  * The VirtIO event queue   (eventq   / VIRTIO_SCSI_EVENTS_QUEUE)
+     **
+     ** Vectors for request virtqueues then follow, on a vector per virtqueue basis.
+     ** These vectors map to virtqueue index VIRTIO_SCSI_REQUEST_QUEUE_0 until VIRTIO_SCSI_QUEUE_LAST.
+     **
+     ** If the host doesn't provide enough vectors we force the use of a single vector by setting
+     ** num_queues to 1 and subsequently msix_one_vector to TRUE. In this configuration, all operations,
+     ** i.e. Storport device change notifications, the VirtIO control and event queues, and a single request
+     ** queue all share the use of vector 0. This permits the adapter to still start by ensuring the number
+     ** of active request queues does not exceed the number of available vectors.
+     **
+     ** If adaptExt->msix_enabled = TRUE we expect Storport to call our MSI-X ISR, i.e. VioScsiMSInterrupt().
+     ** When no vectors are offered, or we are in DumpMode, we instead expect Storport to call line-based
+     ** IRQs via the VioScsiInterrupt() ISR.
+     */
     if (adaptExt->num_queues > 1 && ((adaptExt->num_queues + 3) > adaptExt->msix_vectors))
     {
-        adaptExt->num_queues = (USHORT)adaptExt->msix_vectors;
+        /* If available, reserve 3 vectors for non-request operations.
+         * Otherwise prepare for single vector operation. */
+        adaptExt->num_queues = (adaptExt->msix_vectors > 3) ? (adaptExt->msix_vectors - 3) : 1;
     }
 
     if (!adaptExt->dump_mode && adaptExt->msix_vectors > 0)
     {
+        /* Determine if we are running in single vector operation mode. */
         if (adaptExt->msix_vectors >= adaptExt->num_queues + 3)
         {
-            /* initialize queues with a MSI vector per queue */
+            /* We have plenty of vectors.
+             * Prepare to initialize virtqueues to use all available MSI-X vectors. */
             RhelDbgPrint(TRACE_LEVEL_INFORMATION, " Using a unique MSI vector per queue\n");
             adaptExt->msix_one_vector = FALSE;
         }
         else
         {
-            /* if we don't have enough vectors, use one for all queues */
+            /* We don't have enough MSI-X vectors.
+             * Prepare to initialize all virtqueues to share a single MSI-X vector. */
             RhelDbgPrint(TRACE_LEVEL_INFORMATION, " Using one MSI vector for all queues\n");
             adaptExt->msix_one_vector = TRUE;
         }
