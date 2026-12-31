@@ -1,0 +1,13 @@
+<!--
+***********************************************************************************************
+SplitterCtrl.props
+Enabling and customizing virtio build features
+***********************************************************************************************
+-->
+
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003" TreatAsLocalProperty="Platform">
+  <PropertyGroup>
+    <!-- A console tool that uses the registry and service manager APIs. -->
+    <DriverTargetPlatform>Desktop</DriverTargetPlatform>
+  </PropertyGroup>
+</Project>
