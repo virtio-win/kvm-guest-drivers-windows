@@ -89,6 +89,14 @@ DmaWriteCallback(PVIRTIO_DMA_TRANSACTION_PARAMS params)
         TraceEvents(TRACE_LEVEL_ERROR, DBG_WRITE, "%s sgList problem\n", __FUNCTION__);
         goto error;
     }
+    // One KMDF transfer can require several virtqueue batches. Reject a
+    // fragmented KMDF transaction before publishing any of its bytes.
+    if (WdfDmaTransactionGetCurrentDmaTransferLength(params->transaction) != Entry->OriginalWriteBufferSize)
+    {
+        status = STATUS_INVALID_BUFFER_SIZE;
+        goto error;
+    }
+
     for (i = 0; i < params->sgList->NumberOfElements; ++i)
     {
         sg[i].physAddr = params->sgList->Elements[i].Address;

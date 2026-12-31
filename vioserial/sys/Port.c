@@ -588,6 +588,13 @@ VOID VIOSerialPortWrite(IN WDFQUEUE Queue, IN WDFREQUEST Request, IN size_t Leng
         return;
     }
 
+    if (Length > MAXULONG ||
+        Length > WdfDmaEnablerGetMaximumLength(GetPortsDevice(Port->BusDevice)->VDevice.DmaEnabler))
+    {
+        WdfRequestComplete(Request, STATUS_INVALID_BUFFER_SIZE);
+        return;
+    }
+
     status = WdfRequestRetrieveInputBuffer(Request, Length, &InBuf, NULL);
     if (!NT_SUCCESS(status))
     {
