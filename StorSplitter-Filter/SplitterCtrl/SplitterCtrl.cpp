@@ -211,7 +211,7 @@ static int UninstallFilter(void)
 // ---------------------------------------------------------------------------
 // 2. Main CLI Logic
 // ---------------------------------------------------------------------------
-int main(int argc, char *argv[])
+int __cdecl main(int argc, char *argv[])
 {
     if (argc != 2)
     {
