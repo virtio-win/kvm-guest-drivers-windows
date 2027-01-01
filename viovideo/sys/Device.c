@@ -50,6 +50,7 @@ VioVideoDeviceAdd(IN WDFDRIVER Driver, IN PWDFDEVICE_INIT DeviceInit)
     WDF_INTERRUPT_CONFIG interruptConfig;
     WDF_OBJECT_ATTRIBUTES attributes;
     WDF_PNPPOWER_EVENT_CALLBACKS pnpPowerCallbacks;
+    WDF_FILEOBJECT_CONFIG fileConfig;
 
     UNREFERENCED_PARAMETER(Driver);
     PAGED_CODE();
@@ -62,6 +63,11 @@ VioVideoDeviceAdd(IN WDFDRIVER Driver, IN PWDFDEVICE_INIT DeviceInit)
     pnpPowerCallbacks.EvtDeviceD0Entry = VioVideoEvtDeviceD0Entry;
     pnpPowerCallbacks.EvtDeviceD0Exit = VioVideoEvtDeviceD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpPowerCallbacks);
+
+    WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, NULL, NULL, VioVideoEvtFileCleanup);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, VIOVIDEO_FILE);
+    WdfDeviceInitSetFileObjectConfig(DeviceInit, &fileConfig, &attributes);
+    WdfDeviceInitSetExclusive(DeviceInit, TRUE);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, DEVICE_CONTEXT);
     /* The device lock is taken while the virtqueues are set up and common buffers are allocated */
@@ -76,12 +82,35 @@ VioVideoDeviceAdd(IN WDFDRIVER Driver, IN PWDFDEVICE_INIT DeviceInit)
     devCtx = GetDeviceContext(device);
     devCtx->Device = device;
 
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = device;
+    status = WdfWaitLockCreate(&attributes, &devCtx->StreamLock);
+    if (!NT_SUCCESS(status))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_PNP, "WdfWaitLockCreate failed 0x%x\n", status);
+        return status;
+    }
+
     /* Both virtqueues share a single interrupt */
     WDF_INTERRUPT_CONFIG_INIT(&interruptConfig, VioVideoInterruptIsr, NULL);
     status = WdfInterruptCreate(device, &interruptConfig, WDF_NO_OBJECT_ATTRIBUTES, &devCtx->Interrupt);
     if (!NT_SUCCESS(status))
     {
         TraceEvents(TRACE_LEVEL_ERROR, DBG_PNP, "WdfInterruptCreate failed 0x%08x\n", status);
+        return status;
+    }
+
+    status = WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_VIOVIDEO, NULL);
+    if (!NT_SUCCESS(status))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_PNP, "WdfDeviceCreateDeviceInterface failed 0x%08x\n", status);
+        return status;
+    }
+
+    status = VioVideoQueueInitialize(device);
+    if (!NT_SUCCESS(status))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_PNP, "VioVideoQueueInitialize failed 0x%08x\n", status);
         return status;
     }
 
@@ -151,7 +180,9 @@ VioVideoEvtDeviceD0Entry(IN WDFDEVICE Device, IN WDF_POWER_DEVICE_STATE Previous
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_INIT, "--> %s\n", __FUNCTION__);
     PAGED_CODE();
 
+    WdfWaitLockAcquire(GetDeviceContext(Device)->StreamLock, NULL);
     status = VioVideoInitialize(Device);
+    WdfWaitLockRelease(GetDeviceContext(Device)->StreamLock);
     if (!NT_SUCCESS(status))
     {
         TraceEvents(TRACE_LEVEL_ERROR, DBG_PNP, "VioVideoInitialize failed with status 0x%08x\n", status);

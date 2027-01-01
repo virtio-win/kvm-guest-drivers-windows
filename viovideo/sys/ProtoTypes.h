@@ -42,11 +42,22 @@ C_ASSERT(sizeof(struct virtio_video_resource_create) == 88);
 C_ASSERT(sizeof(struct virtio_video_resource_queue) == 64);
 C_ASSERT(sizeof(struct virtio_video_resource_queue_resp) == 24);
 
-#define VIOVIDEO_POOL_TAG 'oVvV'
+#define VIOVIDEO_POOL_TAG      'oVvV'
+
+/* Size of the response area, bounded by the device max_resp_length */
+#define VIOVIDEO_MIN_RESP_SIZE 512
+#define VIOVIDEO_MAX_RESP_SIZE 8192
 
 typedef struct virtqueue VIOQUEUE, *PVIOQUEUE;
 
 typedef struct _DEVICE_CONTEXT DEVICE_CONTEXT, *PDEVICE_CONTEXT;
+
+typedef struct _VIOVIDEO_FILE
+{
+    BOOLEAN Closing;
+} VIOVIDEO_FILE, *PVIOVIDEO_FILE;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(VIOVIDEO_FILE, GetVideoFile);
 
 struct _DEVICE_CONTEXT
 {
@@ -57,7 +68,15 @@ struct _DEVICE_CONTEXT
 
     PVIOQUEUE CmdVirtQueue;
     PVIOQUEUE EventVirtQueue;
+    BOOLEAN Ready; /* queues initialized and device marked OK */
+
+    /* Serialize passive operations, never taken by the DPC or cancel callback. */
+    WDFWAITLOCK StreamLock;
+    BOOLEAN Failed;
+
     struct virtio_video_config Config;
+    ULONG RespSize;
+    ULONG CapsSize;
 };
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetDeviceContext);
@@ -74,5 +93,10 @@ EVT_WDF_INTERRUPT_ISR VioVideoInterruptIsr;
 
 NTSTATUS VioVideoInitialize(IN WDFDEVICE Device);
 VOID VioVideoTerminate(IN WDFDEVICE Device);
+
+/* Queue.c */
+EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL VioVideoEvtIoDeviceControl;
+EVT_WDF_FILE_CLEANUP VioVideoEvtFileCleanup;
+NTSTATUS VioVideoQueueInitialize(IN WDFDEVICE Device);
 
 #endif /* _PROTOTYPES_H_ */

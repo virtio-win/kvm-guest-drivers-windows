@@ -1,6 +1,6 @@
 @echo off
 set _cln_tgt_=viovideo
-set _cln_subdirs_=sys
+set _cln_subdirs_=sys test
 call ..\build\clean.bat
 call :subdir %_cln_subdirs_%
 goto :eof

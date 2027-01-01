@@ -168,6 +168,7 @@
   <ItemGroup>
     <ClCompile Include="Device.c" />
     <ClCompile Include="Driver.c" />
+    <ClCompile Include="Queue.c" />
     <ClCompile Include="utils.c" />
     <ClCompile Include="Video.c" />
   </ItemGroup>

@@ -94,6 +94,7 @@ NTSTATUS VioVideoInitialize(IN WDFDEVICE Device)
                 vqs[1],
                 devCtx->VDevice.uFeatures);
 
+    /* The response sizes determine the size of the command pool blocks */
     VirtIOWdfDeviceGet(&devCtx->VDevice, 0, &devCtx->Config, sizeof(devCtx->Config));
     if (devCtx->Config.version != 0 || devCtx->VDevice.VIODevice.info[0].num < 6)
     {
@@ -109,8 +110,12 @@ NTSTATUS VioVideoInitialize(IN WDFDEVICE Device)
                 devCtx->Config.max_caps_length,
                 devCtx->Config.max_resp_length,
                 devCtx->Config.device_name);
+    devCtx->CapsSize = min(max(devCtx->Config.max_caps_length, VIOVIDEO_MIN_RESP_SIZE), VIOVIDEO_MAX_RESP_SIZE);
+    devCtx->RespSize = min(max(devCtx->Config.max_resp_length, devCtx->CapsSize), VIOVIDEO_MAX_RESP_SIZE);
 
     VirtIOWdfSetDriverOK(&devCtx->VDevice);
+    devCtx->Failed = FALSE;
+    devCtx->Ready = TRUE;
 
 Exit:
     WdfObjectReleaseLock(Device);
@@ -130,11 +135,17 @@ VOID VioVideoTerminate(IN WDFDEVICE Device)
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_PNP, "--> %s\n", __FUNCTION__);
 
+    /* KMDF has stopped the power-managed queue and disabled interrupts. */
+    WdfWaitLockAcquire(devCtx->StreamLock, NULL);
+    devCtx->Ready = FALSE;
+
     WdfObjectAcquireLock(Device);
     VirtIOWdfDestroyQueues(&devCtx->VDevice);
     WdfObjectReleaseLock(Device);
     devCtx->CmdVirtQueue = NULL;
     devCtx->EventVirtQueue = NULL;
+
+    WdfWaitLockRelease(devCtx->StreamLock);
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_PNP, "<-- %s\n", __FUNCTION__);
 }
