@@ -181,8 +181,6 @@ ViomemInit(IN WDFOBJECT WdfDevice)
                 RtlInitializeBitMap(&devCtx->memoryBitmapHandle, devCtx->bitmapBuffer, bitmapSizeInBits);
 
                 RtlClearAllBits(&devCtx->memoryBitmapHandle);
-
-                VirtIOWdfSetDriverOK(&devCtx->VDevice);
             }
             else
             {

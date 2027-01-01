@@ -67,6 +67,7 @@ ViomemDeviceAdd(IN WDFDRIVER Driver, IN PWDFDEVICE_INIT DeviceInit)
     pnpPowerCallbacks.EvtDevicePrepareHardware = ViomemEvtDevicePrepareHardware;
     pnpPowerCallbacks.EvtDeviceReleaseHardware = ViomemEvtDeviceReleaseHardware;
     pnpPowerCallbacks.EvtDeviceD0Entry = ViomemEvtDeviceD0Entry;
+    pnpPowerCallbacks.EvtDeviceD0EntryPostInterruptsEnabled = ViomemEvtDeviceD0EntryPostInterruptsEnabled;
     pnpPowerCallbacks.EvtDeviceD0Exit = ViomemEvtDeviceD0Exit;
     pnpPowerCallbacks.EvtDeviceD0ExitPreInterruptsDisabled = ViomemEvtDeviceD0ExitPreInterruptsDisabled;
 
@@ -373,15 +374,37 @@ ViomemEvtDeviceD0Entry(IN WDFDEVICE Device, IN WDF_POWER_DEVICE_STATE PreviousSt
         return status;
     }
 
+    TraceEvents(TRACE_LEVEL_INFORMATION, DBG_INIT, "%s Return \n", __FUNCTION__);
+
+    return status;
+}
+
+NTSTATUS
+ViomemEvtDeviceD0EntryPostInterruptsEnabled(IN WDFDEVICE Device, IN WDF_POWER_DEVICE_STATE PreviousState)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    PDEVICE_CONTEXT devCtx = GetDeviceContext(Device);
+
+    UNREFERENCED_PARAMETER(PreviousState);
+    TraceEvents(TRACE_LEVEL_INFORMATION, DBG_INIT, "%s Entry\n", __FUNCTION__);
+
+    //
+    // The device can raise interrupts once DRIVER_OK is set, and the worker
+    // thread may send requests as soon as it starts, so do both only after
+    // the interrupt is connected.
+    //
+    VirtIOWdfSetDriverOK(&devCtx->VDevice);
+
     status = ViomemCreateWorkerThread(Device);
     if (!NT_SUCCESS(status))
     {
+        //
+        // No cleanup here: KMDF calls EvtDeviceD0Exit if this callback fails.
+        //
         TraceEvents(TRACE_LEVEL_ERROR, DBG_PNP, "ViomemCreateWorkerThread failed with status 0x%08x\n", status);
-        ViomemTerminate(Device);
-        return status;
     }
 
-    TraceEvents(TRACE_LEVEL_INFORMATION, DBG_INIT, "%s Return \n", __FUNCTION__);
+    TraceEvents(TRACE_LEVEL_INFORMATION, DBG_INIT, "%s Return\n", __FUNCTION__);
 
     return status;
 }
