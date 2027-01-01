@@ -42,14 +42,18 @@ C_ASSERT(sizeof(struct virtio_video_resource_create) == 88);
 C_ASSERT(sizeof(struct virtio_video_resource_queue) == 64);
 C_ASSERT(sizeof(struct virtio_video_resource_queue_resp) == 24);
 
-#define VIOVIDEO_POOL_TAG      'oVvV'
-#define VIOVIDEO_DMA_TAG_CMD   'cVvV'
+#define VIOVIDEO_POOL_TAG        'oVvV'
+#define VIOVIDEO_DMA_TAG_CMD     'cVvV'
+#define VIOVIDEO_DMA_TAG_EVT     'eVvV'
 
 /* Number of command descriptors pre-allocated per device */
-#define VIOVIDEO_CMD_POOL_SIZE 64
+#define VIOVIDEO_CMD_POOL_SIZE   64
+/* Number of buffers posted to the event queue */
+/* Events buffered while no IOCTL_VIOVIDEO_GET_EVENT is pending */
+#define VIOVIDEO_EVENT_RING_SIZE 16
 /* Size of the response area, bounded by the device max_resp_length */
-#define VIOVIDEO_MIN_RESP_SIZE 512
-#define VIOVIDEO_MAX_RESP_SIZE 8192
+#define VIOVIDEO_MIN_RESP_SIZE   512
+#define VIOVIDEO_MAX_RESP_SIZE   8192
 /* Command area: largest command followed by its memory entries */
 #define VIOVIDEO_CMD_AREA_SIZE                                                                                         \
     (sizeof(struct virtio_video_resource_create) + VIRTIO_VIDEO_MAX_PLANES * sizeof(struct virtio_video_mem_entry))
@@ -115,6 +119,16 @@ struct _DEVICE_CONTEXT
     LIST_ENTRY CmdFreeList;
     LIST_ENTRY CmdPendingList;
 
+    WDFSPINLOCK EventQueueLock;
+    ULONG EventBufferCount;
+    struct virtio_video_event *EventBuffers;
+    PHYSICAL_ADDRESS EventBufferPa;
+    struct virtio_video_event EventRing[VIOVIDEO_EVENT_RING_SIZE];
+    ULONG EventRingHead;
+    ULONG EventRingCount;
+    WDFREQUEST EventRequest;
+    ULONG EventStreamId;
+
     /* Serialize passive operations, never taken by the DPC or cancel callback. */
     WDFWAITLOCK StreamLock;
     PVIOVIDEO_STREAM Stream;
@@ -164,7 +178,12 @@ NTSTATUS VioVideoCloseStream(IN PDEVICE_CONTEXT DevExt, IN PVIOVIDEO_STREAM Stre
 
 /* Queue.c */
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL VioVideoEvtIoDeviceControl;
+EVT_WDF_IO_QUEUE_IO_STOP VioVideoEvtIoStop;
+EVT_WDF_REQUEST_CANCEL VioVideoEvtRequestCancel;
 EVT_WDF_FILE_CLEANUP VioVideoEvtFileCleanup;
 NTSTATUS VioVideoQueueInitialize(IN WDFDEVICE Device);
+VOID VioVideoProcessEvents(IN PDEVICE_CONTEXT DevExt);
+VOID VioVideoDeliverEvents(IN PDEVICE_CONTEXT DevExt);
+VOID VioVideoCancelEvent(IN PDEVICE_CONTEXT DevExt);
 
 #endif /* _PROTOTYPES_H_ */

@@ -369,6 +369,60 @@ static VOID VioVideoCommandPoolsFree(IN PDEVICE_CONTEXT DevExt)
     VirtIOWdfDeviceFreeDmaMemoryByTag(&DevExt->VDevice.VIODevice, VIOVIDEO_DMA_TAG_CMD);
 }
 
+static NTSTATUS VioVideoEventBuffersInit(IN PDEVICE_CONTEXT DevExt)
+{
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+
+    /* Give the device one writable event for each queue entry. */
+    DevExt->EventBufferCount = DevExt->VDevice.VIODevice.info[1].num;
+    if (!DevExt->EventBufferCount)
+    {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    DevExt->EventBuffers = VirtIOWdfDeviceAllocDmaMemory(&DevExt->VDevice.VIODevice,
+                                                         DevExt->EventBufferCount * sizeof(*DevExt->EventBuffers),
+                                                         VIOVIDEO_DMA_TAG_EVT);
+    if (DevExt->EventBuffers == NULL)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    DevExt->EventBufferPa = VirtIOWdfDeviceGetPhysicalAddress(&DevExt->VDevice.VIODevice, DevExt->EventBuffers);
+    return STATUS_SUCCESS;
+}
+
+static BOOLEAN VioVideoPostEventLocked(IN PDEVICE_CONTEXT DevExt, IN struct virtio_video_event *Buffer)
+{
+    VIO_SG sg;
+    sg.physAddr = DevExt->EventBufferPa;
+    sg.physAddr.QuadPart += (PUCHAR)Buffer - (PUCHAR)DevExt->EventBuffers;
+    sg.length = sizeof(*Buffer);
+    RtlZeroMemory(Buffer, sizeof(*Buffer));
+    return virtqueue_add_buf(DevExt->EventVirtQueue, &sg, 0, 1, Buffer, NULL, 0) >= 0;
+}
+
+static NTSTATUS VioVideoEventBuffersPost(IN PDEVICE_CONTEXT DevExt)
+{
+    ULONG i;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    WdfSpinLockAcquire(DevExt->EventQueueLock);
+    for (i = 0; i < DevExt->EventBufferCount; i++)
+    {
+        if (!VioVideoPostEventLocked(DevExt, &DevExt->EventBuffers[i]))
+        {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            break;
+        }
+    }
+    if (NT_SUCCESS(status))
+    {
+        virtqueue_kick(DevExt->EventVirtQueue);
+    }
+    WdfSpinLockRelease(DevExt->EventQueueLock);
+    return status;
+}
+
+/* Runs at DISPATCH_LEVEL: collects the completed commands and the pending events */
 VOID VioVideoProcessVirtQueues(IN PDEVICE_CONTEXT DevExt)
 {
     PVIOVIDEO_CMD_ENTRY entry;
@@ -407,6 +461,53 @@ VOID VioVideoProcessVirtQueues(IN PDEVICE_CONTEXT DevExt)
         }
         WdfSpinLockRelease(DevExt->CmdQueueLock);
     } while (more);
+
+    VioVideoProcessEvents(DevExt);
+}
+
+VOID VioVideoProcessEvents(IN PDEVICE_CONTEXT DevExt)
+{
+    struct virtio_video_event *buffer;
+    unsigned int len;
+    BOOLEAN more;
+
+    do
+    {
+        BOOLEAN kick = FALSE;
+        more = FALSE;
+        WdfSpinLockAcquire(DevExt->EventQueueLock);
+        virtqueue_disable_cb(DevExt->EventVirtQueue);
+        while ((buffer = virtqueue_get_buf(DevExt->EventVirtQueue, &len)) != NULL)
+        {
+            if (len == sizeof(*buffer) && DevExt->EventStreamId != 0 && buffer->stream_id == DevExt->EventStreamId &&
+                DevExt->EventRingCount < VIOVIDEO_EVENT_RING_SIZE)
+            {
+                ULONG slot = (DevExt->EventRingHead + DevExt->EventRingCount) % VIOVIDEO_EVENT_RING_SIZE;
+                DevExt->EventRing[slot] = *buffer;
+                DevExt->EventRingCount++;
+            }
+            /* Recycle only descriptors returned on the used ring. */
+            if (VioVideoPostEventLocked(DevExt, buffer))
+            {
+                kick = TRUE;
+            }
+            else
+            {
+                TraceEvents(TRACE_LEVEL_ERROR, DBG_QUEUEING, "%s failed to repost event\n", __FUNCTION__);
+            }
+        }
+        if (kick)
+        {
+            virtqueue_kick(DevExt->EventVirtQueue);
+        }
+        if (!virtqueue_enable_cb(DevExt->EventVirtQueue))
+        {
+            more = TRUE;
+        }
+        WdfSpinLockRelease(DevExt->EventQueueLock);
+    } while (more);
+
+    VioVideoDeliverEvents(DevExt);
 }
 
 NTSTATUS VioVideoInitialize(IN WDFDEVICE Device)
@@ -489,11 +590,23 @@ NTSTATUS VioVideoInitialize(IN WDFDEVICE Device)
     {
         goto Exit;
     }
+    status = VioVideoEventBuffersInit(devCtx);
+    if (!NT_SUCCESS(status))
+    {
+        goto Exit;
+    }
 
+    /* Notifies the device, must run after VirtIOWdfSetDriverOK */
     VirtIOWdfSetDriverOK(&devCtx->VDevice);
     devCtx->Failed = FALSE;
     devCtx->Stopping = FALSE;
     devCtx->Ready = TRUE;
+    status = VioVideoEventBuffersPost(devCtx);
+    if (!NT_SUCCESS(status))
+    {
+        devCtx->Ready = FALSE;
+        goto Exit;
+    }
 
 Exit:
     WdfObjectReleaseLock(Device);
@@ -517,6 +630,7 @@ VOID VioVideoTerminate(IN WDFDEVICE Device)
     ExWaitForRundownProtectionRelease(&devCtx->DpcRundown);
     WdfWaitLockAcquire(devCtx->StreamLock, NULL);
     devCtx->Ready = FALSE;
+    VioVideoCancelEvent(devCtx);
 
     WdfObjectAcquireLock(Device);
     VirtIOWdfDestroyQueues(&devCtx->VDevice);
@@ -536,6 +650,11 @@ VOID VioVideoTerminate(IN WDFDEVICE Device)
     {
         VioVideoStreamDestroy(devCtx, devCtx->Stream);
     }
+
+    devCtx->EventBuffers = NULL;
+    devCtx->EventBufferCount = 0;
+    VirtIOWdfDeviceFreeDmaMemoryByTag(&devCtx->VDevice.VIODevice, VIOVIDEO_DMA_TAG_EVT);
+
     VioVideoCommandPoolsFree(devCtx);
     WdfWaitLockRelease(devCtx->StreamLock);
 

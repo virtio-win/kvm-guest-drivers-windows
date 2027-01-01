@@ -296,6 +296,102 @@ static VOID VioVideoIoSetParams(IN WDFREQUEST Request, IN PDEVICE_CONTEXT DevExt
     WdfRequestComplete(Request, status);
 }
 
+/* Unmark under the same lock used by cancellation. A cancelled request
+ * belongs to EvtRequestCancel and must never be touched again here. */
+static WDFREQUEST VioVideoClaimRequest(WDFREQUEST *Slot)
+{
+    WDFREQUEST request = *Slot;
+    *Slot = NULL;
+    if (request != NULL && WdfRequestUnmarkCancelable(request) == STATUS_CANCELLED)
+    {
+        return NULL;
+    }
+    return request;
+}
+
+VOID VioVideoCancelEvent(PDEVICE_CONTEXT DevExt)
+{
+    WDFREQUEST request;
+
+    WdfSpinLockAcquire(DevExt->EventQueueLock);
+    request = VioVideoClaimRequest(&DevExt->EventRequest);
+    WdfSpinLockRelease(DevExt->EventQueueLock);
+    if (request != NULL)
+    {
+        WdfRequestComplete(request, STATUS_CANCELLED);
+    }
+}
+
+VOID VioVideoDeliverEvents(PDEVICE_CONTEXT DevExt)
+{
+    WDFREQUEST request = NULL;
+    struct virtio_video_event event;
+    PVOID output;
+    NTSTATUS status;
+
+    WdfSpinLockAcquire(DevExt->EventQueueLock);
+    if (DevExt->EventRingCount != 0)
+    {
+        request = VioVideoClaimRequest(&DevExt->EventRequest);
+        if (request != NULL)
+        {
+            event = DevExt->EventRing[DevExt->EventRingHead];
+            DevExt->EventRingHead = (DevExt->EventRingHead + 1) % VIOVIDEO_EVENT_RING_SIZE;
+            DevExt->EventRingCount--;
+        }
+    }
+    WdfSpinLockRelease(DevExt->EventQueueLock);
+    if (request != NULL)
+    {
+        status = WdfRequestRetrieveOutputBuffer(request, sizeof(event), &output, NULL);
+        if (NT_SUCCESS(status))
+        {
+            RtlCopyMemory(output, &event, sizeof(event));
+        }
+        WdfRequestCompleteWithInformation(request, status, NT_SUCCESS(status) ? sizeof(event) : 0);
+    }
+}
+
+static VOID VioVideoIoGetEvent(WDFREQUEST Request, PDEVICE_CONTEXT DevExt)
+{
+    NTSTATUS status;
+    PVOID output;
+
+    if (DevExt->Stream != NULL)
+    {
+        PVIOVIDEO_STREAM stream;
+        status = VioVideoGetStream(DevExt, Request, DevExt->Stream->StreamId, &stream);
+        if (!NT_SUCCESS(status))
+        {
+            WdfRequestComplete(Request, status);
+            return;
+        }
+    }
+    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(struct virtio_video_event), &output, NULL);
+    if (NT_SUCCESS(status))
+    {
+        WdfSpinLockAcquire(DevExt->EventQueueLock);
+        status = STATUS_DEVICE_BUSY;
+        if (DevExt->EventRequest == NULL)
+        {
+            status = WdfRequestMarkCancelableEx(Request, VioVideoEvtRequestCancel);
+            if (NT_SUCCESS(status))
+            {
+                DevExt->EventRequest = Request;
+            }
+        }
+        WdfSpinLockRelease(DevExt->EventQueueLock);
+    }
+    if (NT_SUCCESS(status))
+    {
+        VioVideoDeliverEvents(DevExt);
+    }
+    else
+    {
+        WdfRequestComplete(Request, status);
+    }
+}
+
 VOID VioVideoEvtIoDeviceControl(IN WDFQUEUE Queue,
                                 IN WDFREQUEST Request,
                                 IN size_t OutputBufferLength,
@@ -338,12 +434,49 @@ VOID VioVideoEvtIoDeviceControl(IN WDFQUEUE Queue,
         case IOCTL_VIOVIDEO_SET_PARAMS:
             VioVideoIoSetParams(Request, devCtx);
             break;
+        case IOCTL_VIOVIDEO_GET_EVENT:
+            VioVideoIoGetEvent(Request, devCtx);
+            break;
         default:
             TraceEvents(TRACE_LEVEL_WARNING, DBG_IOCTLS, "%s unknown code 0x%08x\n", __FUNCTION__, IoControlCode);
             WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
             break;
     }
     WdfWaitLockRelease(devCtx->StreamLock);
+}
+
+VOID VioVideoEvtRequestCancel(WDFREQUEST Request)
+{
+    PDEVICE_CONTEXT devCtx = GetDeviceContext(WdfIoQueueGetDevice(WdfRequestGetIoQueue(Request)));
+
+    WdfSpinLockAcquire(devCtx->EventQueueLock);
+    if (devCtx->EventRequest == Request)
+    {
+        devCtx->EventRequest = NULL;
+    }
+    WdfSpinLockRelease(devCtx->EventQueueLock);
+    WdfRequestComplete(Request, STATUS_CANCELLED);
+}
+
+VOID VioVideoEvtIoStop(WDFQUEUE Queue, WDFREQUEST Request, ULONG ActionFlags)
+{
+    PDEVICE_CONTEXT devCtx = GetDeviceContext(WdfIoQueueGetDevice(Queue));
+    WDFREQUEST owned = NULL;
+
+    UNREFERENCED_PARAMETER(ActionFlags);
+    WdfWaitLockAcquire(devCtx->StreamLock, NULL);
+    WdfSpinLockAcquire(devCtx->EventQueueLock);
+    if (devCtx->EventRequest == Request)
+    {
+        owned = VioVideoClaimRequest(&devCtx->EventRequest);
+    }
+    WdfSpinLockRelease(devCtx->EventQueueLock);
+    WdfWaitLockRelease(devCtx->StreamLock);
+    /* A request already claimed by a concurrent callback completes there. */
+    if (owned != NULL)
+    {
+        WdfRequestComplete(owned, STATUS_CANCELLED);
+    }
 }
 
 VOID VioVideoEvtFileCleanup(WDFFILEOBJECT FileObject)
@@ -353,6 +486,7 @@ VOID VioVideoEvtFileCleanup(WDFFILEOBJECT FileObject)
     PAGED_CODE();
     WdfWaitLockAcquire(devCtx->StreamLock, NULL);
     GetVideoFile(FileObject)->Closing = TRUE;
+    VioVideoCancelEvent(devCtx);
     if (devCtx->Stream != NULL && devCtx->Ready && !devCtx->Stopping && !devCtx->Failed &&
         !NT_SUCCESS(VioVideoCloseStream(devCtx, devCtx->Stream)))
     {
@@ -372,6 +506,7 @@ NTSTATUS VioVideoQueueInitialize(IN WDFDEVICE Device)
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig, WdfIoQueueDispatchParallel);
     queueConfig.EvtIoDeviceControl = VioVideoEvtIoDeviceControl;
+    queueConfig.EvtIoStop = VioVideoEvtIoStop;
 
     status = WdfIoQueueCreate(Device, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
     if (!NT_SUCCESS(status))

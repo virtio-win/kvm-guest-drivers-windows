@@ -4,7 +4,7 @@
  * Commands:
  *   info                       print the device configuration
  *   caps                       print the capabilities of both queues
- *   check                      check argument validation
+ *   check                      check argument validation and event cancellation
  *
  * Copyright (c) 2026 Alibaba Cloud Computing Ltd.
  *
@@ -260,6 +260,7 @@ static int CmdCheck(void)
 {
     VIOVIDEO_DEVICE_INFO info;
     VIOVIDEO_STREAM_INPUT missing = {0};
+    unsigned int i;
 
     if (Ioctl(IOCTL_VIOVIDEO_GET_INFO, NULL, 0, &info, sizeof(info) - 1, NULL) ||
         GetLastError() != ERROR_INSUFFICIENT_BUFFER)
@@ -273,6 +274,36 @@ static int CmdCheck(void)
         fprintf(stderr, "invalid stream ID not rejected as expected\n");
         return 1;
     }
+    /* No stream is active. Cancel each event request and verify its final
+     * completion before reusing the stack buffers or the file object. */
+    for (i = 0; i < 1000; i++)
+    {
+        struct virtio_video_event event;
+        OVERLAPPED ov = {0};
+        DWORD bytes;
+        BOOL ok;
+
+        ov.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+        if (ov.hEvent == NULL)
+        {
+            return 1;
+        }
+        ok = DeviceIoControl(g_device, IOCTL_VIOVIDEO_GET_EVENT, NULL, 0, &event, sizeof(event), &bytes, &ov);
+        if (ok || GetLastError() != ERROR_IO_PENDING)
+        {
+            CloseHandle(ov.hEvent);
+            return 1;
+        }
+        CancelIoEx(g_device, &ov);
+        ok = GetOverlappedResult(g_device, &ov, &bytes, TRUE);
+        if (ok || GetLastError() != ERROR_OPERATION_ABORTED)
+        {
+            CloseHandle(ov.hEvent);
+            return 1;
+        }
+        CloseHandle(ov.hEvent);
+    }
+    printf("argument checks and %u cancellations passed\n", i);
     return CmdInfo();
 }
 
