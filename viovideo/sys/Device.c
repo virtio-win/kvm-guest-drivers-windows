@@ -61,9 +61,12 @@ VioVideoDeviceAdd(IN WDFDRIVER Driver, IN PWDFDEVICE_INIT DeviceInit)
     pnpPowerCallbacks.EvtDevicePrepareHardware = VioVideoEvtDevicePrepareHardware;
     pnpPowerCallbacks.EvtDeviceReleaseHardware = VioVideoEvtDeviceReleaseHardware;
     pnpPowerCallbacks.EvtDeviceD0Entry = VioVideoEvtDeviceD0Entry;
+    pnpPowerCallbacks.EvtDeviceD0ExitPreInterruptsDisabled = VioVideoD0ExitPreInterruptsDisabled;
+    pnpPowerCallbacks.EvtDeviceSurpriseRemoval = VioVideoSurpriseRemoval;
     pnpPowerCallbacks.EvtDeviceD0Exit = VioVideoEvtDeviceD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpPowerCallbacks);
 
+    /* Streams are owned by the file object that created them */
     WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, NULL, NULL, VioVideoEvtFileCleanup);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, VIOVIDEO_FILE);
     WdfDeviceInitSetFileObjectConfig(DeviceInit, &fileConfig, &attributes);
@@ -200,6 +203,28 @@ VioVideoEvtDeviceD0Entry(IN WDFDEVICE Device, IN WDF_POWER_DEVICE_STATE Previous
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_INIT, "<-- %s\n", __FUNCTION__);
     return status;
+}
+
+/* File cleanup does not run on the power-managed queue. Finish any
+ * synchronous close while the interrupt can still deliver its reply. */
+static VOID VioVideoStopCommands(WDFDEVICE Device)
+{
+    PDEVICE_CONTEXT dev = GetDeviceContext(Device);
+    WdfWaitLockAcquire(dev->StreamLock, NULL);
+    dev->Stopping = TRUE;
+    WdfWaitLockRelease(dev->StreamLock);
+}
+
+NTSTATUS VioVideoD0ExitPreInterruptsDisabled(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
+{
+    UNREFERENCED_PARAMETER(TargetState);
+    VioVideoStopCommands(Device);
+    return STATUS_SUCCESS;
+}
+
+VOID VioVideoSurpriseRemoval(WDFDEVICE Device)
+{
+    VioVideoStopCommands(Device);
 }
 
 NTSTATUS

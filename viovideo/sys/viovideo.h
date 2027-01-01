@@ -500,6 +500,12 @@ struct virtio_video_event
 #define IOCTL_VIOVIDEO_GET_INFO CTL_CODE(FILE_DEVICE_VIOVIDEO, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_VIOVIDEO_QUERY_CAPABILITY                                                                                \
     CTL_CODE(FILE_DEVICE_VIOVIDEO, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define IOCTL_VIOVIDEO_STREAM_CREATE                                                                                   \
+    CTL_CODE(FILE_DEVICE_VIOVIDEO, 0x802, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define IOCTL_VIOVIDEO_STREAM_DESTROY CTL_CODE(FILE_DEVICE_VIOVIDEO, 0x803, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define IOCTL_VIOVIDEO_GET_PARAMS                                                                                      \
+    CTL_CODE(FILE_DEVICE_VIOVIDEO, 0x809, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define IOCTL_VIOVIDEO_SET_PARAMS CTL_CODE(FILE_DEVICE_VIOVIDEO, 0x80A, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
 #pragma pack(push, 1)
 
@@ -513,11 +519,37 @@ typedef struct _VIOVIDEO_DEVICE_INFO
     CHAR device_name[32];
 } VIOVIDEO_DEVICE_INFO, *PVIOVIDEO_DEVICE_INFO;
 
+/* IOCTL_VIOVIDEO_STREAM_CREATE, output: UINT32 stream_id */
+typedef struct _VIOVIDEO_STREAM_CREATE_INPUT
+{
+    UINT32 coded_format; /* One of enum virtio_video_format */
+    CHAR tag[64];
+} VIOVIDEO_STREAM_CREATE_INPUT, *PVIOVIDEO_STREAM_CREATE_INPUT;
+
+/* Commands addressed by stream ID */
+typedef struct _VIOVIDEO_STREAM_INPUT
+{
+    UINT32 stream_id;
+} VIOVIDEO_STREAM_INPUT, *PVIOVIDEO_STREAM_INPUT;
+
 /* IOCTL_VIOVIDEO_QUERY_CAPABILITY, input */
 typedef struct _VIOVIDEO_QUEUE_TYPE_INPUT
 {
     UINT32 queue_type; /* One of enum virtio_video_queue_type */
 } VIOVIDEO_QUEUE_TYPE_INPUT, *PVIOVIDEO_QUEUE_TYPE_INPUT;
+
+typedef struct _VIOVIDEO_QUEUE_INPUT
+{
+    UINT32 stream_id;
+    UINT32 queue_type; /* One of enum virtio_video_queue_type */
+} VIOVIDEO_QUEUE_INPUT, *PVIOVIDEO_QUEUE_INPUT;
+
+/* IOCTL_VIOVIDEO_SET_PARAMS, input */
+typedef struct _VIOVIDEO_SET_PARAMS_INPUT
+{
+    UINT32 stream_id;
+    struct virtio_video_params params;
+} VIOVIDEO_SET_PARAMS_INPUT, *PVIOVIDEO_SET_PARAMS_INPUT;
 
 #pragma pack(pop)
 

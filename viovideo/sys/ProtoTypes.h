@@ -64,6 +64,13 @@ typedef struct virtqueue VIOQUEUE, *PVIOQUEUE;
 typedef struct VirtIOBufferDescriptor VIO_SG, *PVIO_SG;
 
 typedef struct _DEVICE_CONTEXT DEVICE_CONTEXT, *PDEVICE_CONTEXT;
+typedef struct _VIOVIDEO_STREAM VIOVIDEO_STREAM, *PVIOVIDEO_STREAM;
+
+struct _VIOVIDEO_STREAM
+{
+    ULONG StreamId;
+    WDFFILEOBJECT FileObject;
+};
 
 /*
  * A command descriptor carries one command through the command virtqueue.
@@ -101,7 +108,8 @@ struct _DEVICE_CONTEXT
 
     PVIOQUEUE CmdVirtQueue;
     PVIOQUEUE EventVirtQueue;
-    BOOLEAN Ready; /* queues initialized and device marked OK */
+    BOOLEAN Stopping; /* no new commands while interrupts are being disabled */
+    BOOLEAN Ready;    /* queues initialized and device marked OK */
 
     WDFSPINLOCK CmdQueueLock;
     LIST_ENTRY CmdFreeList;
@@ -109,6 +117,7 @@ struct _DEVICE_CONTEXT
 
     /* Serialize passive operations, never taken by the DPC or cancel callback. */
     WDFWAITLOCK StreamLock;
+    PVIOVIDEO_STREAM Stream;
     BOOLEAN Failed;
 
     struct virtio_video_config Config;
@@ -125,6 +134,8 @@ EVT_WDF_DRIVER_DEVICE_ADD VioVideoDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE VioVideoEvtDevicePrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE _IRQL_requires_(PASSIVE_LEVEL) VioVideoEvtDeviceReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY VioVideoEvtDeviceD0Entry;
+EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED VioVideoD0ExitPreInterruptsDisabled;
+EVT_WDF_DEVICE_SURPRISE_REMOVAL VioVideoSurpriseRemoval;
 EVT_WDF_DEVICE_D0_EXIT VioVideoEvtDeviceD0Exit;
 EVT_WDF_INTERRUPT_ISR VioVideoInterruptIsr;
 EVT_WDF_INTERRUPT_DPC VioVideoInterruptDpc;
@@ -145,6 +156,11 @@ NTSTATUS VioVideoCommandSync(IN PDEVICE_CONTEXT DevExt,
                              IN ULONG ResponseBufferLength,
                              OUT PULONG ResponseLength);
 NTSTATUS VioVideoCommandMapResponse(IN ULONG ExpectedType, IN ULONG ResponseType);
+
+/* Stream.c */
+PVIOVIDEO_STREAM VioVideoStreamCreate(IN PDEVICE_CONTEXT DevExt, IN WDFFILEOBJECT FileObject);
+VOID VioVideoStreamDestroy(IN PDEVICE_CONTEXT DevExt, IN PVIOVIDEO_STREAM Stream);
+NTSTATUS VioVideoCloseStream(IN PDEVICE_CONTEXT DevExt, IN PVIOVIDEO_STREAM Stream);
 
 /* Queue.c */
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL VioVideoEvtIoDeviceControl;

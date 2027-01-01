@@ -259,11 +259,18 @@ static int CmdCaps(void)
 static int CmdCheck(void)
 {
     VIOVIDEO_DEVICE_INFO info;
+    VIOVIDEO_STREAM_INPUT missing = {0};
 
     if (Ioctl(IOCTL_VIOVIDEO_GET_INFO, NULL, 0, &info, sizeof(info) - 1, NULL) ||
         GetLastError() != ERROR_INSUFFICIENT_BUFFER)
     {
         fprintf(stderr, "short output buffer not rejected as expected\n");
+        return 1;
+    }
+    if (Ioctl(IOCTL_VIOVIDEO_STREAM_DESTROY, &missing, sizeof(missing), NULL, 0, NULL) ||
+        GetLastError() != ERROR_INVALID_HANDLE)
+    {
+        fprintf(stderr, "invalid stream ID not rejected as expected\n");
         return 1;
     }
     return CmdInfo();
