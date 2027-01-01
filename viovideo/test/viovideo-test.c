@@ -3,6 +3,7 @@
  *
  * Commands:
  *   info                       print the device configuration
+ *   caps                       print the capabilities of both queues
  *   check                      check argument validation
  *
  * Copyright (c) 2026 Alibaba Cloud Computing Ltd.
@@ -82,6 +83,39 @@ static HANDLE OpenDevice(void)
     return handle;
 }
 
+static const char *FormatName(ULONG format)
+{
+    switch (format)
+    {
+        case VIRTIO_VIDEO_FORMAT_ARGB8888:
+            return "ARGB8888";
+        case VIRTIO_VIDEO_FORMAT_BGRA8888:
+            return "BGRA8888";
+        case VIRTIO_VIDEO_FORMAT_NV12:
+            return "NV12";
+        case VIRTIO_VIDEO_FORMAT_YUV420:
+            return "YUV420";
+        case VIRTIO_VIDEO_FORMAT_YVU420:
+            return "YVU420";
+        case VIRTIO_VIDEO_FORMAT_MPEG2:
+            return "MPEG2";
+        case VIRTIO_VIDEO_FORMAT_MPEG4:
+            return "MPEG4";
+        case VIRTIO_VIDEO_FORMAT_H264:
+            return "H264";
+        case VIRTIO_VIDEO_FORMAT_HEVC:
+            return "HEVC";
+        case VIRTIO_VIDEO_FORMAT_VP8:
+            return "VP8";
+        case VIRTIO_VIDEO_FORMAT_VP9:
+            return "VP9";
+        case VIRTIO_VIDEO_FORMAT_FWHT:
+            return "FWHT";
+        default:
+            return "?";
+    }
+}
+
 static BOOL IoctlWait(ULONG code,
                       const void *input,
                       DWORD inputLength,
@@ -154,6 +188,74 @@ static int CmdInfo(void)
     return 0;
 }
 
+static int CmdCaps(void)
+{
+    static BYTE buffer[8192];
+    ULONG queueType;
+    ULONG i, j;
+
+    for (queueType = VIRTIO_VIDEO_QUEUE_TYPE_INPUT; queueType <= VIRTIO_VIDEO_QUEUE_TYPE_OUTPUT; queueType++)
+    {
+        const struct virtio_video_query_capability_resp *resp = (const struct virtio_video_query_capability_resp *)
+                                                                                                            buffer;
+        PUCHAR p = buffer + sizeof(*resp);
+        DWORD len = 0;
+
+        if (!Ioctl(IOCTL_VIOVIDEO_QUERY_CAPABILITY, &queueType, sizeof(queueType), buffer, sizeof(buffer), &len))
+        {
+            return 1;
+        }
+        if (len < sizeof(*resp) || len > sizeof(buffer))
+        {
+            return 1;
+        }
+        printf("%s queue: %u format descriptors (%lu bytes)\n",
+               queueType == VIRTIO_VIDEO_QUEUE_TYPE_INPUT ? "INPUT" : "OUTPUT",
+               resp->num_descs,
+               len);
+        for (i = 0; i < resp->num_descs; i++)
+        {
+            const struct virtio_video_format_desc *desc = (const struct virtio_video_format_desc *)p;
+            PUCHAR q;
+            if ((size_t)(buffer + len - p) < sizeof(*desc))
+            {
+                return 1;
+            }
+            q = p + sizeof(*desc);
+            printf("  [%u] %s (0x%x) mask 0x%llx planes_layout 0x%x align %u frames %u\n",
+                   i,
+                   FormatName(desc->format),
+                   desc->format,
+                   (unsigned long long)desc->mask,
+                   desc->planes_layout,
+                   desc->plane_align,
+                   desc->num_frames);
+            for (j = 0; j < desc->num_frames; j++)
+            {
+                const struct virtio_video_format_frame *frame = (const struct virtio_video_format_frame *)q;
+                if ((size_t)(buffer + len - q) < sizeof(*frame) ||
+                    frame->num_rates > ((size_t)(buffer + len - q) -
+                                        sizeof(*frame)) / sizeof(struct virtio_video_format_range))
+                {
+                    return 1;
+                }
+                printf("      frame[%u] width %u..%u/%u height %u..%u/%u rates %u\n",
+                       j,
+                       frame->width.min,
+                       frame->width.max,
+                       frame->width.step,
+                       frame->height.min,
+                       frame->height.max,
+                       frame->height.step,
+                       frame->num_rates);
+                q += sizeof(*frame) + frame->num_rates * sizeof(struct virtio_video_format_range);
+            }
+            p = q;
+        }
+    }
+    return 0;
+}
+
 static int CmdCheck(void)
 {
     VIOVIDEO_DEVICE_INFO info;
@@ -169,7 +271,7 @@ static int CmdCheck(void)
 
 static void Usage(void)
 {
-    fprintf(stderr, "usage: viovideo-test [info | check]\n");
+    fprintf(stderr, "usage: viovideo-test [info | caps | check]\n");
 }
 
 int main(int argc, char **argv)
@@ -191,6 +293,10 @@ int main(int argc, char **argv)
     if (strcmp(cmd, "info") == 0)
     {
         result = CmdInfo();
+    }
+    else if (strcmp(cmd, "caps") == 0)
+    {
+        result = CmdCaps();
     }
     else if (strcmp(cmd, "check") == 0)
     {

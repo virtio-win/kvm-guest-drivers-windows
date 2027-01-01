@@ -39,6 +39,363 @@
 
 #define VIOVIDEO_QUEUE_COUNT 2
 
+static __inline PVOID VioVideoEntryRespVa(IN PVIOVIDEO_CMD_ENTRY Entry)
+{
+    return (PUCHAR)Entry->Va + VIOVIDEO_BLOCK_HEADER_SIZE;
+}
+
+static __inline PHYSICAL_ADDRESS VioVideoEntryRespPa(IN PVIOVIDEO_CMD_ENTRY Entry)
+{
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = Entry->Pa.QuadPart + VIOVIDEO_BLOCK_HEADER_SIZE;
+    return pa;
+}
+
+NTSTATUS VioVideoCommandMapResponse(IN ULONG ExpectedType, IN ULONG ResponseType)
+{
+    NTSTATUS status;
+
+    if (ResponseType == ExpectedType)
+    {
+        return STATUS_SUCCESS;
+    }
+
+    switch (ResponseType)
+    {
+        case VIRTIO_VIDEO_RESP_ERR_INVALID_OPERATION:
+            status = STATUS_INVALID_DEVICE_STATE;
+            break;
+        case VIRTIO_VIDEO_RESP_ERR_OUT_OF_MEMORY:
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            break;
+        case VIRTIO_VIDEO_RESP_ERR_INVALID_STREAM_ID:
+        case VIRTIO_VIDEO_RESP_ERR_INVALID_RESOURCE_ID:
+            status = STATUS_INVALID_HANDLE;
+            break;
+        case VIRTIO_VIDEO_RESP_ERR_INVALID_PARAMETER:
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        case VIRTIO_VIDEO_RESP_ERR_UNSUPPORTED_CONTROL:
+            status = STATUS_NOT_SUPPORTED;
+            break;
+        default:
+            status = STATUS_IO_DEVICE_ERROR;
+            break;
+    }
+    return status;
+}
+
+/* A timeout leaves the state of a command (including DMA registration)
+ * unknown. Stop accepting work until the framework resets the device. */
+VOID VioVideoFailDevice(PDEVICE_CONTEXT DevExt)
+{
+    if (!DevExt->Failed)
+    {
+        DevExt->Failed = TRUE;
+        WdfDeviceSetFailed(DevExt->Device, WdfDeviceFailedAttemptRestart);
+    }
+}
+
+static ULONG VioVideoMinimumResponse(ULONG Type)
+{
+    switch (Type)
+    {
+        case VIRTIO_VIDEO_RESP_OK_QUERY_CAPABILITY:
+            return sizeof(struct virtio_video_query_capability_resp);
+        default:
+            return sizeof(struct virtio_video_cmd_hdr);
+    }
+}
+
+/* Fills the completion fields of a synchronous command and wakes the waiter up.
+ * Called with CmdQueueLock held. The waiter releases the descriptor. */
+static VOID VioVideoCompleteSyncLocked(IN PVIOVIDEO_CMD_ENTRY Entry)
+{
+    struct virtio_video_cmd_hdr *hdr = (struct virtio_video_cmd_hdr *)VioVideoEntryRespVa(Entry);
+    PKEVENT event = Entry->SyncEvent;
+
+    if (Entry->UsedLen > Entry->RespSize || Entry->UsedLen < sizeof(*hdr) ||
+        Entry->UsedLen < VioVideoMinimumResponse(hdr->type))
+    {
+        Entry->Status = STATUS_DEVICE_PROTOCOL_ERROR;
+        Entry->UsedLen = 0;
+    }
+    else
+    {
+        Entry->Status = VioVideoCommandMapResponse(Entry->ExpectedType, hdr->type);
+        if (Entry->Status == STATUS_IO_DEVICE_ERROR)
+        {
+            Entry->Status = STATUS_DEVICE_PROTOCOL_ERROR;
+        }
+    }
+    Entry->SyncEvent = NULL;
+    KeSetEvent(event, IO_NO_INCREMENT, FALSE);
+}
+
+/* Called with CmdQueueLock held */
+static VOID VioVideoEntryReleaseLocked(IN PDEVICE_CONTEXT DevExt, IN PVIOVIDEO_CMD_ENTRY Entry)
+{
+    Entry->SyncEvent = NULL;
+    InsertTailList(&DevExt->CmdFreeList, &Entry->ListEntry);
+}
+
+/* Called with CmdQueueLock held, may return NULL when the pool is exhausted */
+static PVIOVIDEO_CMD_ENTRY VioVideoEntryAcquireLocked(IN PDEVICE_CONTEXT DevExt)
+{
+    if (IsListEmpty(&DevExt->CmdFreeList))
+    {
+        return NULL;
+    }
+    return CONTAINING_RECORD(RemoveHeadList(&DevExt->CmdFreeList), VIOVIDEO_CMD_ENTRY, ListEntry);
+}
+
+static NTSTATUS VioVideoSubmitCommand(IN PDEVICE_CONTEXT DevExt,
+                                      IN PVIOVIDEO_CMD_ENTRY Entry,
+                                      IN ULONG CommandSize,
+                                      IN ULONG EntriesSize)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONG n = 0;
+    PHYSICAL_ADDRESS pa;
+    /* The device reads the command and the entries, and writes the response */
+    Entry->Sg[n].physAddr = Entry->Pa;
+    Entry->Sg[n].length = CommandSize;
+    n++;
+    if (EntriesSize > 0)
+    {
+        pa.QuadPart = Entry->Pa.QuadPart + VIOVIDEO_CMD_AREA_SIZE;
+        Entry->Sg[n].physAddr = pa;
+        Entry->Sg[n].length = EntriesSize;
+        n++;
+    }
+    Entry->Sg[n].physAddr = VioVideoEntryRespPa(Entry);
+    Entry->Sg[n].length = Entry->RespSize;
+    n++;
+
+    TraceEvents(TRACE_LEVEL_VERBOSE,
+                DBG_QUEUEING,
+                "%s entry %p cmd 0x%x size %u entries %u\n",
+                __FUNCTION__,
+                Entry,
+                ((struct virtio_video_cmd_hdr *)Entry->Va)->type,
+                CommandSize,
+                EntriesSize);
+
+    WdfSpinLockAcquire(DevExt->CmdQueueLock);
+    if (virtqueue_add_buf(DevExt->CmdVirtQueue, Entry->Sg, n - 1, 1, Entry, NULL, 0) < 0)
+    {
+        status = STATUS_DEVICE_BUSY;
+    }
+    else
+    {
+        InsertTailList(&DevExt->CmdPendingList, &Entry->ListEntry);
+        virtqueue_kick(DevExt->CmdVirtQueue);
+    }
+    WdfSpinLockRelease(DevExt->CmdQueueLock);
+    return status;
+}
+
+NTSTATUS VioVideoCommandSync(IN PDEVICE_CONTEXT DevExt,
+                             IN ULONG ExpectedType,
+                             IN PVOID Command,
+                             IN ULONG CommandSize,
+                             IN PVOID Entries,
+                             IN ULONG EntriesSize,
+                             OUT PVOID Response,
+                             IN ULONG ResponseBufferLength,
+                             OUT PULONG ResponseLength)
+{
+    KEVENT event;
+    LARGE_INTEGER timeout;
+    NTSTATUS status;
+    PVIOVIDEO_CMD_ENTRY entry;
+    ULONG len;
+
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+
+    if (!DevExt->Ready || DevExt->Failed)
+    {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (CommandSize == 0 || CommandSize > VIOVIDEO_CMD_AREA_SIZE || EntriesSize > VIOVIDEO_ENTRIES_AREA_SIZE)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    WdfSpinLockAcquire(DevExt->CmdQueueLock);
+    entry = VioVideoEntryAcquireLocked(DevExt);
+    WdfSpinLockRelease(DevExt->CmdQueueLock);
+    if (entry == NULL)
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_QUEUEING, "%s command pool exhausted\n", __FUNCTION__);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    entry->RespSize = DevExt->CapsSize;
+    RtlZeroMemory(entry->Va, VIOVIDEO_BLOCK_HEADER_SIZE + entry->RespSize);
+    RtlCopyMemory(entry->Va, Command, CommandSize);
+    if (EntriesSize > 0)
+    {
+        RtlCopyMemory((PUCHAR)entry->Va + VIOVIDEO_CMD_AREA_SIZE, Entries, EntriesSize);
+    }
+
+    KeInitializeEvent(&event, NotificationEvent, FALSE);
+    entry->SyncEvent = &event;
+    entry->ExpectedType = ExpectedType;
+
+    status = VioVideoSubmitCommand(DevExt, entry, CommandSize, EntriesSize);
+    if (!NT_SUCCESS(status))
+    {
+        WdfSpinLockAcquire(DevExt->CmdQueueLock);
+        VioVideoEntryReleaseLocked(DevExt, entry);
+        WdfSpinLockRelease(DevExt->CmdQueueLock);
+        return status;
+    }
+
+    timeout.QuadPart = -(LONGLONG)VIOVIDEO_COMMAND_TIMEOUT * 10000;
+    status = KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, &timeout);
+
+    /* The descriptor is released under the lock once the response has been copied */
+    WdfSpinLockAcquire(DevExt->CmdQueueLock);
+    /* STATUS_TIMEOUT passes NT_SUCCESS(), only STATUS_WAIT_0 means the device answered */
+    if (status != STATUS_WAIT_0 && entry->SyncEvent != NULL)
+    {
+        /* The device did not answer in time, the DPC will release the descriptor */
+        entry->SyncEvent = NULL;
+        WdfSpinLockRelease(DevExt->CmdQueueLock);
+        TraceEvents(TRACE_LEVEL_ERROR,
+                    DBG_QUEUEING,
+                    "%s timed out waiting for response 0x%x\n",
+                    __FUNCTION__,
+                    ExpectedType);
+        VioVideoFailDevice(DevExt);
+        return STATUS_IO_TIMEOUT;
+    }
+    status = entry->Status;
+    if (NT_SUCCESS(status) && Response != NULL && entry->UsedLen > ResponseBufferLength)
+    {
+        status = STATUS_BUFFER_TOO_SMALL;
+    }
+    len = NT_SUCCESS(status) ? min(entry->UsedLen, ResponseBufferLength) : 0;
+    if (Response != NULL && len > 0)
+    {
+        RtlCopyMemory(Response, VioVideoEntryRespVa(entry), len);
+    }
+    VioVideoEntryReleaseLocked(DevExt, entry);
+    WdfSpinLockRelease(DevExt->CmdQueueLock);
+
+    if (status == STATUS_DEVICE_PROTOCOL_ERROR)
+    {
+        VioVideoFailDevice(DevExt);
+    }
+    if (ResponseLength != NULL)
+    {
+        *ResponseLength = len;
+    }
+    TraceEvents(TRACE_LEVEL_VERBOSE,
+                DBG_QUEUEING,
+                "%s cmd 0x%x status 0x%08x resp %u bytes\n",
+                __FUNCTION__,
+                ExpectedType,
+                status,
+                len);
+    return status;
+}
+
+static NTSTATUS VioVideoCommandPoolsInit(IN PDEVICE_CONTEXT DevExt)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    SIZE_T blockSize;
+    ULONG i;
+
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+
+    blockSize = VIOVIDEO_BLOCK_HEADER_SIZE + DevExt->RespSize;
+    for (i = 0; i < VIOVIDEO_CMD_POOL_SIZE; i++)
+    {
+        PVIOVIDEO_CMD_ENTRY entry = (PVIOVIDEO_CMD_ENTRY)ExAllocatePoolZero(NonPagedPoolNx,
+                                                                            sizeof(VIOVIDEO_CMD_ENTRY),
+                                                                            VIOVIDEO_POOL_TAG);
+        if (entry == NULL)
+        {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            break;
+        }
+        RtlZeroMemory(entry, sizeof(*entry));
+        entry->Va = VirtIOWdfDeviceAllocDmaMemory(&DevExt->VDevice.VIODevice, blockSize, VIOVIDEO_DMA_TAG_CMD);
+        if (entry->Va == NULL)
+        {
+            ExFreePoolWithTag(entry, VIOVIDEO_POOL_TAG);
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            break;
+        }
+        entry->Pa = VirtIOWdfDeviceGetPhysicalAddress(&DevExt->VDevice.VIODevice, entry->Va);
+        InsertTailList(&DevExt->CmdFreeList, &entry->ListEntry);
+    }
+
+    if (!NT_SUCCESS(status))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_INIT, "%s failed 0x%08x after %u descriptors\n", __FUNCTION__, status, i);
+    }
+    return status;
+}
+
+/* Frees the descriptors and their device accessible memory, called at PASSIVE_LEVEL */
+static VOID VioVideoCommandPoolsFree(IN PDEVICE_CONTEXT DevExt)
+{
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    NT_ASSERT(IsListEmpty(&DevExt->CmdPendingList));
+    while (!IsListEmpty(&DevExt->CmdFreeList))
+    {
+        PVIOVIDEO_CMD_ENTRY entry = CONTAINING_RECORD(RemoveHeadList(&DevExt->CmdFreeList),
+                                                      VIOVIDEO_CMD_ENTRY,
+                                                      ListEntry);
+        ExFreePoolWithTag(entry, VIOVIDEO_POOL_TAG);
+    }
+
+    VirtIOWdfDeviceFreeDmaMemoryByTag(&DevExt->VDevice.VIODevice, VIOVIDEO_DMA_TAG_CMD);
+}
+
+VOID VioVideoProcessVirtQueues(IN PDEVICE_CONTEXT DevExt)
+{
+    PVIOVIDEO_CMD_ENTRY entry;
+    PVOID buffer;
+    unsigned int len;
+    BOOLEAN more;
+
+    if (!DevExt->Ready)
+    {
+        return;
+    }
+
+    do
+    {
+        more = FALSE;
+        WdfSpinLockAcquire(DevExt->CmdQueueLock);
+        virtqueue_disable_cb(DevExt->CmdVirtQueue);
+        while ((buffer = virtqueue_get_buf(DevExt->CmdVirtQueue, &len)) != NULL)
+        {
+            entry = (PVIOVIDEO_CMD_ENTRY)buffer;
+            RemoveEntryList(&entry->ListEntry);
+            entry->UsedLen = len;
+            if (entry->SyncEvent != NULL)
+            {
+                VioVideoCompleteSyncLocked(entry);
+            }
+            else
+            {
+                /* The synchronous waiter timed out and left the descriptor. */
+                VioVideoEntryReleaseLocked(DevExt, entry);
+            }
+        }
+        if (!virtqueue_enable_cb(DevExt->CmdVirtQueue))
+        {
+            more = TRUE;
+        }
+        WdfSpinLockRelease(DevExt->CmdQueueLock);
+    } while (more);
+}
+
 NTSTATUS VioVideoInitialize(IN WDFDEVICE Device)
 {
     NTSTATUS status = STATUS_SUCCESS;
@@ -51,6 +408,7 @@ NTSTATUS VioVideoInitialize(IN WDFDEVICE Device)
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_PNP, "--> %s\n", __FUNCTION__);
 
+    ExInitializeRundownProtection(&devCtx->DpcRundown);
     WdfObjectAcquireLock(Device);
 
     hostFeatures = VirtIOWdfGetDeviceFeatures(&devCtx->VDevice);
@@ -113,6 +471,12 @@ NTSTATUS VioVideoInitialize(IN WDFDEVICE Device)
     devCtx->CapsSize = min(max(devCtx->Config.max_caps_length, VIOVIDEO_MIN_RESP_SIZE), VIOVIDEO_MAX_RESP_SIZE);
     devCtx->RespSize = min(max(devCtx->Config.max_resp_length, devCtx->CapsSize), VIOVIDEO_MAX_RESP_SIZE);
 
+    status = VioVideoCommandPoolsInit(devCtx);
+    if (!NT_SUCCESS(status))
+    {
+        goto Exit;
+    }
+
     VirtIOWdfSetDriverOK(&devCtx->VDevice);
     devCtx->Failed = FALSE;
     devCtx->Ready = TRUE;
@@ -136,6 +500,7 @@ VOID VioVideoTerminate(IN WDFDEVICE Device)
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_PNP, "--> %s\n", __FUNCTION__);
 
     /* KMDF has stopped the power-managed queue and disabled interrupts. */
+    ExWaitForRundownProtectionRelease(&devCtx->DpcRundown);
     WdfWaitLockAcquire(devCtx->StreamLock, NULL);
     devCtx->Ready = FALSE;
 
@@ -145,6 +510,15 @@ VOID VioVideoTerminate(IN WDFDEVICE Device)
     devCtx->CmdVirtQueue = NULL;
     devCtx->EventVirtQueue = NULL;
 
+    /* Only after device reset can still-posted buffers be reclaimed. */
+    while (!IsListEmpty(&devCtx->CmdPendingList))
+    {
+        PVIOVIDEO_CMD_ENTRY entry = CONTAINING_RECORD(RemoveHeadList(&devCtx->CmdPendingList),
+                                                      VIOVIDEO_CMD_ENTRY,
+                                                      ListEntry);
+        VioVideoEntryReleaseLocked(devCtx, entry);
+    }
+    VioVideoCommandPoolsFree(devCtx);
     WdfWaitLockRelease(devCtx->StreamLock);
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_PNP, "<-- %s\n", __FUNCTION__);

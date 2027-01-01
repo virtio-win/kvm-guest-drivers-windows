@@ -498,6 +498,8 @@ struct virtio_video_event
 #define FILE_DEVICE_VIOVIDEO    FILE_DEVICE_UNKNOWN
 
 #define IOCTL_VIOVIDEO_GET_INFO CTL_CODE(FILE_DEVICE_VIOVIDEO, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_VIOVIDEO_QUERY_CAPABILITY                                                                                \
+    CTL_CODE(FILE_DEVICE_VIOVIDEO, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
 #pragma pack(push, 1)
 
@@ -510,6 +512,12 @@ typedef struct _VIOVIDEO_DEVICE_INFO
     UINT32 command_queue_size; /* descriptors of the command virtqueue, every RESOURCE_QUEUE takes two of them */
     CHAR device_name[32];
 } VIOVIDEO_DEVICE_INFO, *PVIOVIDEO_DEVICE_INFO;
+
+/* IOCTL_VIOVIDEO_QUERY_CAPABILITY, input */
+typedef struct _VIOVIDEO_QUEUE_TYPE_INPUT
+{
+    UINT32 queue_type; /* One of enum virtio_video_queue_type */
+} VIOVIDEO_QUEUE_TYPE_INPUT, *PVIOVIDEO_QUEUE_TYPE_INPUT;
 
 #pragma pack(pop)
 

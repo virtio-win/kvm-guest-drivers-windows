@@ -37,6 +37,11 @@
 #pragma alloc_text(PAGE, VioVideoEvtFileCleanup)
 #endif
 
+static __inline BOOLEAN VioVideoQueueTypeValid(IN ULONG QueueType)
+{
+    return QueueType == VIRTIO_VIDEO_QUEUE_TYPE_INPUT || QueueType == VIRTIO_VIDEO_QUEUE_TYPE_OUTPUT;
+}
+
 static VOID VioVideoIoGetInfo(IN WDFREQUEST Request, IN PDEVICE_CONTEXT DevExt)
 {
     NTSTATUS status;
@@ -61,6 +66,50 @@ static VOID VioVideoIoGetInfo(IN WDFREQUEST Request, IN PDEVICE_CONTEXT DevExt)
     info->command_queue_size = DevExt->VDevice.VIODevice.info[0].num;
     RtlCopyMemory(info->device_name, DevExt->Config.device_name, sizeof(info->device_name));
     WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(*info));
+}
+
+static VOID VioVideoIoQueryCapability(IN WDFREQUEST Request, IN PDEVICE_CONTEXT DevExt)
+{
+    NTSTATUS status;
+    PVIOVIDEO_QUEUE_TYPE_INPUT input;
+    PVOID output;
+    SIZE_T outputLength;
+    struct virtio_video_query_capability cmd;
+    ULONG len = 0;
+
+    status = WdfRequestRetrieveInputBuffer(Request, sizeof(*input), (PVOID *)&input, NULL);
+    if (!NT_SUCCESS(status))
+    {
+        goto Complete;
+    }
+    if (!VioVideoQueueTypeValid(input->queue_type))
+    {
+        status = STATUS_INVALID_PARAMETER;
+        goto Complete;
+    }
+    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(cmd.hdr), &output, &outputLength);
+    if (!NT_SUCCESS(status))
+    {
+        goto Complete;
+    }
+
+    RtlZeroMemory(&cmd, sizeof(cmd));
+    cmd.hdr.type = VIRTIO_VIDEO_CMD_QUERY_CAPABILITY;
+    cmd.queue_type = input->queue_type;
+    status = VioVideoCommandSync(DevExt,
+                                 VIRTIO_VIDEO_RESP_OK_QUERY_CAPABILITY,
+                                 &cmd,
+                                 sizeof(cmd),
+                                 NULL,
+                                 0,
+                                 output,
+                                 (ULONG)outputLength,
+                                 &len);
+    WdfRequestCompleteWithInformation(Request, status, len);
+    return;
+
+Complete:
+    WdfRequestComplete(Request, status);
 }
 
 VOID VioVideoEvtIoDeviceControl(IN WDFQUEUE Queue,
@@ -89,6 +138,9 @@ VOID VioVideoEvtIoDeviceControl(IN WDFQUEUE Queue,
     {
         case IOCTL_VIOVIDEO_GET_INFO:
             VioVideoIoGetInfo(Request, devCtx);
+            break;
+        case IOCTL_VIOVIDEO_QUERY_CAPABILITY:
+            VioVideoIoQueryCapability(Request, devCtx);
             break;
         default:
             TraceEvents(TRACE_LEVEL_WARNING, DBG_IOCTLS, "%s unknown code 0x%08x\n", __FUNCTION__, IoControlCode);

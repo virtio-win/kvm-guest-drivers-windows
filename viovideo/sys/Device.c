@@ -84,6 +84,12 @@ VioVideoDeviceAdd(IN WDFDRIVER Driver, IN PWDFDEVICE_INIT DeviceInit)
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = device;
+    status = WdfSpinLockCreate(&attributes, &devCtx->CmdQueueLock);
+    if (!NT_SUCCESS(status))
+    {
+        TraceEvents(TRACE_LEVEL_ERROR, DBG_PNP, "WdfSpinLockCreate failed 0x%x\n", status);
+        return status;
+    }
     status = WdfWaitLockCreate(&attributes, &devCtx->StreamLock);
     if (!NT_SUCCESS(status))
     {
@@ -91,8 +97,11 @@ VioVideoDeviceAdd(IN WDFDRIVER Driver, IN PWDFDEVICE_INIT DeviceInit)
         return status;
     }
 
+    InitializeListHead(&devCtx->CmdFreeList);
+    InitializeListHead(&devCtx->CmdPendingList);
+
     /* Both virtqueues share a single interrupt */
-    WDF_INTERRUPT_CONFIG_INIT(&interruptConfig, VioVideoInterruptIsr, NULL);
+    WDF_INTERRUPT_CONFIG_INIT(&interruptConfig, VioVideoInterruptIsr, VioVideoInterruptDpc);
     status = WdfInterruptCreate(device, &interruptConfig, WDF_NO_OBJECT_ATTRIBUTES, &devCtx->Interrupt);
     if (!NT_SUCCESS(status))
     {
@@ -220,7 +229,24 @@ VioVideoInterruptIsr(IN WDFINTERRUPT WdfInterrupt, IN ULONG MessageID)
 
     if (devCtx->MessageSignaled || VirtIOWdfGetISRStatus(&devCtx->VDevice) > 0)
     {
+        TraceEvents(TRACE_LEVEL_VERBOSE, DBG_INTERRUPT, "%s queueing DPC\n", __FUNCTION__);
+        WdfInterruptQueueDpcForIsr(WdfInterrupt);
         return TRUE;
     }
     return FALSE;
+}
+
+VOID VioVideoInterruptDpc(IN WDFINTERRUPT WdfInterrupt, IN WDFOBJECT WdfDevice)
+{
+    PDEVICE_CONTEXT devCtx = GetDeviceContext(WdfDevice);
+
+    UNREFERENCED_PARAMETER(WdfInterrupt);
+
+    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_DPC, "--> %s\n", __FUNCTION__);
+    if (ExAcquireRundownProtection(&devCtx->DpcRundown))
+    {
+        VioVideoProcessVirtQueues(devCtx);
+        ExReleaseRundownProtection(&devCtx->DpcRundown);
+    }
+    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_DPC, "<-- %s\n", __FUNCTION__);
 }

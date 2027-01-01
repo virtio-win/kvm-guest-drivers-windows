@@ -43,14 +43,46 @@ C_ASSERT(sizeof(struct virtio_video_resource_queue) == 64);
 C_ASSERT(sizeof(struct virtio_video_resource_queue_resp) == 24);
 
 #define VIOVIDEO_POOL_TAG      'oVvV'
+#define VIOVIDEO_DMA_TAG_CMD   'cVvV'
 
+/* Number of command descriptors pre-allocated per device */
+#define VIOVIDEO_CMD_POOL_SIZE 64
 /* Size of the response area, bounded by the device max_resp_length */
 #define VIOVIDEO_MIN_RESP_SIZE 512
 #define VIOVIDEO_MAX_RESP_SIZE 8192
+/* Command area: largest command followed by its memory entries */
+#define VIOVIDEO_CMD_AREA_SIZE                                                                                         \
+    (sizeof(struct virtio_video_resource_create) + VIRTIO_VIDEO_MAX_PLANES * sizeof(struct virtio_video_mem_entry))
+/* Entries area: memory entries following a RESOURCE_CREATE command */
+#define VIOVIDEO_ENTRIES_AREA_SIZE (VIRTIO_VIDEO_MAX_PLANES * sizeof(struct virtio_video_mem_entry))
+/* Device accessible block of a command descriptor: [command][entries][response] */
+#define VIOVIDEO_BLOCK_HEADER_SIZE (VIOVIDEO_CMD_AREA_SIZE + VIOVIDEO_ENTRIES_AREA_SIZE)
+/* Time to wait for a synchronous command response, in milliseconds */
+#define VIOVIDEO_COMMAND_TIMEOUT   5000
 
 typedef struct virtqueue VIOQUEUE, *PVIOQUEUE;
+typedef struct VirtIOBufferDescriptor VIO_SG, *PVIO_SG;
 
 typedef struct _DEVICE_CONTEXT DEVICE_CONTEXT, *PDEVICE_CONTEXT;
+
+/*
+ * A command descriptor carries one command through the command virtqueue.
+ * Layout of the device accessible block: [command][entries][response].
+ * Descriptors live on CmdFreeList or CmdPendingList, protected by CmdQueueLock.
+ */
+typedef struct _VIOVIDEO_CMD_ENTRY
+{
+    LIST_ENTRY ListEntry;
+    PVOID Va;
+    PHYSICAL_ADDRESS Pa;
+    ULONG RespSize; /* writable length advertised for this submission */
+    VIO_SG Sg[3];
+    /* per-submission state */
+    PKEVENT SyncEvent;  /* synchronous waiter, may be NULL */
+    ULONG ExpectedType; /* response type that means success */
+    ULONG UsedLen;      /* bytes written by the device */
+    NTSTATUS Status;    /* completion status for the owner */
+} VIOVIDEO_CMD_ENTRY, *PVIOVIDEO_CMD_ENTRY;
 
 typedef struct _VIOVIDEO_FILE
 {
@@ -63,12 +95,17 @@ struct _DEVICE_CONTEXT
 {
     VIRTIO_WDF_DRIVER VDevice;
     WDFINTERRUPT Interrupt;
+    EX_RUNDOWN_REF DpcRundown;
     BOOLEAN MessageSignaled;
     WDFDEVICE Device;
 
     PVIOQUEUE CmdVirtQueue;
     PVIOQUEUE EventVirtQueue;
     BOOLEAN Ready; /* queues initialized and device marked OK */
+
+    WDFSPINLOCK CmdQueueLock;
+    LIST_ENTRY CmdFreeList;
+    LIST_ENTRY CmdPendingList;
 
     /* Serialize passive operations, never taken by the DPC or cancel callback. */
     WDFWAITLOCK StreamLock;
@@ -90,9 +127,24 @@ EVT_WDF_DEVICE_RELEASE_HARDWARE _IRQL_requires_(PASSIVE_LEVEL) VioVideoEvtDevice
 EVT_WDF_DEVICE_D0_ENTRY VioVideoEvtDeviceD0Entry;
 EVT_WDF_DEVICE_D0_EXIT VioVideoEvtDeviceD0Exit;
 EVT_WDF_INTERRUPT_ISR VioVideoInterruptIsr;
+EVT_WDF_INTERRUPT_DPC VioVideoInterruptDpc;
 
 NTSTATUS VioVideoInitialize(IN WDFDEVICE Device);
 VOID VioVideoTerminate(IN WDFDEVICE Device);
+
+/* Video.c */
+VOID VioVideoProcessVirtQueues(IN PDEVICE_CONTEXT DevExt);
+VOID VioVideoFailDevice(IN PDEVICE_CONTEXT DevExt);
+NTSTATUS VioVideoCommandSync(IN PDEVICE_CONTEXT DevExt,
+                             IN ULONG ExpectedType,
+                             IN PVOID Command,
+                             IN ULONG CommandSize,
+                             IN PVOID Entries,
+                             IN ULONG EntriesSize,
+                             OUT PVOID Response,
+                             IN ULONG ResponseBufferLength,
+                             OUT PULONG ResponseLength);
+NTSTATUS VioVideoCommandMapResponse(IN ULONG ExpectedType, IN ULONG ResponseType);
 
 /* Queue.c */
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL VioVideoEvtIoDeviceControl;
