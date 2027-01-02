@@ -1108,6 +1108,20 @@ static VV_RESULT VioVideoConfigureEncoderOutput(VV_STREAM *stream)
 {
     struct virtio_video_params p;
     VV_RESULT rc = VioVideoGetParams(stream, VIRTIO_VIDEO_QUEUE_TYPE_OUTPUT, &p);
+    /* The reference daemon queries COMPOSE on the coded queue, which
+     * vicodec rejects. For aligned FWHT pictures its allocation is
+     * three bytes per pixel plus a 44-byte stateful frame header. */
+    if (rc == VV_ERROR_IO && GetLastError() == ERROR_INVALID_PARAMETER &&
+        stream->coded_format == VIRTIO_VIDEO_FORMAT_FWHT && !(stream->width % 8) && !(stream->height % 8))
+    {
+        size_t capacity = (size_t)stream->width * stream->height * 3 + 44;
+        if (capacity > VV_MAX_PLANE_SIZE)
+        {
+            return VV_ERROR_UNSUPPORTED;
+        }
+        stream->output_buffer_size = capacity;
+        return VV_OK;
+    }
     if (rc != VV_OK)
     {
         return rc;
@@ -1421,7 +1435,7 @@ VV_RESULT VioVideoAcquireOutput(VV_STREAM *stream, VV_OUTPUT_BUFFER *output, int
             goto EndOfStream;
         }
     }
-    if (stream->device->encoder && (!slot->reply.size || slot->reply.size > stream->output_buffer_size))
+    if (stream->device->encoder && slot->reply.size > stream->output_buffer_size)
     {
         return VioVideoFail(stream, VV_ERROR_PROTOCOL, ERROR_INVALID_DATA);
     }
@@ -1429,6 +1443,10 @@ VV_RESULT VioVideoAcquireOutput(VV_STREAM *stream, VV_OUTPUT_BUFFER *output, int
     output->capacity = stream->output_buffer_size;
     output->size = stream->device->encoder ? slot->reply.size : stream->output_buffer_size;
     output->flags = VioVideoFrameFlags(slot->reply.flags);
+    if (!output->size)
+    {
+        output->flags |= VV_FRAME_FLAG_SIZE_UNKNOWN;
+    }
     output->input_warnings = stream->input_warnings;
     stream->input_warnings = 0;
     stream->reader = output;

@@ -112,9 +112,10 @@ extern "C"
         unsigned int left, top, visible_width, visible_height;
     } VV_OUTPUT_FORMAT;
 
-#define VV_FRAME_FLAG_I 1u
-#define VV_FRAME_FLAG_P 2u
-#define VV_FRAME_FLAG_B 4u
+#define VV_FRAME_FLAG_I            1u
+#define VV_FRAME_FLAG_P            2u
+#define VV_FRAME_FLAG_B            4u
+#define VV_FRAME_FLAG_SIZE_UNKNOWN 8u /* validate the packet within capacity, size is zero */
 
     typedef struct
     {
