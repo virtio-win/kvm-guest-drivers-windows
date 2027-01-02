@@ -34,6 +34,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <string.h>
 #include <setupapi.h>
 
@@ -42,8 +43,8 @@
 
 static HANDLE g_device = INVALID_HANDLE_VALUE;
 
-/* Opens the first device exposing the viovideo interface */
-static HANDLE OpenDevice(const GUID *interfaceGuid)
+/* Opens the selected device exposing the viovideo interface */
+static HANDLE OpenDevice(const GUID *interfaceGuid, DWORD index)
 {
     HDEVINFO devices;
     SP_DEVICE_INTERFACE_DATA interfaceData;
@@ -58,7 +59,7 @@ static HANDLE OpenDevice(const GUID *interfaceGuid)
     }
     ZeroMemory(&interfaceData, sizeof(interfaceData));
     interfaceData.cbSize = sizeof(interfaceData);
-    if (SetupDiEnumDeviceInterfaces(devices, NULL, interfaceGuid, 0, &interfaceData) &&
+    if (SetupDiEnumDeviceInterfaces(devices, NULL, interfaceGuid, index, &interfaceData) &&
         !SetupDiGetDeviceInterfaceDetail(devices, &interfaceData, NULL, 0, &required, NULL) &&
         GetLastError() == ERROR_INSUFFICIENT_BUFFER && required >= sizeof(*detail))
     {
@@ -79,7 +80,9 @@ static HANDLE OpenDevice(const GUID *interfaceGuid)
             free(detail);
         }
     }
+    DWORD error = GetLastError();
     SetupDiDestroyDeviceInfoList(devices);
+    SetLastError(error);
     return handle;
 }
 
@@ -320,7 +323,7 @@ static int CmdCheck(void)
 
 static void Usage(void)
 {
-    fprintf(stderr, "usage: viovideo-test [--encoder] [info | caps | check]\n");
+    fprintf(stderr, "usage: viovideo-test [--encoder] [--device N] [info | caps | check]\n");
 }
 
 int main(int argc, char **argv)
@@ -328,13 +331,28 @@ int main(int argc, char **argv)
     int result = 0;
     BOOL encoder = argc > 1 && strcmp(argv[1], "--encoder") == 0;
     int index = encoder ? 2 : 1;
-    const char *cmd = argc > index ? argv[index] : "info";
+    const char *cmd;
+    DWORD deviceIndex = 0;
+    if (argc > index + 1 && !strcmp(argv[index], "--device"))
+    {
+        char *end;
+        const char *arg = argv[index + 1];
+        errno = 0;
+        deviceIndex = strtoul(arg, &end, 10);
+        if (*arg < '0' || *arg > '9' || *end || errno == ERANGE)
+        {
+            Usage();
+            return 1;
+        }
+        index += 2;
+    }
+    cmd = argc > index ? argv[index] : "info";
 
     /* Keep the progress visible even if the tool dies */
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
 
-    g_device = OpenDevice(encoder ? &GUID_DEVINTERFACE_VIOVIDEO_ENCODER : &GUID_DEVINTERFACE_VIOVIDEO);
+    g_device = OpenDevice(encoder ? &GUID_DEVINTERFACE_VIOVIDEO_ENCODER : &GUID_DEVINTERFACE_VIOVIDEO, deviceIndex);
     if (g_device == INVALID_HANDLE_VALUE)
     {
         fprintf(stderr, "cannot open the viovideo device: %lu\n", GetLastError());
