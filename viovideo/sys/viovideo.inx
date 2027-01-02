@@ -7,7 +7,7 @@
 ;    VIOVIDEO.INF
 ;
 ;Abstract:
-;    virtio-video decoder device driver
+;    virtio-video encoder and decoder device driver
 ;
 ;Installation Notes:
 ;    Step by step driver installation wiki:
@@ -42,8 +42,8 @@ viovideo.sys  = 1,,
 %VENDOR%=Standard,NT$ARCH$
 
 ; PCI device IDs are 0x1040 + virtio device ID (30 encoder, 31 decoder).
-; Only the decoder is supported for now.
 [Standard.NT$ARCH$]
+%VIOVIDEO.EncoderDesc%=VIOVIDEO_Device, PCI\VEN_1AF4&DEV_105E&SUBSYS_1100_INX_SUBSYS_VENDOR_ID&REV_01, PCI\VEN_1AF4&DEV_105E
 %VIOVIDEO.DeviceDesc%=VIOVIDEO_Device, PCI\VEN_1AF4&DEV_105F&SUBSYS_1100_INX_SUBSYS_VENDOR_ID&REV_01, PCI\VEN_1AF4&DEV_105F
 
 [VIOVIDEO_Device.NT]
@@ -91,5 +91,6 @@ SPSVCINST_ASSOCSERVICE= 0x00000002
 VENDOR = "INX_COMPANY"
 DiskId1 = "INX_PREFIX_VIRTIOVirtIO Video Installation Disk #1"
 VIOVIDEO.DeviceDesc = "INX_PREFIX_VIRTIOVirtIO Video Device Driver"
+VIOVIDEO.EncoderDesc = "INX_PREFIX_VIRTIOVirtIO Video Encoder"
 VIOVIDEO.SVCDESC = "INX_PREFIX_VIRTIOVirtIO Video Device Service"
 ClassName       = "INX_PREFIX_VIRTIOVirtIO Video Device"

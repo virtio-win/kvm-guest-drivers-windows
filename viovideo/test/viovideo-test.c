@@ -43,7 +43,7 @@
 static HANDLE g_device = INVALID_HANDLE_VALUE;
 
 /* Opens the first device exposing the viovideo interface */
-static HANDLE OpenDevice(void)
+static HANDLE OpenDevice(const GUID *interfaceGuid)
 {
     HDEVINFO devices;
     SP_DEVICE_INTERFACE_DATA interfaceData;
@@ -51,14 +51,14 @@ static HANDLE OpenDevice(void)
     DWORD required = 0;
     HANDLE handle = INVALID_HANDLE_VALUE;
 
-    devices = SetupDiGetClassDevs(&GUID_DEVINTERFACE_VIOVIDEO, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    devices = SetupDiGetClassDevs(interfaceGuid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
     if (devices == INVALID_HANDLE_VALUE)
     {
         return handle;
     }
     ZeroMemory(&interfaceData, sizeof(interfaceData));
     interfaceData.cbSize = sizeof(interfaceData);
-    if (SetupDiEnumDeviceInterfaces(devices, NULL, &GUID_DEVINTERFACE_VIOVIDEO, 0, &interfaceData) &&
+    if (SetupDiEnumDeviceInterfaces(devices, NULL, interfaceGuid, 0, &interfaceData) &&
         !SetupDiGetDeviceInterfaceDetail(devices, &interfaceData, NULL, 0, &required, NULL) &&
         GetLastError() == ERROR_INSUFFICIENT_BUFFER && required >= sizeof(*detail))
     {
@@ -320,19 +320,21 @@ static int CmdCheck(void)
 
 static void Usage(void)
 {
-    fprintf(stderr, "usage: viovideo-test [info | caps | check]\n");
+    fprintf(stderr, "usage: viovideo-test [--encoder] [info | caps | check]\n");
 }
 
 int main(int argc, char **argv)
 {
     int result = 0;
-    const char *cmd = argc > 1 ? argv[1] : "info";
+    BOOL encoder = argc > 1 && strcmp(argv[1], "--encoder") == 0;
+    int index = encoder ? 2 : 1;
+    const char *cmd = argc > index ? argv[index] : "info";
 
     /* Keep the progress visible even if the tool dies */
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
 
-    g_device = OpenDevice();
+    g_device = OpenDevice(encoder ? &GUID_DEVINTERFACE_VIOVIDEO_ENCODER : &GUID_DEVINTERFACE_VIOVIDEO);
     if (g_device == INVALID_HANDLE_VALUE)
     {
         fprintf(stderr, "cannot open the viovideo device: %lu\n", GetLastError());

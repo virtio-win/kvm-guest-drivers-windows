@@ -34,4 +34,18 @@
 /* {E1C31460-3911-4AB3-B003-AF235A9A2446} - virtio video decoder device interface */
 DEFINE_GUID(GUID_DEVINTERFACE_VIOVIDEO, 0xe1c31460, 0x3911, 0x4ab3, 0xb0, 0x03, 0xaf, 0x23, 0x5a, 0x9a, 0x24, 0x46);
 
+/* {D8988DC2-5B81-4CF9-B6C5-E561C5698192} - virtio video encoder device interface */
+DEFINE_GUID(GUID_DEVINTERFACE_VIOVIDEO_ENCODER,
+            0xd8988dc2,
+            0x5b81,
+            0x4cf9,
+            0xb6,
+            0xc5,
+            0xe5,
+            0x61,
+            0xc5,
+            0x69,
+            0x81,
+            0x92);
+
 #endif

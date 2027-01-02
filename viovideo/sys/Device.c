@@ -71,7 +71,7 @@ VioVideoDeviceAdd(IN WDFDRIVER Driver, IN PWDFDEVICE_INIT DeviceInit)
     WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, NULL, NULL, VioVideoEvtFileCleanup);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, VIOVIDEO_FILE);
     WdfDeviceInitSetFileObjectConfig(DeviceInit, &fileConfig, &attributes);
-    /* The event channel belongs to the sole open decoder session. */
+    /* The event channel belongs to the sole open session. */
     WdfDeviceInitSetExclusive(DeviceInit, TRUE);
     WdfDeviceInitSetIoInCallerContextCallback(DeviceInit, VioVideoInCallerContext);
 
@@ -143,13 +143,6 @@ VioVideoDeviceAdd(IN WDFDRIVER Driver, IN PWDFDEVICE_INIT DeviceInit)
         return status;
     }
 
-    status = WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_VIOVIDEO, NULL);
-    if (!NT_SUCCESS(status))
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, DBG_PNP, "WdfDeviceCreateDeviceInterface failed 0x%08x\n", status);
-        return status;
-    }
-
     status = VioVideoQueueInitialize(device);
     if (!NT_SUCCESS(status))
     {
@@ -178,6 +171,35 @@ VioVideoEvtDevicePrepareHardware(IN WDFDEVICE Device, IN WDFCMRESLIST ResourcesR
     {
         TraceEvents(TRACE_LEVEL_ERROR, DBG_PNP, "VirtIOWdfInitialize failed with %x\n", status);
         return status;
+    }
+
+    /* Register once, even if the PnP manager rebalances resources. The
+     * two PCI functions may be present together and have different ABIs
+     * for the contents of the input and output buffers. */
+    if (!devCtx->InterfaceRegistered)
+    {
+        PBUS_INTERFACE_STANDARD bus = &devCtx->VDevice.PCIBus;
+        USHORT id = 0;
+
+        if (bus->GetBusData(bus->Context,
+                            PCI_WHICHSPACE_CONFIG,
+                            &id,
+                            FIELD_OFFSET(PCI_COMMON_CONFIG, DeviceID),
+                            sizeof(id)) != sizeof(id) ||
+            (id != 0x105e && id != 0x105f))
+        {
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        devCtx->Encoder = (id == 0x105e);
+        status = WdfDeviceCreateDeviceInterface(Device,
+                                                devCtx->Encoder ? &GUID_DEVINTERFACE_VIOVIDEO_ENCODER
+                                                                : &GUID_DEVINTERFACE_VIOVIDEO,
+                                                NULL);
+        if (!NT_SUCCESS(status))
+        {
+            return status;
+        }
+        devCtx->InterfaceRegistered = TRUE;
     }
 
     /* The interrupt has been connected by now, so its type is known */

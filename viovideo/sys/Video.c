@@ -162,6 +162,10 @@ static VOID VioVideoCompleteEntry(PDEVICE_CONTEXT DevExt, PVIOVIDEO_CMD_ENTRY En
         {
             status = STATUS_DEVICE_PROTOCOL_ERROR;
         }
+        if (NT_SUCCESS(status) && Entry->OutputQueue && DevExt->Encoder && resp.size > Entry->Resource->Size)
+        {
+            status = STATUS_DEVICE_PROTOCOL_ERROR;
+        }
         if (NT_SUCCESS(status))
         {
             resp.hdr.stream_id = cmd->stream_id;

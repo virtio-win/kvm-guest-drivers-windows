@@ -477,6 +477,12 @@ static VOID VioVideoIoResourceQueue(IN WDFREQUEST Request, IN PDEVICE_CONTEXT De
         status = STATUS_DEVICE_BUSY;
         goto Complete;
     }
+    /* A self-delimiting bitstream may have no reported size. Clear the
+     * previous packet before offering the entire plane to the encoder. */
+    if (DevExt->Encoder && input->queue_type == VIRTIO_VIDEO_QUEUE_TYPE_OUTPUT)
+    {
+        RtlZeroMemory(resource->Va, resource->Size);
+    }
 
     RtlZeroMemory(&cmd, sizeof(cmd));
     cmd.hdr.type = VIRTIO_VIDEO_CMD_RESOURCE_QUEUE;
