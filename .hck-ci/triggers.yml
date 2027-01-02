@@ -121,6 +121,11 @@ stdvga:
     - stdvga/
   exclude:
     - stdvga/LICENSE
+viovideo:
+  include:
+    - viovideo/
+  exclude:
+    - viovideo/LICENSE
 "*":
   include:
     - /

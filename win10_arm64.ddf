@@ -98,6 +98,15 @@
 .\viomem\Install\Win10\ARM64\viomem.inf
 .\viomem\Install\Win10\ARM64\viomem.pdb
 .\viomem\Install\Win10\ARM64\viomem.sys
+
+; viovideo driver
+.Set DestinationDir=viovideo
+.\viovideo\Install\Win10\ARM64\viovideo.cat
+.\viovideo\Install\Win10\ARM64\viovideo.inf
+.\viovideo\Install\Win10\ARM64\viovideo.pdb
+.\viovideo\Install\Win10\ARM64\viovideo.sys
+.\viovideo\Install\Win10\ARM64\viovideo-test.exe
+.\viovideo\Install\Win10\ARM64\viovideo-test.pdb
 ; viosock driver
 .Set DestinationDir=viosock
 .\viosock\Install\Win10\ARM64\viosock-test.exe

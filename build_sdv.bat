@@ -33,6 +33,10 @@ call build\build.bat vioinput\sys\vioinput.vcxproj "Win10_SDV Win11_SDV" %*
 if errorlevel 1 goto :fail
 call build\build.bat viomem\sys\viomem.vcxproj "Win10_SDV Win11_SDV" %*
 if errorlevel 1 goto :fail
+call build\build.bat viovideo\sys\viovideo.vcxproj "Win10_SDV" %*
+if errorlevel 1 goto :fail
+call build\build.bat viovideo\sys\viovideo.vcxproj "Win11_SDV" %*
+if errorlevel 1 goto :fail
 
 :nosdv2022
 

@@ -1,5 +1,7 @@
 ivshmem:
     - '[Ii][Vv][Ss][Hh][Mm][Ee][Mm]'
+viovideo:
+    - '[Vv][Ii]([Rr][Tt][Ii])?[Oo](\s|-)*[Vv][Ii][Dd][Ee][Oo]'
 Balloon:
     - '[Bb][Aa][Ll][Ll][Oo][Oo][Nn]'
 NetKVM:
