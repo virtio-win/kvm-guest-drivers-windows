@@ -48,8 +48,8 @@ typedef struct VirtIOBufferDescriptor VIO_SG, *PVIO_SG;
 // virtio-mem driver processing states
 //
 // VIOMEM_PROCESS_STATE_INIT - state referes to the checking if
-// a device still has memory plugged (plugged_size > 0) during
-// driver initilization.
+// a device still has memory plugged (plugged_size > 0) on each
+// D0 entry.
 //
 // VIOMEM_PROCESS_STATE_RUNNING - state refers to a normal processing
 // of plug/unplug requests by the driver.
@@ -106,6 +106,7 @@ EVT_WDF_DEVICE_CONTEXT_CLEANUP _IRQL_requires_(PASSIVE_LEVEL) ViomemEvtDeviceCon
 EVT_WDF_DEVICE_PREPARE_HARDWARE ViomemEvtDevicePrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE ViomemEvtDeviceReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY ViomemEvtDeviceD0Entry;
+EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED ViomemEvtDeviceD0EntryPostInterruptsEnabled;
 EVT_WDF_DEVICE_D0_EXIT ViomemEvtDeviceD0Exit;
 EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED ViomemEvtDeviceD0ExitPreInterruptsDisabled;
 EVT_WDF_INTERRUPT_ISR ViomemISR;
@@ -135,7 +136,6 @@ __inline VOID EnableInterrupt(IN WDFINTERRUPT WdfInterrupt, IN WDFCONTEXT Contex
     UNREFERENCED_PARAMETER(WdfInterrupt);
 
     virtqueue_enable_cb(devCtx->infVirtQueue);
-    virtqueue_kick(devCtx->infVirtQueue);
 }
 
 __inline VOID DisableInterrupt(IN PDEVICE_CONTEXT devCtx)
