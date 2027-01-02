@@ -33,7 +33,7 @@
 #endif
 
 /* All stream and resource transitions run at PASSIVE_LEVEL under StreamLock.
- */
+ * Busy buffers stay charged until the device returns them, even on cancellation. */
 #define VIOVIDEO_DMA_BUDGET     (256u * 1024u * 1024u)
 #define VIOVIDEO_RESOURCE_LIMIT 64
 
@@ -149,7 +149,7 @@ NTSTATUS VioVideoMapResource(PVIOVIDEO_RESOURCE Resource, UINT64 *Address)
     PMDL mdl;
     PVOID userAddress = NULL;
 
-    if (Resource->Mapped)
+    if (Resource->Busy || Resource->Mapped)
     {
         return STATUS_DEVICE_BUSY;
     }
@@ -203,10 +203,24 @@ static VOID VioVideoResourceFree(PDEVICE_CONTEXT DevExt, PVIOVIDEO_RESOURCE Reso
     ExFreePoolWithTag(Resource, VIOVIDEO_POOL_TAG);
 }
 
+VOID VioVideoResourceComplete(PDEVICE_CONTEXT DevExt, PVIOVIDEO_RESOURCE Resource)
+{
+    DevExt->Outstanding--;
+    Resource->Busy = FALSE;
+    if (Resource->Retired)
+    {
+        VioVideoResourceFree(DevExt, Resource);
+    }
+}
+
 VOID VioVideoResourceRetire(PDEVICE_CONTEXT DevExt, PVIOVIDEO_RESOURCE Resource)
 {
     RemoveEntryList(&Resource->ListEntry);
-    VioVideoResourceFree(DevExt, Resource);
+    Resource->Retired = TRUE;
+    if (!Resource->Busy)
+    {
+        VioVideoResourceFree(DevExt, Resource);
+    }
 }
 
 VOID VioVideoResourceDestroyAll(PDEVICE_CONTEXT DevExt, PVIOVIDEO_STREAM Stream, ULONG QueueType)
@@ -299,6 +313,7 @@ NTSTATUS VioVideoCloseStream(PDEVICE_CONTEXT DevExt, PVIOVIDEO_STREAM Stream)
     struct virtio_video_stream_destroy cmd = {0};
     NTSTATUS status;
 
+    VioVideoStreamClearQueues(DevExt, Stream);
     cmd.hdr.type = VIRTIO_VIDEO_CMD_STREAM_DESTROY;
     cmd.hdr.stream_id = Stream->StreamId;
     status = VioVideoCommandSync(DevExt, VIRTIO_VIDEO_RESP_OK_NODATA, &cmd, sizeof(cmd), NULL, 0, NULL, 0, NULL);

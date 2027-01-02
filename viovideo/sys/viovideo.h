@@ -495,6 +495,11 @@ struct virtio_video_event
 
 #pragma pack(pop)
 
+/*
+ * MAP_RESOURCE maps one dedicated payload into the stream owner.
+ * RESOURCE_QUEUE exchanges only the request and completion metadata.
+ */
+
 #define FILE_DEVICE_VIOVIDEO    FILE_DEVICE_UNKNOWN
 
 #define IOCTL_VIOVIDEO_GET_INFO CTL_CODE(FILE_DEVICE_VIOVIDEO, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
@@ -503,9 +508,13 @@ struct virtio_video_event
 #define IOCTL_VIOVIDEO_STREAM_CREATE                                                                                   \
     CTL_CODE(FILE_DEVICE_VIOVIDEO, 0x802, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #define IOCTL_VIOVIDEO_STREAM_DESTROY CTL_CODE(FILE_DEVICE_VIOVIDEO, 0x803, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define IOCTL_VIOVIDEO_STREAM_DRAIN   CTL_CODE(FILE_DEVICE_VIOVIDEO, 0x804, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 #define IOCTL_VIOVIDEO_RESOURCE_CREATE                                                                                 \
     CTL_CODE(FILE_DEVICE_VIOVIDEO, 0x805, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define IOCTL_VIOVIDEO_RESOURCE_QUEUE                                                                                  \
+    CTL_CODE(FILE_DEVICE_VIOVIDEO, 0x806, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #define IOCTL_VIOVIDEO_RESOURCE_DESTROY_ALL CTL_CODE(FILE_DEVICE_VIOVIDEO, 0x807, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define IOCTL_VIOVIDEO_QUEUE_CLEAR          CTL_CODE(FILE_DEVICE_VIOVIDEO, 0x808, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 #define IOCTL_VIOVIDEO_GET_PARAMS                                                                                      \
     CTL_CODE(FILE_DEVICE_VIOVIDEO, 0x809, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #define IOCTL_VIOVIDEO_SET_PARAMS CTL_CODE(FILE_DEVICE_VIOVIDEO, 0x80A, METHOD_BUFFERED, FILE_WRITE_ACCESS)
@@ -568,6 +577,16 @@ typedef struct _VIOVIDEO_RESOURCE_CREATE_INPUT
     UINT32 plane_offsets[VIRTIO_VIDEO_MAX_PLANES];
     UINT32 plane_sizes[VIRTIO_VIDEO_MAX_PLANES];
 } VIOVIDEO_RESOURCE_CREATE_INPUT, *PVIOVIDEO_RESOURCE_CREATE_INPUT;
+
+/* Queue a mapped plane. Only the completion record is returned. */
+typedef struct _VIOVIDEO_RESOURCE_QUEUE_INPUT
+{
+    UINT32 stream_id;
+    UINT32 queue_type;
+    UINT32 resource_id;
+    UINT32 size;      /* valid input bytes, zero for output */
+    UINT64 timestamp; /* zero for output */
+} VIOVIDEO_RESOURCE_QUEUE_INPUT, *PVIOVIDEO_RESOURCE_QUEUE_INPUT;
 
 /* IOCTL_VIOVIDEO_SET_PARAMS, input */
 typedef struct _VIOVIDEO_SET_PARAMS_INPUT

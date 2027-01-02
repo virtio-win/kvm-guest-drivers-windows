@@ -41,6 +41,7 @@ C_ASSERT(sizeof(struct virtio_video_mem_entry) == 16);
 C_ASSERT(sizeof(struct virtio_video_resource_create) == 88);
 C_ASSERT(sizeof(struct virtio_video_resource_queue) == 64);
 C_ASSERT(sizeof(struct virtio_video_resource_queue_resp) == 24);
+C_ASSERT(sizeof(VIOVIDEO_RESOURCE_QUEUE_INPUT) == 24);
 
 #define VIOVIDEO_POOL_TAG        'oVvV'
 #define VIOVIDEO_DMA_TAG_CMD     'cVvV'
@@ -48,7 +49,6 @@ C_ASSERT(sizeof(struct virtio_video_resource_queue_resp) == 24);
 
 /* Number of command descriptors pre-allocated per device */
 #define VIOVIDEO_CMD_POOL_SIZE   64
-/* Number of buffers posted to the event queue */
 /* Events buffered while no IOCTL_VIOVIDEO_GET_EVENT is pending */
 #define VIOVIDEO_EVENT_RING_SIZE 16
 /* Size of the response area, bounded by the device max_resp_length */
@@ -84,6 +84,8 @@ typedef struct _VIOVIDEO_RESOURCE
     PEPROCESS Owner;
     PVOID UserVa;
     BOOLEAN Mapped;
+    BOOLEAN Busy;    /* device or completion worker owns this buffer */
+    BOOLEAN Retired; /* release when ownership returns */
 } VIOVIDEO_RESOURCE, *PVIOVIDEO_RESOURCE;
 
 struct _VIOVIDEO_STREAM
@@ -100,7 +102,7 @@ struct _VIOVIDEO_STREAM
 /*
  * A command descriptor carries one command through the command virtqueue.
  * Layout of the device accessible block: [command][entries][response].
- * Descriptors live on CmdFreeList or CmdPendingList, protected by CmdQueueLock.
+ * Descriptors live on CmdFreeList, CmdPendingList or CmdDoneList, protected by CmdQueueLock.
  */
 typedef struct _VIOVIDEO_CMD_ENTRY
 {
@@ -110,10 +112,14 @@ typedef struct _VIOVIDEO_CMD_ENTRY
     ULONG RespSize; /* writable length advertised for this submission */
     VIO_SG Sg[3];
     /* per-submission state */
-    PKEVENT SyncEvent;  /* synchronous waiter, may be NULL */
-    ULONG ExpectedType; /* response type that means success */
-    ULONG UsedLen;      /* bytes written by the device */
-    NTSTATUS Status;    /* completion status for the owner */
+    WDFREQUEST Request;          /* asynchronous owner, may be NULL */
+    PKEVENT SyncEvent;           /* synchronous waiter, may be NULL */
+    ULONG ExpectedType;          /* response type that means success */
+    ULONG UsedLen;               /* bytes written by the device */
+    NTSTATUS Status;             /* completion status for the owner */
+    PVIOVIDEO_RESOURCE Resource; /* RESOURCE_QUEUE only */
+    BOOLEAN OutputQueue;         /* RESOURCE_QUEUE only */
+    PVOID OutputBuffer;          /* METHOD_BUFFERED system buffer of Request */
 } VIOVIDEO_CMD_ENTRY, *PVIOVIDEO_CMD_ENTRY;
 
 typedef struct _VIOVIDEO_FILE
@@ -140,6 +146,8 @@ struct _DEVICE_CONTEXT
     WDFSPINLOCK CmdQueueLock;
     LIST_ENTRY CmdFreeList;
     LIST_ENTRY CmdPendingList;
+    LIST_ENTRY CmdDoneList;
+    WDFWORKITEM CompletionWork;
 
     WDFSPINLOCK EventQueueLock;
     ULONG EventBufferCount;
@@ -158,6 +166,7 @@ struct _DEVICE_CONTEXT
     ULONG NextResourceId;
     SIZE_T AllocatedBytes;
     ULONG AllocatedResources;
+    ULONG Outstanding;
     BOOLEAN Failed;
 
     struct virtio_video_config Config;
@@ -189,6 +198,7 @@ NTSTATUS VioVideoInitialize(IN WDFDEVICE Device);
 VOID VioVideoTerminate(IN WDFDEVICE Device);
 
 /* Video.c */
+EVT_WDF_WORKITEM VioVideoCompleteWork;
 VOID VioVideoProcessVirtQueues(IN PDEVICE_CONTEXT DevExt);
 VOID VioVideoFailDevice(IN PDEVICE_CONTEXT DevExt);
 NTSTATUS VioVideoCommandSync(IN PDEVICE_CONTEXT DevExt,
@@ -200,6 +210,12 @@ NTSTATUS VioVideoCommandSync(IN PDEVICE_CONTEXT DevExt,
                              OUT PVOID Response,
                              IN ULONG ResponseBufferLength,
                              OUT PULONG ResponseLength);
+NTSTATUS VioVideoResourceQueueAsync(IN PDEVICE_CONTEXT DevExt,
+                                    IN PVIOVIDEO_RESOURCE Resource,
+                                    IN struct virtio_video_resource_queue *Command,
+                                    IN WDFREQUEST Request,
+                                    IN PVOID OutputBuffer);
+NTSTATUS VioVideoStreamClearQueues(IN PDEVICE_CONTEXT DevExt, IN PVIOVIDEO_STREAM Stream);
 NTSTATUS VioVideoCommandMapResponse(IN ULONG ExpectedType, IN ULONG ResponseType);
 
 /* Stream.c */
@@ -210,9 +226,10 @@ PVIOVIDEO_RESOURCE VioVideoResourceCreate(IN PDEVICE_CONTEXT DevExt,
                                           IN PVIOVIDEO_STREAM Stream,
                                           IN ULONG QueueType,
                                           IN SIZE_T Size);
-VOID VioVideoResourceDestroyAll(IN PDEVICE_CONTEXT DevExt, IN PVIOVIDEO_STREAM Stream, IN ULONG QueueType);
 PVIOVIDEO_RESOURCE VioVideoResourceFind(IN PVIOVIDEO_STREAM Stream, IN ULONG ResourceId, IN ULONG QueueType);
+VOID VioVideoResourceDestroyAll(IN PDEVICE_CONTEXT DevExt, IN PVIOVIDEO_STREAM Stream, IN ULONG QueueType);
 VOID VioVideoResourceRetire(IN PDEVICE_CONTEXT DevExt, IN PVIOVIDEO_RESOURCE Resource);
+VOID VioVideoResourceComplete(IN PDEVICE_CONTEXT DevExt, IN PVIOVIDEO_RESOURCE Resource);
 
 /* Queue.c */
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL VioVideoEvtIoDeviceControl;
