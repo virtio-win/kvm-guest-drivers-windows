@@ -648,8 +648,19 @@ VOID VioVideoTerminate(IN WDFDEVICE Device)
     }
     if (devCtx->Stream != NULL)
     {
-        VioVideoStreamDestroy(devCtx, devCtx->Stream);
+        /* An application can be using a mapped pointer outside an IOCTL.
+         * Retain the allocation until the open file is closed. Require
+         * a fresh handle for the new device session. */
+        if (devCtx->Stream->FileObject)
+        {
+            GetVideoFile(devCtx->Stream->FileObject)->Disconnected = TRUE;
+        }
+        else
+        {
+            VioVideoStreamDestroy(devCtx, devCtx->Stream);
+        }
     }
+    NT_ASSERT(devCtx->Stream || devCtx->AllocatedBytes == 0);
 
     devCtx->EventBuffers = NULL;
     devCtx->EventBufferCount = 0;

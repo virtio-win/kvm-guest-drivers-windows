@@ -62,9 +62,7 @@ NTSTATUS DriverEntry(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRING Registry
         return status;
     }
 
-    TraceEvents(TRACE_LEVEL_INFORMATION, DBG_PNP, "%s Return\n", __FUNCTION__);
-
-    return status;
+    return VioVideoMappingsInit();
 }
 
 VOID EvtDriverContextCleanup(IN WDFOBJECT Driver)
@@ -74,5 +72,6 @@ VOID EvtDriverContextCleanup(IN WDFOBJECT Driver)
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_PNP, "%s Entry\n", __FUNCTION__);
 
+    VioVideoMappingsCleanup();
     WPP_CLEANUP(WdfDriverWdmGetDriverObject((WDFDRIVER)Driver));
 }

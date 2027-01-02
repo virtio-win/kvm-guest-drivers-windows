@@ -70,10 +70,31 @@ typedef struct VirtIOBufferDescriptor VIO_SG, *PVIO_SG;
 typedef struct _DEVICE_CONTEXT DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 typedef struct _VIOVIDEO_STREAM VIOVIDEO_STREAM, *PVIOVIDEO_STREAM;
 
+/* A resource is a contiguous, device accessible memory block registered with the device */
+typedef struct _VIOVIDEO_RESOURCE
+{
+    LIST_ENTRY ListEntry; /* VIOVIDEO_STREAM.ResourceList */
+    ULONG ResourceId;
+    ULONG QueueType;
+    PVOID Va;
+    SIZE_T Size;
+    WDFCOMMONBUFFER Buffer;
+    LIST_ENTRY MappingLink;
+    PMDL Mdl;
+    PEPROCESS Owner;
+    PVOID UserVa;
+    BOOLEAN Mapped;
+} VIOVIDEO_RESOURCE, *PVIOVIDEO_RESOURCE;
+
 struct _VIOVIDEO_STREAM
 {
     ULONG StreamId;
     WDFFILEOBJECT FileObject;
+    LIST_ENTRY OwnerLink;
+    WDFWORKITEM ExitWork;
+    LONG OwnerExited;
+    PEPROCESS Owner;
+    LIST_ENTRY ResourceList;
 };
 
 /*
@@ -98,6 +119,7 @@ typedef struct _VIOVIDEO_CMD_ENTRY
 typedef struct _VIOVIDEO_FILE
 {
     BOOLEAN Closing;
+    BOOLEAN Disconnected; /* retain views across a power transition until file cleanup */
 } VIOVIDEO_FILE, *PVIOVIDEO_FILE;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(VIOVIDEO_FILE, GetVideoFile);
@@ -130,8 +152,12 @@ struct _DEVICE_CONTEXT
     ULONG EventStreamId;
 
     /* Serialize passive operations, never taken by the DPC or cancel callback. */
+    WDFWORKITEM ExitWork;
     WDFWAITLOCK StreamLock;
     PVIOVIDEO_STREAM Stream;
+    ULONG NextResourceId;
+    SIZE_T AllocatedBytes;
+    ULONG AllocatedResources;
     BOOLEAN Failed;
 
     struct virtio_video_config Config;
@@ -140,6 +166,11 @@ struct _DEVICE_CONTEXT
 };
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetDeviceContext);
+
+NTSTATUS VioVideoMappingsInit(VOID);
+VOID VioVideoMappingsCleanup(VOID);
+NTSTATUS VioVideoMapResource(PVIOVIDEO_RESOURCE Resource, UINT64 *Address);
+EVT_WDF_IO_IN_CALLER_CONTEXT VioVideoInCallerContext;
 
 /* Device.c */
 DRIVER_INITIALIZE DriverEntry;
@@ -175,12 +206,21 @@ NTSTATUS VioVideoCommandMapResponse(IN ULONG ExpectedType, IN ULONG ResponseType
 PVIOVIDEO_STREAM VioVideoStreamCreate(IN PDEVICE_CONTEXT DevExt, IN WDFFILEOBJECT FileObject);
 VOID VioVideoStreamDestroy(IN PDEVICE_CONTEXT DevExt, IN PVIOVIDEO_STREAM Stream);
 NTSTATUS VioVideoCloseStream(IN PDEVICE_CONTEXT DevExt, IN PVIOVIDEO_STREAM Stream);
+PVIOVIDEO_RESOURCE VioVideoResourceCreate(IN PDEVICE_CONTEXT DevExt,
+                                          IN PVIOVIDEO_STREAM Stream,
+                                          IN ULONG QueueType,
+                                          IN SIZE_T Size);
+VOID VioVideoResourceDestroyAll(IN PDEVICE_CONTEXT DevExt, IN PVIOVIDEO_STREAM Stream, IN ULONG QueueType);
+PVIOVIDEO_RESOURCE VioVideoResourceFind(IN PVIOVIDEO_STREAM Stream, IN ULONG ResourceId, IN ULONG QueueType);
+VOID VioVideoResourceRetire(IN PDEVICE_CONTEXT DevExt, IN PVIOVIDEO_RESOURCE Resource);
 
 /* Queue.c */
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL VioVideoEvtIoDeviceControl;
 EVT_WDF_IO_QUEUE_IO_STOP VioVideoEvtIoStop;
 EVT_WDF_REQUEST_CANCEL VioVideoEvtRequestCancel;
 EVT_WDF_FILE_CLEANUP VioVideoEvtFileCleanup;
+EVT_WDF_WORKITEM VioVideoOwnerExitWork;
+VOID VioVideoTrackOwner(PVIOVIDEO_STREAM Stream, WDFWORKITEM WorkItem);
 NTSTATUS VioVideoQueueInitialize(IN WDFDEVICE Device);
 VOID VioVideoProcessEvents(IN PDEVICE_CONTEXT DevExt);
 VOID VioVideoDeliverEvents(IN PDEVICE_CONTEXT DevExt);

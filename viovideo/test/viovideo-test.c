@@ -260,6 +260,8 @@ static int CmdCheck(void)
 {
     VIOVIDEO_DEVICE_INFO info;
     VIOVIDEO_STREAM_INPUT missing = {0};
+    VIOVIDEO_RESOURCE_CREATE_INPUT resource = {0};
+    UINT32 id;
     unsigned int i;
 
     if (Ioctl(IOCTL_VIOVIDEO_GET_INFO, NULL, 0, &info, sizeof(info) - 1, NULL) ||
@@ -274,6 +276,15 @@ static int CmdCheck(void)
         fprintf(stderr, "invalid stream ID not rejected as expected\n");
         return 1;
     }
+    resource.queue_type = VIRTIO_VIDEO_QUEUE_TYPE_INPUT;
+    resource.num_planes = 1;
+    if (Ioctl(IOCTL_VIOVIDEO_RESOURCE_CREATE, &resource, sizeof(resource), &id, sizeof(id), NULL) ||
+        GetLastError() != ERROR_INVALID_PARAMETER)
+    {
+        fprintf(stderr, "zero-length resource not rejected as expected\n");
+        return 1;
+    }
+
     /* No stream is active. Cancel each event request and verify its final
      * completion before reusing the stack buffers or the file object. */
     for (i = 0; i < 1000; i++)
